@@ -18,6 +18,8 @@ HOST_CONVERSIONS = ("__bool__", "__int__", "__float__", "__index__", "item", "to
 
 FLOAT_DTYPES = (torch.float32, torch.float64)
 
+HALF_DTYPES = (torch.bfloat16, torch.float16)
+
 # Property-based tests run small tensor solves whose first call pays the
 # one-off kernel warm-up of PyTorch, so a per-example deadline would report
 # that latency as flakiness. The `thorough` profile is for an occasional deep
@@ -47,6 +49,17 @@ def dtype(request: pytest.FixtureRequest) -> torch.dtype:
 
     Returns:
         One of `torch.float32` or `torch.float64`.
+    """
+    parameter: torch.dtype = request.param
+    return parameter
+
+
+@pytest.fixture(params=HALF_DTYPES, ids=lambda dtype: str(dtype).removeprefix("torch."))
+def half_dtype(request: pytest.FixtureRequest) -> torch.dtype:
+    """Iterate over the half-precision dtypes MeanFlux solves in float32.
+
+    Returns:
+        One of `torch.bfloat16` or `torch.float16`.
     """
     parameter: torch.dtype = request.param
     return parameter
