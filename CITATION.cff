@@ -1,0 +1,25 @@
+# Citation metadata for MeanFlux (https://citation-file-format.github.io/).
+# GitHub renders it as "Cite this repository", and Zenodo reads it when it
+# archives a release. `version` and `date-released` are deliberately absent:
+# Zenodo takes both from the release tag, so nothing here can drift. A `doi`
+# field is added once the first release has been archived.
+cff-version: 1.2.0
+message: "If you use MeanFlux in your research, please cite it as below."
+type: software
+title: MeanFlux
+abstract: "A PyTorch library for mean field games of supply chains and the shortage risk they imply."
+authors:
+  - family-names: Sharifi
+    given-names: Navid
+    orcid: "https://orcid.org/0009-0006-1315-3403"
+  - name: MeanFlux contributors
+repository-code: "https://github.com/navidsharifi/meanflux"
+url: "https://navidsharifi.github.io/meanflux/"
+license: MIT
+keywords:
+  - mean field games
+  - Hamilton-Jacobi-Bellman equation
+  - Fokker-Planck equation
+  - supply chain
+  - inventory risk
+  - PyTorch

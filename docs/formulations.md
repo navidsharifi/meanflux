@@ -1,0 +1,122 @@
+---
+icon: lucide/sigma
+---
+
+# Mathematical formulations
+
+This page states the equations that MeanFlux discretises. It currently
+covers the general mean field game system in one state dimension and the
+definitions of the shortage-risk functionals. The supply-chain model and
+the coupling between tiers will be documented here as the corresponding
+solvers are released.
+
+## Notation
+
+| Symbol | Meaning |
+| --- | --- |
+| $x \in \mathbb{R}$ | Inventory level of a firm. A negative value is a backlog. |
+| $m(t, x)$ | Density of the inventory levels in the population at time $t$. |
+| $u(t, x)$ | Value function of a representative firm. |
+| $\sigma$, $\nu = \sigma^2 / 2$ | Volatility and the diffusion coefficient it gives. |
+| $H(x, p)$ | Hamiltonian. |
+| $T$ | Time horizon. |
+
+## Mean field game system
+
+A representative firm controls the drift $\alpha_t$ of its state,
+
+$$
+dX_t = \alpha_t \, dt + \sigma \, dW_t ,
+$$
+
+where $W$ is a Brownian motion. Given the flow of densities $m$, the firm
+minimises
+
+$$
+\mathbb{E}\left[ \int_0^T \Big( L(X_t, \alpha_t) + f\big(X_t, m(t)\big) \Big) \, dt + g(X_T) \right],
+$$
+
+with a running cost $L$ that is convex in the control, a coupling cost $f$
+and a terminal cost $g$. The Hamiltonian is the Legendre transform
+
+$$
+H(x, p) = \sup_{\alpha} \big\{ -\alpha \, p - L(x, \alpha) \big\} .
+$$
+
+A mean field game equilibrium is a pair $(u, m)$ that solves the coupled
+system of Lasry and Lions[^1], which Huang, Malhamé and Caines derived
+independently[^2],
+
+$$
+\begin{aligned}
+-\partial_t u - \nu \, \partial_{xx} u + H(x, \partial_x u) &= f(x, m),
+& u(T, x) &= g(x), \\
+\partial_t m - \nu \, \partial_{xx} m - \partial_x \big( m \, \partial_p H(x, \partial_x u) \big) &= 0,
+& m(0, x) &= m_0(x) .
+\end{aligned}
+$$
+
+The first equation is a Hamilton-Jacobi-Bellman (HJB) equation that runs
+backward in time. It gives the optimal drift
+$\alpha^*(t, x) = -\partial_p H(x, \partial_x u(t, x))$. The second is a
+Fokker-Planck (FP) equation that runs forward in time and transports the
+density under that drift. The two are coupled because the cost $f$ depends
+on $m$ and the drift depends on $u$.
+
+## Stationary system
+
+The long-run behaviour is described by the ergodic system[^1]
+
+$$
+\begin{aligned}
+\lambda - \nu \, u'' + H(x, u') &= f(x, m), \\
+-\nu \, m'' - \big( m \, \partial_p H(x, u') \big)' &= 0,
+\qquad \int m \, dx = 1, \quad \int u \, dx = 0 ,
+\end{aligned}
+$$
+
+where the constant $\lambda$ is the long-run average cost and $m$ is the
+stationary density.
+
+## Uniqueness
+
+Suppose $H$ is strictly convex in $p$ and the coupling is monotone, that is
+
+$$
+\int \big( f(x, m_1) - f(x, m_2) \big) \, \big( m_1(x) - m_2(x) \big) \, dx \ge 0
+$$
+
+for all densities $m_1$ and $m_2$. Then the system has at most one
+classical solution[^1].
+
+## Discretisation
+
+The solvers follow the finite-difference scheme of Achdou and
+Capuzzo-Dolcetta[^3]. Time is discretised with implicit Euler steps and the
+Hamiltonian with a monotone upwind numerical Hamiltonian. The discrete FP
+operator is the transpose of the linearised discrete HJB operator. This
+construction conserves the total mass of the density and keeps it
+non-negative.
+
+## Shortage risk
+
+Risk is measured on the equilibrium density. The stockout probability and
+the expected backlog at time $t$ are
+
+$$
+\pi(t) = \int_{-\infty}^{0} m(t, x) \, dx ,
+\qquad
+B(t) = \int_{\mathbb{R}} x^- \, m(t, x) \, dx ,
+$$
+
+with $x^- = \max(-x, 0)$. The conditional value-at-risk of the shortfall at
+level $\alpha \in (0, 1)$ uses the formula of Rockafellar and Uryasev[^4],
+
+$$
+\mathrm{CVaR}_\alpha = \min_{\eta \in \mathbb{R}} \left\{ \eta + \frac{1}{1 - \alpha} \int_{\mathbb{R}} \big( x^- - \eta \big)^+ \, m(T, x) \, dx \right\} .
+$$
+
+[^1]: J.-M. Lasry and P.-L. Lions (2007). Mean field games. *Japanese Journal of Mathematics*, 2(1), 229-260.
+[^2]: M. Huang, R. P. Malhamé and P. E. Caines (2006). Large population stochastic dynamic games. *Communications in Information and Systems*, 6(3), 221-252.
+[^3]: Y. Achdou and I. Capuzzo-Dolcetta (2010). Mean field games: numerical methods. *SIAM Journal on Numerical Analysis*, 48(3), 1136-1162.
+[^4]: R. T. Rockafellar and S. Uryasev (2000). Optimization of conditional value-at-risk. *Journal of Risk*, 2(3), 21-41.
