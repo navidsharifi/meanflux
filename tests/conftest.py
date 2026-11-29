@@ -1,10 +1,20 @@
 """Shared pytest fixtures for the MeanFlux test suite."""
 
 import os
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
 from hypothesis import settings
+
+from tests.fixture_types import HostSyncCounter
+
+# Converting a tensor to a Python value blocks until the device has produced
+# that value. These are the conversions a solver loop can reach.
+HOST_CONVERSIONS = ("__bool__", "__int__", "__float__", "__index__", "item", "tolist")
 
 FLOAT_DTYPES = (torch.float32, torch.float64)
 
@@ -53,3 +63,40 @@ def device(request: pytest.FixtureRequest) -> torch.device:
         The CPU device, then the CUDA device.
     """
     return torch.device(request.param)
+
+
+@pytest.fixture
+def host_sync_counter() -> HostSyncCounter:
+    """Return a context manager that records tensor-to-host conversions.
+
+    Counting the conversions gives an exact count of the host
+    synchronisations a routine issues, and it works on the CPU as well, so
+    the budgets hold on every CI runner. On a CUDA device the stricter check
+    is `torch.cuda.set_sync_debug_mode("error")`, which also catches
+    synchronisations inside PyTorch operators.
+
+    Returns:
+        A context manager that yields a list, extended with the name of
+        each conversion performed inside the block.
+    """
+
+    @contextmanager
+    def counter() -> Iterator[list[str]]:
+        syncs: list[str] = []
+
+        def counting(name: str, original: Callable[..., Any]) -> Callable[..., Any]:
+            def wrapper(tensor: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+                syncs.append(name)
+                return original(tensor, *args, **kwargs)
+
+            return wrapper
+
+        with ExitStack() as stack:
+            for name in HOST_CONVERSIONS:
+                original = getattr(torch.Tensor, name)
+                stack.enter_context(
+                    patch.object(torch.Tensor, name, counting(name, original))
+                )
+            yield syncs
+
+    return counter

@@ -73,11 +73,11 @@ meanflux = ["py.typed"]
 
 [tool.pytest.ini_options]
 minversion = "8.0"
-testpaths = ["tests"]
+testpaths = ["tests", "meanflux"]
 # Benchmarks run once as plain tests by default; `--benchmark-enable` times
-# them. Unknown markers and config keys are errors, so a typo cannot silently
-# deselect a test.
-addopts = "-q --benchmark-disable --strict-markers --strict-config"
+# them. The examples in docstrings run as doctests. Unknown markers and
+# config keys are errors, so a typo cannot silently deselect a test.
+addopts = "-q --benchmark-disable --strict-markers --strict-config --import-mode=importlib --doctest-modules"
 pythonpath = ["."]
 xfail_strict = true
 # A warning is a defect until it has been looked at. Add a narrow `ignore`
@@ -144,6 +144,14 @@ ban-relative-imports = "all"
 [tool.mypy]
 python_version = "3.11"
 files = ["meanflux", "tests"]
+# `tests/` mirrors the package, so test modules in different folders share
+# names. Module names are therefore taken from the path, as with pytest's
+# `importlib` import mode.
+explicit_package_bases = true
 strict = true
+# These PyTorch modules define `broadcast_tensors`, `broadcast_shapes` and
+# `Tensor.backward` without annotations. Calls into them are allowed, and
+# every other untyped call stays an error.
+untyped_calls_exclude = ["torch.functional", "torch._tensor"]
 warn_unreachable = true
 enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
