@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.eggs/
+
+# Environments
+.venv/
+venv/
+.env
+
+# Tooling caches and reports
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.benchmarks/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Docs build output
+/site
+
+# Run-time outputs of examples and tutorials (scripts are tracked, outputs are not)
+examples/**/outputs/
+tutorials/**/outputs/
+tutorials/**/*.png
+tutorials/**/*.gif
+tutorials/**/*.mp4
+tutorials/**/*.csv
+docs/assets/figures/
+
+# Local editor settings (machine-specific interpreter path)
+.vscode/
+
+# Private: agent instructions, tracker, unpublished research
+AGENTS.md
+CLAUDE.md
+Claude.md
+.claude/
+.github/copilot-instructions.md
+.github/Claude.md
+progress/
+research/
