@@ -1,0 +1,149 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "meanflux"
+dynamic = ["version"]
+description = "A PyTorch library for mean field games of supply chains and the shortage risk they imply."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "MeanFlux contributors" }]
+keywords = [
+  "mean field games",
+  "partial differential equations",
+  "supply chain",
+  "inventory",
+  "risk",
+  "scientific computing",
+]
+classifiers = [
+  "Development Status :: 2 - Pre-Alpha",
+  "Intended Audience :: Science/Research",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Scientific/Engineering :: Mathematics",
+  "Typing :: Typed",
+]
+dependencies = ["torch>=2.2"]
+
+[project.urls]
+Homepage = "https://github.com/navidsharifi/meanflux"
+Documentation = "https://navidsharifi.github.io/meanflux/"
+Repository = "https://github.com/navidsharifi/meanflux"
+Issues = "https://github.com/navidsharifi/meanflux/issues"
+
+[project.optional-dependencies]
+optora = ["optora>=0.4"]
+dev = [
+  "build>=1.2",
+  "pytest>=8",
+  "pytest-cov>=6",
+  "pytest-benchmark>=5.3.1",
+  "hypothesis>=6.100",
+  "ruff>=0.5",
+  "mypy>=1.10",
+  "pre-commit>=3.7",
+  "twine>=5",
+  # Test-only reference solvers (tests/oracles.py). Never a runtime dependency.
+  "scipy>=1.11",
+]
+docs = ["zensical>=0.0.11", "mkdocstrings-python>=1.10", "matplotlib>=3.8"]
+tutorials = ["matplotlib>=3.8"]
+
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.dynamic]
+version = { attr = "meanflux._version.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["meanflux*"]
+
+# PEP 561 marker, so that downstream type checkers read the inline hints.
+[tool.setuptools.package-data]
+meanflux = ["py.typed"]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+# Benchmarks run once as plain tests by default; `--benchmark-enable` times
+# them. Unknown markers and config keys are errors, so a typo cannot silently
+# deselect a test.
+addopts = "-q --benchmark-disable --strict-markers --strict-config"
+pythonpath = ["."]
+xfail_strict = true
+# A warning is a defect until it has been looked at. Add a narrow `ignore`
+# entry, with the reason, for a warning that cannot be fixed here.
+filterwarnings = ["error"]
+markers = [
+  "gpu: needs a CUDA device and is skipped when none is available",
+  "slow: long reference computation, deselect with -m 'not slow'",
+]
+
+# Coverage gate enforced in CI by `pytest --cov`; `fail_under` is its single
+# source of truth.
+[tool.coverage.run]
+source = ["meanflux"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 98
+show_missing = true
+skip_covered = true
+exclude_also = ["raise NotImplementedError", "if TYPE_CHECKING:"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+extend-exclude = ["progress", "research"]
+
+[tool.ruff.lint]
+select = [
+  "E",    # pycodestyle errors
+  "W",    # pycodestyle warnings
+  "F",    # pyflakes
+  "I",    # import order
+  "UP",   # modern syntax for the minimum Python version
+  "B",    # likely bugs
+  "SIM",  # simplifications
+  "C4",   # comprehensions
+  "PIE",  # redundant constructs
+  "PT",   # pytest style
+  "PERF", # avoidable Python-level overhead
+  "RUF",  # ruff-specific checks
+  "D",    # docstrings
+  "TID",  # import hygiene
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+# `torch` is the only runtime dependency. The lint rule keeps it that way
+# before a reviewer has to notice.
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"numpy".msg = "meanflux is pure PyTorch at runtime. Use torch."
+"scipy".msg = "meanflux is pure PyTorch at runtime. scipy is for tests only."
+"matplotlib".msg = "No plotting inside the package. Plots belong in tutorials/."
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D1", "TID251"]
+"tutorials/**" = ["TID251"]
+"tools/**" = ["TID251"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["meanflux", "tests"]
+strict = true
+warn_unreachable = true
+enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
