@@ -119,6 +119,61 @@ jobs:
           cd "$RUNNER_TEMP"
           "$python" -c "import meanflux; print('meanflux', meanflux.__version__)"
 
+  # Times tests/benchmarks/ on this commit and, on a pull request, on its
+  # base commit in the same job. It fails when the minimum time of a
+  # benchmark that both commits define regresses by more than
+  # BENCHMARK_MAX_REGRESSION. The threshold sits above shared-runner noise,
+  # so it catches gross regressions. The exact host-sync budgets are
+  # enforced by every job of the test matrix.
+  benchmarks:
+    name: benchmarks
+    runs-on: ubuntu-latest
+    env:
+      BENCHMARK_MAX_REGRESSION: 50%
+      # Inside the checkout, because pytest-benchmark fails to report a
+      # machine change for storage outside the working directory
+      # (ionelmc/pytest-benchmark#217).
+      BENCHMARK_STORAGE: ${{ github.workspace }}/.benchmarks
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: python -m pip install -U pip
+      - run: python -m pip install torch --index-url ${{ env.TORCH_INDEX_URL }}
+      # This commit's toolchain is installed first, so both commits are
+      # timed with the same tools.
+      - run: python -m pip install -e ".[dev]"
+      # The base runs its own suite, so a base without one is skipped.
+      - name: Benchmark the base commit
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git worktree add "$RUNNER_TEMP/base" "$BASE_SHA"
+          cd "$RUNNER_TEMP/base"
+          if [ -d tests/benchmarks ]; then
+            python -m pip install -e ".[dev]"
+            python -m pytest tests/benchmarks --benchmark-enable --benchmark-only \
+              --benchmark-storage="file://$BENCHMARK_STORAGE" --benchmark-save=base
+          fi
+      # Points the editable install back at this commit after the base run.
+      - run: python -m pip install -e ".[dev]"
+      - name: Benchmark this commit against the base
+        shell: bash
+        run: |
+          compare=()
+          if compgen -G "$BENCHMARK_STORAGE/*/*_base.json" > /dev/null; then
+            compare=(--benchmark-compare "--benchmark-compare-fail=min:$BENCHMARK_MAX_REGRESSION")
+          fi
+          python -m pytest tests/benchmarks --benchmark-enable --benchmark-only \
+            --benchmark-storage="file://$BENCHMARK_STORAGE" "${compare[@]}"
+
   # Single required status check for branch protection, so the matrix above
   # can change without editing the protection rules.
   gate:
@@ -128,6 +183,7 @@ jobs:
       - tests
       - quality
       - package
+      - benchmarks
     runs-on: ubuntu-latest
     steps:
       - name: Require every CI job to succeed

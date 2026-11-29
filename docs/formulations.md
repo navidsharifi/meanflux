@@ -98,6 +98,21 @@ operator is the transpose of the linearised discrete HJB operator. This
 construction conserves the total mass of the density and keeps it
 non-negative.
 
+Each implicit step of either equation is a tridiagonal linear system per
+scenario and per node, with row $i$
+
+$$
+a_i \, x_{i-1} + b_i \, x_i + c_i \, x_{i+1} = d_i .
+$$
+
+The monotone scheme makes these matrices diagonally dominant by rows, so
+they can be solved without pivoting[^5]. MeanFlux solves all of them at
+once with a hybrid of parallel cyclic reduction and the Thomas
+algorithm[^6]. Reduction levels split every system into independent
+interleaved subsystems until there are enough of them to occupy the
+device, and the Thomas algorithm then solves each subsystem in a few
+sequential steps. The [API reference](api/numerics.md) gives the details.
+
 ## Shortage risk
 
 Risk is measured on the equilibrium density. The stockout probability and
@@ -120,3 +135,5 @@ $$
 [^2]: M. Huang, R. P. Malhamé and P. E. Caines (2006). Large population stochastic dynamic games. *Communications in Information and Systems*, 6(3), 221-252.
 [^3]: Y. Achdou and I. Capuzzo-Dolcetta (2010). Mean field games: numerical methods. *SIAM Journal on Numerical Analysis*, 48(3), 1136-1162.
 [^4]: R. T. Rockafellar and S. Uryasev (2000). Optimization of conditional value-at-risk. *Journal of Risk*, 2(3), 21-41.
+[^5]: N. J. Higham (2002). *Accuracy and Stability of Numerical Algorithms*, 2nd edition, Section 9.5. SIAM.
+[^6]: Y. Zhang, J. Cohen and J. D. Owens (2010). Fast tridiagonal solvers on the GPU. *Proceedings of the 15th ACM SIGPLAN Symposium on Principles and Practice of Parallel Programming*, 127-136.

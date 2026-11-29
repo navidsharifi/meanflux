@@ -55,9 +55,14 @@ checked by the linter or by `tests/test_architecture.py`.
 - Every routine accepts leading batch dimensions and returns tensors on the
   device and with the dtype of its inputs. Nothing changes a global PyTorch
   default.
-- No Python loop over nodes, scenarios or grid points. No `.item()`,
-  `.cpu()`, or Python `if` on a tensor value inside a solver iteration,
-  because each of them forces the device to synchronise with the host.
+- No Python loop over nodes or scenarios. A loop over time steps or over
+  the levels of an algorithm is fine when its length follows from tensor
+  shapes and each iteration works on the whole batch at once.
+- No `.item()`, `.cpu()`, or Python `if` on a tensor value inside a solver
+  iteration, because each of them forces the device to synchronise with
+  the host. `tests/conftest.py` provides `host_sync_counter` to check this.
+- When the fastest algorithm depends on the batch size or the device,
+  choose it from shapes and device properties, never from tensor values.
 - Solvers are stateless, and problem and result containers are immutable.
 - Modules live at `meanflux/<area>/<module>.py`, and each one has a test
   file at `tests/<area>/test_<module>.py`.
@@ -66,6 +71,34 @@ checked by the linter or by `tests/test_architecture.py`.
   solution or a dense linear-algebra reference in `tests/oracles.py`.
 - Mass conservation, non-negativity of the density and monotonicity of the
   scheme are tested as invariants, not assumed.
+
+## Naming
+
+Names follow the conventions of PyTorch and of the scientific Python
+libraries, so that the interface reads as familiar. Part of this is checked
+by the linter and by `tests/test_architecture.py`.
+
+| Object | Convention | Example |
+| --- | --- | --- |
+| Module | lowercase snake_case noun, one concept per module | `tridiagonal.py` |
+| Class | CapWords noun, with the concept as the suffix | `OrderRateHamiltonian` |
+| Abstract base class | the bare concept | `Hamiltonian`, `Solver` |
+| Problem, result, solver | one shared stem | `<Stem>Problem`, `<Stem>Result`, `<Stem>Solver` |
+| Function that acts | `verb_object`, as in `torch.linalg` | `solve_tridiagonal` |
+| Function that returns a quantity | noun phrase | `stockout_probability` |
+| Argument | full descriptive word | `diagonal`, `rhs`, `max_iter`, `tol` |
+| Private name | leading underscore | `_reduce`, `_version.py` |
+| Test | `test_` and the behaviour in plain words | `test_batched_solve_equals_looped_solves` |
+
+- A solver is run with `solver.solve(problem)`. The package root holds no
+  workflow function.
+- A name is public only when it is listed in the `__all__` of its module.
+  The subpackage re-exports it, and everything else starts with an
+  underscore.
+- Use one term per concept across code, docstrings and docs, and prefer the
+  term of the cited literature. Reuse the argument names of PyTorch
+  (`dim`, `dtype`, `device`, `generator`) where they apply.
+- Modules named `utils`, `helpers`, `misc` or `common` are not accepted.
 
 ## Code style
 
@@ -81,8 +114,10 @@ checked by the linter or by `tests/test_architecture.py`.
 ## Performance changes
 
 A change to a solver or to a routine in `meanflux/numerics/` should come
-with a benchmark in `tests/benchmarks/`. To compare against `main`, run the
-benchmarks before and after your change.
+with a benchmark in `tests/benchmarks/`. Each benchmark asserts an exact
+host-synchronisation budget, and CI compares its time against the base
+commit of the pull request. To compare locally, run the benchmarks before
+and after your change on an otherwise idle machine.
 
 ```bash
 pytest tests/benchmarks --benchmark-enable --benchmark-only --benchmark-save=base
