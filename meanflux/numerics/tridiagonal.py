@@ -60,8 +60,8 @@ import torch.nn.functional as F
 
 __all__ = ["solve_tridiagonal"]
 
-SYSTEMS_PER_MULTIPROCESSOR = 1024
-SYSTEMS_PER_CPU_THREAD = 256
+_SYSTEMS_PER_MULTIPROCESSOR = 1024
+_SYSTEMS_PER_CPU_THREAD = 256
 
 
 def solve_tridiagonal(
@@ -141,8 +141,8 @@ def _target_systems(device_type: str, device_index: int | None) -> int:
     """Return the number of independent systems that occupies a device."""
     if device_type == "cuda":
         properties = torch.cuda.get_device_properties(device_index)
-        return SYSTEMS_PER_MULTIPROCESSOR * properties.multi_processor_count
-    return SYSTEMS_PER_CPU_THREAD * torch.get_num_threads()
+        return _SYSTEMS_PER_MULTIPROCESSOR * properties.multi_processor_count
+    return _SYSTEMS_PER_CPU_THREAD * torch.get_num_threads()
 
 
 def _reduction_levels(size: int, systems: int, device: torch.device) -> int:

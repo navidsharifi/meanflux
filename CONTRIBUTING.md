@@ -72,6 +72,34 @@ checked by the linter or by `tests/test_architecture.py`.
 - Mass conservation, non-negativity of the density and monotonicity of the
   scheme are tested as invariants, not assumed.
 
+## Naming
+
+Names follow the conventions of PyTorch and of the scientific Python
+libraries, so that the interface reads as familiar. Part of this is checked
+by the linter and by `tests/test_architecture.py`.
+
+| Object | Convention | Example |
+| --- | --- | --- |
+| Module | lowercase snake_case noun, one concept per module | `tridiagonal.py` |
+| Class | CapWords noun, with the concept as the suffix | `OrderRateHamiltonian` |
+| Abstract base class | the bare concept | `Hamiltonian`, `Solver` |
+| Problem, result, solver | one shared stem | `<Stem>Problem`, `<Stem>Result`, `<Stem>Solver` |
+| Function that acts | `verb_object`, as in `torch.linalg` | `solve_tridiagonal` |
+| Function that returns a quantity | noun phrase | `stockout_probability` |
+| Argument | full descriptive word | `diagonal`, `rhs`, `max_iter`, `tol` |
+| Private name | leading underscore | `_reduce`, `_version.py` |
+| Test | `test_` and the behaviour in plain words | `test_batched_solve_equals_looped_solves` |
+
+- A solver is run with `solver.solve(problem)`. The package root holds no
+  workflow function.
+- A name is public only when it is listed in the `__all__` of its module.
+  The subpackage re-exports it, and everything else starts with an
+  underscore.
+- Use one term per concept across code, docstrings and docs, and prefer the
+  term of the cited literature. Reuse the argument names of PyTorch
+  (`dim`, `dtype`, `device`, `generator`) where they apply.
+- Modules named `utils`, `helpers`, `misc` or `common` are not accepted.
+
 ## Code style
 
 - Type hints on every function. `mypy` runs in strict mode on the package
