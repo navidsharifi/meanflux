@@ -1,0 +1,26 @@
+# Keeps the pinned GitHub Actions and the Python tooling current. Actions are
+# pinned by commit hash in the workflows, and Dependabot moves the hash and
+# the version comment together.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: ci
+
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      python:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: build

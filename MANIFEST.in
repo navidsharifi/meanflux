@@ -1,0 +1,35 @@
+# The source distribution ships the same surface as the wheel: meanflux/
+# plus the essential top-level files. `tool.setuptools.packages.find`
+# already restricts the wheel to `meanflux*`, and this file makes the sdist
+# match on purpose.
+
+include LICENSE
+include README.md
+include pyproject.toml
+
+# Never ship documentation, tutorials, examples, the private tracker and
+# research notes, the built docs site, tests, or tooling.
+prune examples
+prune tutorials
+prune docs
+prune progress
+prune research
+prune site
+prune tests
+prune tools
+prune .github
+prune .vscode
+
+# No binary media, notebooks, or data files, wherever they appear.
+global-exclude *.png
+global-exclude *.jpg
+global-exclude *.jpeg
+global-exclude *.gif
+global-exclude *.webp
+global-exclude *.svg
+global-exclude *.mp4
+global-exclude *.mov
+global-exclude *.csv
+global-exclude *.ipynb
+global-exclude __pycache__
+global-exclude *.py[co]

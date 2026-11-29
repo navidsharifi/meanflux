@@ -1,0 +1,106 @@
+# Contributing to MeanFlux
+
+Thank you for your interest in MeanFlux. Bug fixes, documentation, tests,
+performance work and new solvers are all welcome.
+
+## Quick start
+
+MeanFlux needs Python 3.11 or newer. Clone your fork, create a virtual
+environment, install PyTorch, then install the package in editable mode.
+
+```powershell
+git clone https://github.com/<your-github-username>/meanflux.git
+cd meanflux
+python -m venv .venv
+.venv\Scripts\activate          # Linux and macOS: source .venv/bin/activate
+pip install torch --index-url https://download.pytorch.org/whl/cu132
+pip install -e ".[dev,docs]"
+pre-commit install
+```
+
+The `cu132` index gives a CUDA 13.2 build. The selector at
+<https://pytorch.org/get-started/locally/> lists the command for other CUDA
+versions and for a CPU-only build.
+
+## Development workflow
+
+1. Comment on the issue you want to take, so that two people do not work on
+   the same thing.
+2. Create a short-lived branch from an up-to-date `main`.
+3. Make the change, with tests.
+4. Run the checks below.
+5. Commit with a [Conventional Commits](https://www.conventionalcommits.org/)
+   message, for example `feat(numerics): add batched tridiagonal solve`.
+6. Open a pull request that links the issue.
+
+```bash
+pytest --cov                  # tests and the coverage gate
+ruff check . && ruff format --check .
+mypy
+zensical build --clean        # when docs or docstrings changed
+```
+
+Tests marked `gpu` run only when a CUDA device is present. The hosted CI
+runners have none, so please run `pytest -m gpu` locally if your change
+touches tensor code and you have a GPU.
+
+## Design rules
+
+These rules keep the library fast and easy to extend. Several of them are
+checked by the linter or by `tests/test_architecture.py`.
+
+- `torch` is the only runtime dependency. An optional integration is
+  imported inside the function that needs it and raises an `ImportError`
+  that names the extra to install.
+- Every routine accepts leading batch dimensions and returns tensors on the
+  device and with the dtype of its inputs. Nothing changes a global PyTorch
+  default.
+- No Python loop over nodes, scenarios or grid points. No `.item()`,
+  `.cpu()`, or Python `if` on a tensor value inside a solver iteration,
+  because each of them forces the device to synchronise with the host.
+- Solvers are stateless, and problem and result containers are immutable.
+- Modules live at `meanflux/<area>/<module>.py`, and each one has a test
+  file at `tests/<area>/test_<module>.py`.
+- The finite-difference solver is the reference. A new solver is tested
+  against it, and a new numerical routine is tested against a closed-form
+  solution or a dense linear-algebra reference in `tests/oracles.py`.
+- Mass conservation, non-negativity of the density and monotonicity of the
+  scheme are tested as invariants, not assumed.
+
+## Code style
+
+- Type hints on every function. `mypy` runs in strict mode on the package
+  and the tests.
+- Google-style docstrings. Mathematics is standard LaTeX, `$...$` inline
+  and `$$...$$` for display, and a docstring that contains a backslash is a
+  raw string.
+- Comments only where the numerical logic is not obvious from the code.
+- Keep the diff to what the issue asks for. If you notice something else,
+  open a separate issue with a `Done when` line.
+
+## Performance changes
+
+A change to a solver or to a routine in `meanflux/numerics/` should come
+with a benchmark in `tests/benchmarks/`. To compare against `main`, run the
+benchmarks before and after your change.
+
+```bash
+pytest tests/benchmarks --benchmark-enable --benchmark-only --benchmark-save=base
+pytest tests/benchmarks --benchmark-enable --benchmark-only --benchmark-compare
+```
+
+## Pull request checklist
+
+- Tests pass and coverage meets the gate in `pyproject.toml`.
+- `ruff check`, `ruff format --check` and `mypy` pass.
+- New public names are exported in `meanflux/__init__.py` and documented.
+- Commit messages, the pull request title and its description name people
+  only. Please leave out attribution lines for AI tools.
+
+## Releases
+
+A maintainer bumps `meanflux/_version.py`, merges, and pushes a tag
+`vX.Y.Z`. The release workflow checks that the tag matches the version,
+builds the distributions and publishes them to PyPI through Trusted
+Publishing. Versions follow [Semantic Versioning](https://semver.org/).
+Before 1.0.0 a minor release may change the public interface.

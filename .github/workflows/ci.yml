@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Hosted runners have no GPU, so CI installs the CPU build of PyTorch. Tests
+  # marked `gpu` are skipped here and run on a developer machine.
+  TORCH_INDEX_URL: https://download.pytorch.org/whl/cpu
+  # The default 5 retries of pip back off for about 8 seconds in total, too
+  # short to ride out a transient runner DNS outage.
+  PIP_RETRIES: "10"
+
+jobs:
+  tests:
+    name: tests (${{ matrix.os }}, ${{ matrix.python-version }}, torch ${{ matrix.torch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+        python-version:
+          - "3.11"
+          - "3.12"
+          - "3.13"
+          - "3.14"
+        torch:
+          - latest
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+            torch: minimum
+          - os: macos-latest
+            python-version: "3.11"
+            torch: minimum
+          - os: windows-latest
+            python-version: "3.11"
+            torch: minimum
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      # The floor is read from pyproject.toml so it has a single source of
+      # truth. PyTorch < 2.3 is built against NumPy 1.x, hence `numpy<2`.
+      - name: Pin the minimum supported PyTorch
+        if: matrix.torch == 'minimum'
+        shell: bash
+        run: |
+          floor=$(sed -n 's/^dependencies = \["torch>=\([0-9.]*\)".*/\1/p' pyproject.toml)
+          test -n "$floor"
+          printf 'torch==%s.*\nnumpy<2\n' "$floor" > "$RUNNER_TEMP/minimum.txt"
+          echo "PIP_CONSTRAINT=$RUNNER_TEMP/minimum.txt" >> "$GITHUB_ENV"
+      - run: python -m pip install -U pip
+      - run: python -m pip install torch --index-url ${{ env.TORCH_INDEX_URL }}
+      - run: python -m pip install -e ".[dev]"
+      - run: python -c "import torch; print('torch', torch.__version__)"
+      - run: pytest --cov
+
+  quality:
+    name: lint, types, docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: python -m pip install -U pip
+      - run: python -m pip install torch --index-url ${{ env.TORCH_INDEX_URL }}
+      - run: python -m pip install -e ".[dev,docs]"
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: mypy
+      - run: zensical build --clean
+
+  # Builds the distributions, then installs the wheel into a clean
+  # environment and imports it from outside the checkout, so a file missing
+  # from the wheel fails here and not after a release.
+  package:
+    name: build and smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: python -m pip install -U pip build twine
+      - run: python -m build
+      - run: twine check --strict dist/*
+      - name: Install the wheel in a clean environment and import it
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/smoke"
+          python="$RUNNER_TEMP/smoke/bin/python"
+          "$python" -m pip install torch --index-url "$TORCH_INDEX_URL"
+          "$python" -m pip install dist/*.whl
+          cd "$RUNNER_TEMP"
+          "$python" -c "import meanflux; print('meanflux', meanflux.__version__)"
+
+  # Single required status check for branch protection, so the matrix above
+  # can change without editing the protection rules.
+  gate:
+    name: ci gate
+    if: always()
+    needs:
+      - tests
+      - quality
+      - package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every CI job to succeed
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
+        run: exit 1

@@ -1,0 +1,27 @@
+name: Bug report
+description: Something in MeanFlux gives a wrong result, crashes, or is slower than it should be.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, and what you got instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Minimal example
+      description: The shortest script that shows the problem. It is rendered as Python.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Paste the output of `python -m torch.utils.collect_env` and the MeanFlux version.
+      render: text
+    validations:
+      required: true
