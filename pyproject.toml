@@ -82,7 +82,13 @@ pythonpath = ["."]
 xfail_strict = true
 # A warning is a defect until it has been looked at. Add a narrow `ignore`
 # entry, with the reason, for a warning that cannot be fixed here.
-filterwarnings = ["error"]
+filterwarnings = [
+  "error",
+  # PyTorch probes for a Metal device on first use of autograd. The virtual
+  # GPU of the hosted macOS runners does not support Metal 2.0, and PyTorch
+  # says so once per process. MeanFlux never selects the MPS device itself.
+  "ignore:Skipping device Apple Paravirtual device:UserWarning",
+]
 markers = [
   "gpu: needs a CUDA device and is skipped when none is available",
   "slow: long reference computation, deselect with -m 'not slow'",
@@ -111,6 +117,7 @@ select = [
   "W",    # pycodestyle warnings
   "F",    # pyflakes
   "I",    # import order
+  "N",    # PEP 8 naming of modules, classes, functions and arguments
   "UP",   # modern syntax for the minimum Python version
   "B",    # likely bugs
   "SIM",  # simplifications
@@ -122,6 +129,10 @@ select = [
   "D",    # docstrings
   "TID",  # import hygiene
 ]
+
+# `import torch.nn.functional as F` is the convention of PyTorch itself.
+[tool.ruff.lint.pep8-naming]
+ignore-names = ["F"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
