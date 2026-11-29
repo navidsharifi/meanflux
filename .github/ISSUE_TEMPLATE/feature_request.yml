@@ -1,0 +1,25 @@
+name: Feature request
+description: A solver, model, risk functional, or other addition to MeanFlux.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Motivation
+      description: The problem this would solve. Cite the paper or method if there is one.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: What the public interface could look like, and where it fits in the package.
+    validations:
+      required: true
+  - type: input
+    id: done-when
+    attributes:
+      label: Done when
+      description: One line that states how to check the work is finished.
+    validations:
+      required: true
