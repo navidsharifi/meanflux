@@ -4,10 +4,13 @@ icon: lucide/book-open
 
 # API reference
 
-This reference is generated from the docstrings of the package. Every name
-listed in `meanflux.__all__` is part of the public interface. At this
-stage the package exposes its version only, and a page per subpackage is
-added as each one is released.
+This reference is generated from the docstrings of the package. A name is
+part of the public interface when it is listed in the `__all__` of
+`meanflux` or of one of its subpackages.
+
+| Subpackage | Contents |
+| --- | --- |
+| [`meanflux.numerics`](numerics.md) | Batched tridiagonal solver |
 
 ::: meanflux
     options:

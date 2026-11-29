@@ -21,7 +21,10 @@ nav = [
   { "Home" = "index.md" },
   { "Installation" = "installation.md" },
   { "Mathematical formulations" = "formulations.md" },
-  { "API reference" = "api/index.md" },
+  { "API reference" = [
+    { "Overview" = "api/index.md" },
+    { "Numerics" = "api/numerics.md" },
+  ] },
 ]
 
 # Math is rendered by KaTeX, see https://zensical.org/docs/authoring/math/

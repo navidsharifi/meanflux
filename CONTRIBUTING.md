@@ -55,9 +55,14 @@ checked by the linter or by `tests/test_architecture.py`.
 - Every routine accepts leading batch dimensions and returns tensors on the
   device and with the dtype of its inputs. Nothing changes a global PyTorch
   default.
-- No Python loop over nodes, scenarios or grid points. No `.item()`,
-  `.cpu()`, or Python `if` on a tensor value inside a solver iteration,
-  because each of them forces the device to synchronise with the host.
+- No Python loop over nodes or scenarios. A loop over time steps or over
+  the levels of an algorithm is fine when its length follows from tensor
+  shapes and each iteration works on the whole batch at once.
+- No `.item()`, `.cpu()`, or Python `if` on a tensor value inside a solver
+  iteration, because each of them forces the device to synchronise with
+  the host. `tests/conftest.py` provides `host_sync_counter` to check this.
+- When the fastest algorithm depends on the batch size or the device,
+  choose it from shapes and device properties, never from tensor values.
 - Solvers are stateless, and problem and result containers are immutable.
 - Modules live at `meanflux/<area>/<module>.py`, and each one has a test
   file at `tests/<area>/test_<module>.py`.
@@ -81,8 +86,10 @@ checked by the linter or by `tests/test_architecture.py`.
 ## Performance changes
 
 A change to a solver or to a routine in `meanflux/numerics/` should come
-with a benchmark in `tests/benchmarks/`. To compare against `main`, run the
-benchmarks before and after your change.
+with a benchmark in `tests/benchmarks/`. Each benchmark asserts an exact
+host-synchronisation budget, and CI compares its time against the base
+commit of the pull request. To compare locally, run the benchmarks before
+and after your change on an otherwise idle machine.
 
 ```bash
 pytest tests/benchmarks --benchmark-enable --benchmark-only --benchmark-save=base
