@@ -1,0 +1,129 @@
+"""Reference solutions and test problems for the MeanFlux test suite.
+
+The routines here are deliberately simple and independent of the package,
+so that a test compares the package against a different computation of the
+same quantity.
+"""
+
+import torch
+
+
+def tridiagonal_system(
+    *batch: int,
+    size: int,
+    device: torch.device | str = "cpu",
+    dtype: torch.dtype = torch.float64,
+    seed: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return a random tridiagonal system that is diagonally dominant by rows.
+
+    The off-diagonals are uniform on $[-1, 1]$ and each diagonal entry exceeds
+    the sum of the absolute off-diagonal entries of its row by at least one,
+    which is the property that the monotone schemes of MeanFlux produce.
+
+    Args:
+        *batch: Batch shape of the system.
+        size: Number of unknowns.
+        device: Device of the returned tensors.
+        dtype: Floating-point dtype of the returned tensors.
+        seed: Seed of the random generator, for reproducible problems.
+
+    Returns:
+        `(lower, diagonal, upper, rhs)`, each of shape `(*batch, size)`, with
+        `lower[..., 0]` and `upper[..., -1]` set to zero.
+    """
+    generator = torch.Generator().manual_seed(seed)
+    shape = (*batch, size)
+    lower = 2.0 * torch.rand(shape, generator=generator, dtype=torch.float64) - 1.0
+    upper = 2.0 * torch.rand(shape, generator=generator, dtype=torch.float64) - 1.0
+    lower[..., :1] = 0.0
+    upper[..., -1:] = 0.0
+    margin = 1.0 + torch.rand(shape, generator=generator, dtype=torch.float64)
+    diagonal = lower.abs() + upper.abs() + margin
+    rhs = torch.randn(shape, generator=generator, dtype=torch.float64)
+    return tuple(  # type: ignore[return-value]
+        tensor.to(device=device, dtype=dtype)
+        for tensor in (lower, diagonal, upper, rhs)
+    )
+
+
+def dense_tridiagonal(
+    lower: torch.Tensor, diagonal: torch.Tensor, upper: torch.Tensor
+) -> torch.Tensor:
+    """Assemble the dense matrix of a batch of tridiagonal systems.
+
+    Args:
+        lower: Sub-diagonal, shape `(*batch, n)`, first entry ignored.
+        diagonal: Diagonal, shape `(*batch, n)`.
+        upper: Super-diagonal, shape `(*batch, n)`, last entry ignored.
+
+    Returns:
+        The matrices, shape `(*batch, n, n)`.
+    """
+    lower, diagonal, upper = torch.broadcast_tensors(lower, diagonal, upper)
+    return (
+        torch.diag_embed(diagonal)
+        + torch.diag_embed(lower[..., 1:], offset=-1)
+        + torch.diag_embed(upper[..., :-1], offset=1)
+    )
+
+
+def solve_dense(
+    lower: torch.Tensor,
+    diagonal: torch.Tensor,
+    upper: torch.Tensor,
+    rhs: torch.Tensor,
+) -> torch.Tensor:
+    """Solve tridiagonal systems with `torch.linalg.solve` on dense matrices.
+
+    Args:
+        lower: Sub-diagonal, shape `(*batch, n)`, first entry ignored.
+        diagonal: Diagonal, shape `(*batch, n)`.
+        upper: Super-diagonal, shape `(*batch, n)`, last entry ignored.
+        rhs: Right-hand side, shape `(*batch, n)`.
+
+    Returns:
+        The solutions, with the broadcast shape of the inputs.
+    """
+    matrix = dense_tridiagonal(lower, diagonal, upper)
+    batch = torch.broadcast_shapes(matrix.shape[:-2], rhs.shape[:-1])
+    matrix = matrix.expand(*batch, *matrix.shape[-2:])
+    rhs = rhs.expand(*batch, rhs.shape[-1])
+    solution: torch.Tensor = torch.linalg.solve(matrix, rhs.unsqueeze(-1))
+    return solution.squeeze(-1)
+
+
+def solve_thomas(
+    lower: torch.Tensor,
+    diagonal: torch.Tensor,
+    upper: torch.Tensor,
+    rhs: torch.Tensor,
+) -> torch.Tensor:
+    """Solve tridiagonal systems with the Thomas algorithm.
+
+    This is Gaussian elimination without pivoting specialised to three
+    diagonals. It needs $O(n)$ work but $n$ sequential steps, each a Python
+    iteration over the grid. It is vectorised over the batch only, which
+    makes it a reference for accuracy and the baseline for the benchmarks.
+
+    Args:
+        lower: Sub-diagonal, shape `(*batch, n)`, first entry ignored.
+        diagonal: Diagonal, shape `(*batch, n)`.
+        upper: Super-diagonal, shape `(*batch, n)`, last entry ignored.
+        rhs: Right-hand side, shape `(*batch, n)`.
+
+    Returns:
+        The solutions, with the broadcast shape of the inputs.
+    """
+    lower, diagonal, upper, rhs = torch.broadcast_tensors(lower, diagonal, upper, rhs)
+    size = diagonal.shape[-1]
+    upper_reduced = [upper[..., 0] / diagonal[..., 0]]
+    rhs_reduced = [rhs[..., 0] / diagonal[..., 0]]
+    for i in range(1, size):
+        pivot = diagonal[..., i] - lower[..., i] * upper_reduced[-1]
+        upper_reduced.append(upper[..., i] / pivot)
+        rhs_reduced.append((rhs[..., i] - lower[..., i] * rhs_reduced[-1]) / pivot)
+    solution = [rhs_reduced[-1]]
+    for i in range(size - 2, -1, -1):
+        solution.append(rhs_reduced[i] - upper_reduced[i] * solution[-1])
+    return torch.stack(solution[::-1], dim=-1)
