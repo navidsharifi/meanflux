@@ -19,19 +19,22 @@ from tests.fixture_types import GuardedBenchmark, HostSyncCounter
 
 
 def pytest_benchmark_update_machine_info(machine_info: dict[str, Any]) -> None:
-    """Drop the current CPU clock from the machine info saved with a run.
+    """Drop the CPU clock readings from the machine info saved with a run.
 
-    On Linux `py-cpuinfo` reads the instantaneous frequency, so two runs on
-    one machine record different values, and every base-against-head
-    comparison would warn that the machine changed
-    (ionelmc/pytest-benchmark#255).
+    `py-cpuinfo` reads the instantaneous frequency for `hz_actual`, and also
+    for `hz_advertised` when the brand string of the processor names no
+    frequency, as on the AMD EPYC runners of GitHub. Two runs on one machine
+    then record different values, and the base-against-head comparison warns
+    that the machine changed (ionelmc/pytest-benchmark#255). The test suite
+    treats warnings as errors, so that warning would abort the run.
 
     Args:
         machine_info: Machine info about to be saved or compared, updated in
             place.
     """
-    for key in ("hz_actual", "hz_actual_friendly"):
-        machine_info["cpu"].pop(key, None)
+    cpu = machine_info["cpu"]
+    for key in [key for key in cpu if key.startswith("hz_")]:
+        del cpu[key]
 
 
 @pytest.fixture
