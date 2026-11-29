@@ -92,7 +92,19 @@ classical solution[^1].
 ## Discretisation
 
 The solvers follow the finite-difference scheme of Achdou and
-Capuzzo-Dolcetta[^3]. Time is discretised with implicit Euler steps and the
+Capuzzo-Dolcetta[^3]. The state is truncated to a bounded interval
+$[x_{\min}, x_{\max}]$ and both variables are discretised on uniform grids,
+
+$$
+x_i = x_{\min} + i \, h , \quad i = 0, \dots, N_x - 1 ,
+\qquad
+t_n = n \, \Delta t , \quad n = 0, \dots, N_t ,
+$$
+
+with $h = (x_{\max} - x_{\min}) / (N_x - 1)$ and $\Delta t = T / N_t$. These
+are the classes [`Grid` and `TimeGrid`](api/core.md).
+
+Time is discretised with implicit Euler steps and the
 Hamiltonian with a monotone upwind numerical Hamiltonian. The discrete FP
 operator is the transpose of the linearised discrete HJB operator. This
 construction conserves the total mass of the density and keeps it

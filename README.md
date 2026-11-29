@@ -9,9 +9,10 @@ coupled system of Hamilton-Jacobi-Bellman and Fokker-Planck equations. It
 reports shortage risk (stockout probability, backlog, fill rate, tail risk
 and time to stockout) as differentiable functions of the model parameters.
 
-> The package installs and imports, but no solver has been released yet.
-> The repository scaffold, continuous integration and documentation site
-> are in place, and the numerical core is the next milestone.
+> No equilibrium solver has been released yet. The numerical core is being
+> built on `main`, and the
+> [API reference](https://navidsharifi.github.io/meanflux/api/) lists what
+> is implemented today.
 
 ## Scope
 
@@ -26,8 +27,9 @@ and time to stockout) as differentiable functions of the model parameters.
 
 ## Installation
 
-MeanFlux is not on PyPI yet. Install it from a clone, after installing the
-PyTorch build that matches your hardware.
+Version 0.0.1 on PyPI reserves the name and contains no functionality.
+Install MeanFlux from a clone, after installing the PyTorch build that
+matches your hardware.
 
 ```bash
 git clone https://github.com/navidsharifi/meanflux.git
