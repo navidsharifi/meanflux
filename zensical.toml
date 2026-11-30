@@ -23,6 +23,7 @@ nav = [
   { "Mathematical formulations" = "formulations.md" },
   { "API reference" = [
     { "Overview" = "api/index.md" },
+    { "Core" = "api/core.md" },
     { "Numerics" = "api/numerics.md" },
   ] },
 ]

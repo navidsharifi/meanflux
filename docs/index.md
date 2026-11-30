@@ -12,9 +12,10 @@ shortage risk is computed from the equilibrium inventory density.
 
 !!! warning "Pre-alpha"
 
-    The package installs and imports, but no solver has been released yet.
-    This site grows with the library, and each page states what is already
-    implemented.
+    No equilibrium solver has been released yet. This site documents the
+    development version on GitHub and grows with the library. The API
+    reference lists what is implemented today. Version 0.0.1 on PyPI is a
+    placeholder without functionality.
 
 ## Planned scope
 

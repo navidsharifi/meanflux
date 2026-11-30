@@ -13,12 +13,9 @@ from meanflux.numerics import solve_tridiagonal
 from meanflux.numerics.tridiagonal import _reduction_levels, _solve, _target_systems
 from tests.fixture_types import HostSyncCounter
 from tests.oracles import solve_dense, solve_thomas, tridiagonal_system
+from tests.tolerances import rounding_tolerance
 
 SIZES = (1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 64, 401)
-
-
-def _tolerance(dtype: torch.dtype) -> float:
-    return 1e-12 if dtype == torch.float64 else 1e-5
 
 
 @pytest.mark.parametrize("size", SIZES)
@@ -29,7 +26,7 @@ def test_matches_dense_solve(
 
     solution = solve_tridiagonal(*system)
 
-    tolerance = _tolerance(dtype)
+    tolerance = rounding_tolerance(dtype)
     torch.testing.assert_close(
         solution, solve_dense(*system), rtol=tolerance, atol=tolerance
     )
@@ -42,7 +39,7 @@ def test_every_number_of_reduction_levels_matches_dense_solve(
     system = tridiagonal_system(3, size=size, device=device, dtype=dtype)
     reference = solve_dense(*system)
 
-    tolerance = _tolerance(dtype)
+    tolerance = rounding_tolerance(dtype)
     for levels in range((size - 1).bit_length() + 1):
         torch.testing.assert_close(
             _solve(*system, levels=levels), reference, rtol=tolerance, atol=tolerance
@@ -92,6 +89,39 @@ def test_matches_thomas_on_a_large_grid(device: torch.device) -> None:
     system = tridiagonal_system(2, size=4097, device=device)
 
     torch.testing.assert_close(solve_tridiagonal(*system), solve_thomas(*system))
+
+
+def test_half_precision_is_solved_in_float32_and_rounded_back(
+    half_dtype: torch.dtype, device: torch.device
+) -> None:
+    system = tridiagonal_system(3, size=65, device=device, dtype=half_dtype)
+
+    solution = solve_tridiagonal(*system)
+
+    assert solution.dtype == half_dtype
+    reference = solve_dense(*(tensor.float() for tensor in system))
+    rounding = 2.0 * torch.finfo(half_dtype).eps
+    torch.testing.assert_close(
+        solution.float(), reference, rtol=rounding, atol=rounding
+    )
+
+
+def test_half_precision_gradients_keep_the_input_dtype(
+    half_dtype: torch.dtype,
+) -> None:
+    system = [
+        tensor.requires_grad_()
+        for tensor in tridiagonal_system(2, size=9, dtype=half_dtype)
+    ]
+
+    solve_tridiagonal(*system).float().sum().backward()
+
+    assert all(
+        tensor.grad is not None
+        and tensor.grad.dtype == half_dtype
+        and bool(tensor.grad.isfinite().all())
+        for tensor in system
+    )
 
 
 def test_preserves_device_and_dtype(device: torch.device, dtype: torch.dtype) -> None:

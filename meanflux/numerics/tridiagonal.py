@@ -58,6 +58,8 @@ from typing import Any, cast
 import torch
 import torch.nn.functional as F
 
+from meanflux.core.precision import working_dtype
+
 __all__ = ["solve_tridiagonal"]
 
 _SYSTEMS_PER_MULTIPROCESSOR = 1024
@@ -77,7 +79,9 @@ def solve_tridiagonal(
     other way round. The solve is differentiable with respect to all four
     inputs. Its backward pass costs one more tridiagonal solve, with the
     transposed matrix, and does not store intermediate results. The solve
-    never synchronises the device with the host.
+    never synchronises the device with the host. Half-precision inputs are
+    solved in float32 and the solution is rounded back, see
+    `meanflux.core.working_dtype`.
 
     Args:
         lower: Sub-diagonal $a$, shape `(*batch, n)`. Entry `lower[..., i]`
@@ -110,8 +114,11 @@ def solve_tridiagonal(
         torch.Size([1000, 401])
     """
     _validate(lower, diagonal, upper, rhs)
-    solution = _TridiagonalSolve.apply(lower, diagonal, upper, rhs)
-    return cast(torch.Tensor, solution)
+    dtype = working_dtype(diagonal)
+    solution = _TridiagonalSolve.apply(
+        lower.to(dtype), diagonal.to(dtype), upper.to(dtype), rhs.to(dtype)
+    )
+    return cast(torch.Tensor, solution).to(diagonal.dtype)
 
 
 def _validate(*tensors: torch.Tensor) -> None:

@@ -7,10 +7,11 @@ icon: lucide/download
 MeanFlux needs Python 3.11 or newer and PyTorch 2.2 or newer. PyTorch is
 its only runtime dependency.
 
-!!! note "Not on PyPI yet"
+!!! warning "The PyPI release is a placeholder"
 
-    MeanFlux has no published release at this stage. Install it from a
-    clone of the repository as shown below.
+    Version 0.0.1 on PyPI reserves the project name and contains no
+    functionality. This site documents the development version, so install
+    MeanFlux from a clone of the repository as shown below.
 
 ## 1. Create a virtual environment
 

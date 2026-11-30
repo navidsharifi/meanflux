@@ -88,6 +88,11 @@ filterwarnings = [
   # GPU of the hosted macOS runners does not support Metal 2.0, and PyTorch
   # says so once per process. MeanFlux never selects the MPS device itself.
   "ignore:Skipping device Apple Paravirtual device:UserWarning",
+  # pytest-benchmark raises this while pytest is still starting, where an
+  # error aborts the whole run with an internal error. It stays visible as a
+  # warning. `tests/benchmarks/conftest.py` removes the fields that differ
+  # between two runs on one machine.
+  "default:Benchmark machine_info is different",
 ]
 markers = [
   "gpu: needs a CUDA device and is skipped when none is available",
@@ -154,7 +159,7 @@ ban-relative-imports = "all"
 
 [tool.mypy]
 python_version = "3.11"
-files = ["meanflux", "tests"]
+files = ["meanflux", "tests", "tools"]
 # `tests/` mirrors the package, so test modules in different folders share
 # names. Module names are therefore taken from the path, as with pytest's
 # `importlib` import mode.

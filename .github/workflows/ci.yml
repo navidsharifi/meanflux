@@ -120,20 +120,20 @@ jobs:
           "$python" -c "import meanflux; print('meanflux', meanflux.__version__)"
 
   # Times tests/benchmarks/ on this commit and, on a pull request, on its
-  # base commit in the same job. It fails when the minimum time of a
-  # benchmark that both commits define regresses by more than
-  # BENCHMARK_MAX_REGRESSION. The threshold sits above shared-runner noise,
-  # so it catches gross regressions. The exact host-sync budgets are
-  # enforced by every job of the test matrix.
+  # base commit. A shared runner adds noise that only ever adds time and
+  # that drifts during a job, so the two commits run in alternation
+  # BENCHMARK_REPEATS times, and tools.benchmarks compares the best minimum
+  # each side reached. The job fails when a benchmark that both commits
+  # define is slower than the base by more than BENCHMARK_MAX_REGRESSION
+  # percent. This catches gross regressions. The exact host-sync budgets
+  # are enforced by every job of the test matrix.
   benchmarks:
     name: benchmarks
     runs-on: ubuntu-latest
     env:
-      BENCHMARK_MAX_REGRESSION: 50%
-      # Inside the checkout, because pytest-benchmark fails to report a
-      # machine change for storage outside the working directory
-      # (ionelmc/pytest-benchmark#217).
-      BENCHMARK_STORAGE: ${{ github.workspace }}/.benchmarks
+      BENCHMARK_MAX_REGRESSION: "50"
+      BENCHMARK_REPEATS: "3"
+      BENCHMARK_REPORTS: ${{ github.workspace }}/.benchmarks
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -145,34 +145,36 @@ jobs:
           cache: pip
       - run: python -m pip install -U pip
       - run: python -m pip install torch --index-url ${{ env.TORCH_INDEX_URL }}
-      # This commit's toolchain is installed first, so both commits are
-      # timed with the same tools.
+      # One toolchain, the one of this commit, times both commits.
       - run: python -m pip install -e ".[dev]"
-      # The base runs its own suite, so a base without one is skipped.
-      - name: Benchmark the base commit
+      - name: Check out the base commit
         if: github.event_name == 'pull_request'
-        shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          git worktree add "$RUNNER_TEMP/base" "$BASE_SHA"
-          cd "$RUNNER_TEMP/base"
-          if [ -d tests/benchmarks ]; then
-            python -m pip install -e ".[dev]"
-            python -m pytest tests/benchmarks --benchmark-enable --benchmark-only \
-              --benchmark-storage="file://$BENCHMARK_STORAGE" --benchmark-save=base
-          fi
-      # Points the editable install back at this commit after the base run.
-      - run: python -m pip install -e ".[dev]"
-      - name: Benchmark this commit against the base
+        run: git worktree add "$RUNNER_TEMP/base" "$BASE_SHA"
+      # `python -m pytest` puts the working directory first on the import
+      # path, so each run imports the meanflux of the checkout it runs in.
+      # The base runs its own suite, so a base without one is skipped.
+      - name: Time the base and this commit in alternation
         shell: bash
         run: |
-          compare=()
-          if compgen -G "$BENCHMARK_STORAGE/*/*_base.json" > /dev/null; then
-            compare=(--benchmark-compare "--benchmark-compare-fail=min:$BENCHMARK_MAX_REGRESSION")
-          fi
-          python -m pytest tests/benchmarks --benchmark-enable --benchmark-only \
-            --benchmark-storage="file://$BENCHMARK_STORAGE" "${compare[@]}"
+          mkdir -p "$BENCHMARK_REPORTS"
+          options=(--benchmark-enable --benchmark-only --benchmark-min-rounds=20 -p no:cacheprovider)
+          for repeat in $(seq "$BENCHMARK_REPEATS"); do
+            if [ -d "$RUNNER_TEMP/base/tests/benchmarks" ]; then
+              base_report="$BENCHMARK_REPORTS/base-$repeat.json"
+              (cd "$RUNNER_TEMP/base" && python -m pytest tests/benchmarks "${options[@]}" --benchmark-json="$base_report")
+            fi
+            head_report="$BENCHMARK_REPORTS/head-$repeat.json"
+            python -m pytest tests/benchmarks "${options[@]}" --benchmark-json="$head_report"
+          done
+      - name: Compare the best times
+        shell: bash
+        run: |
+          shopt -s nullglob
+          base_reports=("$BENCHMARK_REPORTS"/base-*.json)
+          head_reports=("$BENCHMARK_REPORTS"/head-*.json)
+          python -m tools.benchmarks --base "${base_reports[@]}" --head "${head_reports[@]}" --max-regression "$BENCHMARK_MAX_REGRESSION"
 
   # Single required status check for branch protection, so the matrix above
   # can change without editing the protection rules.

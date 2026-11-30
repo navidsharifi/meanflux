@@ -116,8 +116,10 @@ by the linter and by `tests/test_architecture.py`.
 A change to a solver or to a routine in `meanflux/numerics/` should come
 with a benchmark in `tests/benchmarks/`. Each benchmark asserts an exact
 host-synchronisation budget, and CI compares its time against the base
-commit of the pull request. To compare locally, run the benchmarks before
-and after your change on an otherwise idle machine.
+commit of the pull request. Timings on a shared runner are noisy, so CI
+runs the two commits in alternation several times and compares the best
+time each one reached (`tools/benchmarks.py`). To compare locally, run the
+benchmarks before and after your change on an otherwise idle machine.
 
 ```bash
 pytest tests/benchmarks --benchmark-enable --benchmark-only --benchmark-save=base
