@@ -159,7 +159,7 @@ ban-relative-imports = "all"
 
 [tool.mypy]
 python_version = "3.11"
-files = ["meanflux", "tests"]
+files = ["meanflux", "tests", "tools"]
 # `tests/` mirrors the package, so test modules in different folders share
 # names. Module names are therefore taken from the path, as with pytest's
 # `importlib` import mode.
