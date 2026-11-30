@@ -4,12 +4,17 @@ The rules are stated in `CONTRIBUTING.md`. Checking them here means a
 layout drift fails the test suite instead of waiting for a reviewer.
 """
 
+import dataclasses
 import importlib
+import inspect
 import re
 import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
+
+import pytest
+from torch import nn
 
 import meanflux
 
@@ -53,6 +58,77 @@ def _defined_public_names(module: ModuleType) -> set[str]:
         and not isinstance(value, ModuleType)
         and getattr(value, "__module__", module.__name__) == module.__name__
     }
+
+
+def _public_classes() -> dict[str, type]:
+    """Return the classes that the modules of the package list in `__all__`."""
+    return {
+        f"{module.as_posix()}:{name}": value
+        for module in _public_modules()
+        for name in _import(module).__all__
+        if inspect.isclass(value := getattr(_import(module), name))
+    }
+
+
+def _has_a_standard_kind(cls: type) -> bool:
+    """Tell whether a class is an `nn.Module` or a frozen dataclass, not both.
+
+    A class that holds tensors or computes is a module. A value object
+    without tensors and a result record is a frozen dataclass.
+    """
+    is_module = issubclass(cls, nn.Module)
+    if not dataclasses.is_dataclass(cls):
+        return is_module
+    # `dataclasses` exposes no public accessor for the `frozen` flag.
+    frozen = bool(inspect.getattr_static(cls, "__dataclass_params__").frozen)
+    return frozen and not is_module
+
+
+class _PlainClass:
+    pass
+
+
+@dataclasses.dataclass
+class _MutableDataclass:
+    size: int
+
+
+@dataclasses.dataclass(frozen=True)
+class _FrozenDataclass:
+    size: int
+
+
+class _FrozenDataclassSubclass(_FrozenDataclass):
+    pass
+
+
+@dataclasses.dataclass(eq=False)
+class _DataclassModule(nn.Module):
+    size: int
+
+
+def test_every_public_class_is_a_module_or_a_frozen_dataclass() -> None:
+    offenders = sorted(
+        name for name, cls in _public_classes().items() if not _has_a_standard_kind(cls)
+    )
+    assert not offenders
+
+
+@pytest.mark.parametrize(
+    ("cls", "expected"),
+    [
+        (nn.Identity, True),
+        (_FrozenDataclass, True),
+        (_FrozenDataclassSubclass, True),
+        (_PlainClass, False),
+        (_MutableDataclass, False),
+        (_DataclassModule, False),
+    ],
+)
+def test_only_modules_and_frozen_dataclasses_have_a_standard_kind(
+    cls: type, expected: bool
+) -> None:
+    assert _has_a_standard_kind(cls) is expected
 
 
 def test_module_and_package_names_are_lowercase_snake_case() -> None:
