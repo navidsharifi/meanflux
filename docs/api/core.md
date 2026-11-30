@@ -16,6 +16,16 @@ root, for example `from meanflux import Grid`.
         - Grid
         - TimeGrid
 
+## Supply network
+
+`SupplyNetwork` is a `torch.nn.Module`. Its edges are an index tensor that
+moves with `.to()`, together with any problem that holds the network.
+
+::: meanflux.core.network
+    options:
+      members:
+        - SupplyNetwork
+
 ## Precision
 
 ::: meanflux.core.precision
