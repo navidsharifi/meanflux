@@ -132,8 +132,19 @@ jobs:
     runs-on: ubuntu-latest
     env:
       BENCHMARK_MAX_REGRESSION: "50"
-      BENCHMARK_REPEATS: "3"
+      # An odd number, so that the median run is a run that happened.
+      BENCHMARK_REPEATS: "5"
       BENCHMARK_REPORTS: ${{ github.workspace }}/.benchmarks
+      # With its default thresholds glibc returns freed buffers to the
+      # operating system, and a solve then takes page faults for them in
+      # every round (about 2000 for 192 x 401 systems, 60000 for 6400 x
+      # 401). Whether a process does so depends on its heap layout, which
+      # made single runs twice as fast as others. Fixed thresholds keep the
+      # buffers, for the base and for the head alike. The largest value
+      # glibc accepts for the mmap threshold is 32 MiB.
+      MALLOC_TRIM_THRESHOLD_: "1073741824"
+      MALLOC_MMAP_THRESHOLD_: "33554432"
+      MALLOC_TOP_PAD_: "268435456"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -168,7 +179,7 @@ jobs:
             head_report="$BENCHMARK_REPORTS/head-$repeat.json"
             python -m pytest tests/benchmarks "${options[@]}" --benchmark-json="$head_report"
           done
-      - name: Compare the best times
+      - name: Compare the best and the median run
         shell: bash
         run: |
           shopt -s nullglob
