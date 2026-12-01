@@ -114,6 +114,16 @@ Every figure on this site is drawn in the browser from data that
 
     [:octicons-arrow-right-24: `meanflux.numerics`](api/numerics.md#upwind-operators)
 
+-   :lucide-sigma:{ .lg .middle } __Quadrature__
+
+    ---
+
+    `midpoint` integrates grid functions with the weights the scheme
+    conserves, and `lower_partial_moment` gives the stockout probability
+    and the expected backlog at any threshold, grid point or not.
+
+    [:octicons-arrow-right-24: `meanflux.numerics`](api/numerics.md#quadrature)
+
 -   :lucide-grid-3x3:{ .lg .middle } __Tridiagonal solver__
 
     ---

@@ -21,7 +21,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
-from tools.figures import network, operators, tridiagonal
+from tools.figures import network, operators, quadrature, tridiagonal
 
 __all__ = ["FIGURES", "OUTPUT", "render"]
 
@@ -31,6 +31,7 @@ OUTPUT = Path("docs/assets/figures")
 FIGURES: dict[str, Callable[[], dict[str, Any]]] = {
     "network": network.figure,
     "operators": operators.figure,
+    "quadrature": quadrature.figure,
     "tridiagonal": tridiagonal.figure,
 }
 """Every figure of the site, by name, with the function that computes its data."""

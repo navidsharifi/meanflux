@@ -420,6 +420,66 @@
   vertical-align: 0.2rem;
 }
 
+.md-typeset .mf-cell-bar {
+  fill: var(--md-default-fg-color--lightest);
+}
+
+.md-typeset .mf-cell-bar--below {
+  fill: var(--mf-orders);
+  opacity: 0.55;
+}
+
+.md-typeset .mf-line--probability {
+  stroke: var(--mf-series-0);
+}
+
+.md-typeset .mf-line--shortfall {
+  stroke: var(--mf-series-1);
+}
+
+.md-typeset .mf-marker--probability {
+  fill: var(--mf-series-0);
+}
+
+.md-typeset .mf-marker--shortfall {
+  fill: var(--mf-series-1);
+}
+
+.md-typeset .mf-axis-label--probability {
+  fill: var(--mf-series-0);
+}
+
+.md-typeset .mf-axis-label--shortfall {
+  fill: var(--mf-series-1);
+}
+
+.md-typeset .mf-key--probability::before {
+  border-radius: 50%;
+  background: var(--mf-series-0);
+}
+
+.md-typeset .mf-key--shortfall::before {
+  border-radius: 50%;
+  background: var(--mf-series-1);
+}
+
+.md-typeset .mf-threshold {
+  stroke: var(--md-default-fg-color);
+  stroke-width: 1.5;
+}
+
+.md-typeset .mf-threshold__handle {
+  fill: var(--md-default-bg-color);
+  stroke: var(--md-default-fg-color);
+  stroke-width: 2;
+  cursor: ew-resize;
+}
+
+.md-typeset .mf-draggable {
+  cursor: ew-resize;
+  touch-action: pan-y;
+}
+
 .md-typeset .mf-tooltip {
   position: absolute;
   z-index: 2;

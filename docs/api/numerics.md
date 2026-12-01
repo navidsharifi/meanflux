@@ -24,6 +24,21 @@ Hover for values.</p>
         - one_sided_differences
         - upwind_generator
 
+## Quadrature
+
+<div class="mf-figure" data-figure="quadrature" data-src="../../assets/figures/quadrature.json"></div>
+<p class="mf-caption">A Gaussian density on 13 cells of width 0.5. Drag
+the threshold a. The shaded part of each cell lies below it, and the lower
+panel reads P(X &le; a) on the left axis and E[(a &minus; X)<sup>+</sup>]
+on the right one. Both are exact for the cell-constant density at every a,
+so zero need not be a grid point. Dashed curves are the Gaussian law.</p>
+
+::: meanflux.numerics.quadrature
+    options:
+      members:
+        - midpoint
+        - lower_partial_moment
+
 ## Tridiagonal systems
 
 <div class="mf-figure" data-figure="tridiagonal" data-src="../../assets/figures/tridiagonal.json"></div>

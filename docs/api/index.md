@@ -11,7 +11,7 @@ part of the public interface when it is listed in the `__all__` of
 | Subpackage | Contents |
 | --- | --- |
 | [`meanflux.core`](core.md) | State and time grids, supply network, working precision |
-| [`meanflux.numerics`](numerics.md) | Upwind operators, batched tridiagonal solver |
+| [`meanflux.numerics`](numerics.md) | Upwind operators, quadrature, batched tridiagonal solver |
 
 ::: meanflux
     options:
