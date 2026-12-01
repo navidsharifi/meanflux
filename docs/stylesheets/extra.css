@@ -1,0 +1,407 @@
+/* MeanFlux documentation: site-specific styling on top of Zensical. */
+
+/* Colours of the figures, one set per colour scheme. The eight series
+   colours are the colour-blind-safe categorical palette of Optora. */
+:root {
+  --mf-goods: #0b8f80;
+  --mf-orders: #eb6834;
+  --mf-edge: rgba(23, 28, 38, 0.16);
+  --mf-edge-active: rgba(11, 143, 128, 0.75);
+  --mf-cell: rgba(23, 28, 38, 0.06);
+  --mf-surface: rgba(11, 143, 128, 0.035);
+  --mf-series-0: #2a78d6;
+  --mf-series-1: #eb6834;
+  --mf-series-2: #1baf7a;
+  --mf-series-3: #eda100;
+  --mf-series-4: #e87ba4;
+  --mf-series-5: #008300;
+  --mf-series-6: #6250d6;
+  --mf-series-7: #e34948;
+}
+
+[data-md-color-scheme="slate"] {
+  --mf-goods: #3fd1bd;
+  --mf-orders: #ff8a50;
+  --mf-edge: rgba(226, 232, 240, 0.16);
+  --mf-edge-active: rgba(63, 209, 189, 0.8);
+  --mf-cell: rgba(226, 232, 240, 0.06);
+  --mf-surface: rgba(63, 209, 189, 0.05);
+  --mf-series-0: #3987e5;
+  --mf-series-1: #d95926;
+  --mf-series-2: #199e70;
+  --mf-series-3: #c98500;
+  --mf-series-4: #d55181;
+  --mf-series-5: #2ea043;
+  --mf-series-6: #9085e9;
+  --mf-series-7: #e66767;
+}
+
+/* Navigation tab icons (rendered by overrides/partials/tabs-item.html). */
+.md-tabs__link svg {
+  width: 1.15em;
+  height: 1.15em;
+  margin-right: 0.35em;
+  vertical-align: -0.2em;
+  fill: currentcolor;
+}
+
+.md-tabs__link svg.lucide {
+  fill: transparent;
+  stroke: currentcolor;
+}
+
+/* Home page hero. */
+.md-typeset .hero {
+  text-align: center;
+  margin: 0.5rem 0 1.5rem;
+}
+
+.md-typeset .hero__logo {
+  display: block;
+  width: 6.5rem;
+  height: 6.5rem;
+  margin: 0.4rem auto 0.6rem;
+  filter: drop-shadow(0 0.35rem 0.8rem rgba(11, 143, 128, 0.35));
+}
+
+.md-typeset h1.hero__title {
+  margin: 0 0 0.6rem;
+  font-size: 2.6rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  background: linear-gradient(90deg, #0b8f80, #1aa3c8 55%, #3a6fd8);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.md-typeset h1.hero__title .headerlink {
+  display: none;
+}
+
+.md-typeset .hero__tagline {
+  max-width: 40rem;
+  margin: 0 auto 1.2rem;
+  font-size: 1.05rem;
+  line-height: 1.55;
+  color: var(--md-default-fg-color--light);
+}
+
+.md-typeset .hero__actions {
+  display: flex;
+  justify-content: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.md-typeset .hero__actions .md-button {
+  margin: 0;
+}
+
+.md-typeset .hero__actions .md-button svg,
+.md-typeset .hero__actions .md-button .twemoji {
+  vertical-align: -0.15em;
+  margin-right: 0.3em;
+}
+
+.md-typeset .badges {
+  text-align: center;
+  line-height: 2;
+  margin: 0.8rem 0 0;
+}
+
+.md-typeset .badges a {
+  text-decoration: none;
+}
+
+.md-typeset .badges img {
+  vertical-align: middle;
+  margin: 0 0.1rem;
+}
+
+/* Core component cards: keep the icon and the title on one line. */
+.md-typeset .grid.cards > ul > li > p:first-child .twemoji.lg {
+  vertical-align: -0.25em;
+}
+
+/* Interactive figures (docs/javascripts/figures.js). */
+.md-typeset .mf-figure {
+  position: relative;
+  margin: 1.4rem 0 0.4rem;
+  padding: 0.8rem 0.9rem 0.6rem;
+  border: 0.05rem solid var(--md-default-fg-color--lightest);
+  border-radius: 0.8rem;
+  background: var(--mf-surface);
+  font-size: 0.72rem;
+}
+
+.md-typeset .mf-figure--missing {
+  color: var(--md-default-fg-color--light);
+  text-align: center;
+  padding: 1.6rem;
+}
+
+.md-typeset .mf-figure + .mf-caption {
+  max-width: 44rem;
+  margin: 0.4rem auto 1.4rem;
+  font-size: 0.74rem;
+  line-height: 1.5;
+  text-align: center;
+  color: var(--md-default-fg-color--light);
+}
+
+.md-typeset .mf-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.8rem;
+  margin-bottom: 0.5rem;
+}
+
+.md-typeset .mf-toolbar__label {
+  color: var(--md-default-fg-color--light);
+}
+
+.md-typeset .mf-segmented {
+  display: inline-flex;
+  border: 0.05rem solid var(--md-default-fg-color--lightest);
+  border-radius: 2rem;
+  overflow: hidden;
+}
+
+.md-typeset .mf-button {
+  padding: 0.25rem 0.75rem;
+  border: 0;
+  background: transparent;
+  color: var(--md-default-fg-color--light);
+  font: inherit;
+  cursor: pointer;
+  transition: background 0.2s, color 0.2s;
+}
+
+.md-typeset .mf-segmented .mf-button + .mf-button {
+  border-left: 0.05rem solid var(--md-default-fg-color--lightest);
+}
+
+.md-typeset .mf-button:hover,
+.md-typeset .mf-button:focus-visible {
+  color: var(--md-accent-fg-color);
+}
+
+.md-typeset .mf-button[aria-pressed="true"] {
+  background: var(--md-primary-fg-color);
+  color: var(--md-primary-bg-color);
+}
+
+.md-typeset .mf-button--play {
+  margin-left: auto;
+  border: 0.05rem solid var(--md-default-fg-color--lightest);
+  border-radius: 2rem;
+  min-width: 4.2rem;
+}
+
+.md-typeset .mf-legend {
+  display: inline-flex;
+  gap: 0.9rem;
+  color: var(--md-default-fg-color--light);
+}
+
+.md-typeset .mf-key::before {
+  content: "";
+  display: inline-block;
+  width: 0.55rem;
+  height: 0.55rem;
+  margin-right: 0.35rem;
+  vertical-align: 0;
+}
+
+.md-typeset .mf-key--goods::before {
+  border-radius: 50%;
+  background: var(--mf-goods);
+}
+
+.md-typeset .mf-key--orders::before {
+  border-radius: 0.1rem;
+  background: var(--mf-orders);
+}
+
+.md-typeset .mf-facts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.3rem 1.2rem;
+  margin-top: 0.3rem;
+  color: var(--md-default-fg-color--light);
+  font-variant-numeric: tabular-nums;
+}
+
+.md-typeset .mf-split {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+  gap: 0.8rem 1.4rem;
+  align-items: center;
+}
+
+.md-typeset .mf-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+.md-typeset .mf-fade {
+  animation: mf-fade 0.45s ease-out;
+}
+
+@keyframes mf-fade {
+  from {
+    opacity: 0;
+    transform: translateY(0.3rem);
+  }
+}
+
+.md-typeset .mf-axis-label {
+  fill: var(--md-default-fg-color--light);
+  font-size: 11px;
+}
+
+.md-typeset .mf-axis-label--bars {
+  fill: var(--md-primary-fg-color);
+}
+
+.md-typeset .mf-axis-label--line {
+  fill: var(--mf-orders);
+}
+
+.md-typeset .mf-edge {
+  fill: none;
+  stroke: var(--mf-edge);
+  stroke-linecap: round;
+  transition: stroke 0.2s, opacity 0.2s;
+}
+
+.md-typeset .mf-svg--focus .mf-edge {
+  opacity: 0.35;
+}
+
+.md-typeset .mf-svg--focus .mf-edge--active {
+  opacity: 1;
+  stroke: var(--mf-edge-active);
+}
+
+.md-typeset .mf-particle--goods {
+  fill: var(--mf-goods);
+}
+
+.md-typeset .mf-particle--orders {
+  fill: var(--mf-orders);
+}
+
+.md-typeset .mf-node {
+  cursor: pointer;
+  outline: none;
+}
+
+.md-typeset .mf-node circle {
+  stroke: var(--md-default-bg-color);
+  stroke-width: 2.5;
+  transition: transform 0.2s;
+}
+
+.md-typeset .mf-node:hover circle,
+.md-typeset .mf-node:focus-visible circle {
+  transform: scale(1.12);
+}
+
+.md-typeset .mf-node__root {
+  fill: var(--md-primary-fg-color);
+}
+
+.md-typeset .mf-node__inner {
+  fill: var(--mf-goods);
+}
+
+.md-typeset .mf-node__leaf {
+  fill: var(--mf-orders);
+}
+
+.md-typeset .mf-node__label {
+  fill: #fff;
+  font-size: 10px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.md-typeset .mf-cell {
+  fill: var(--mf-cell);
+  transition: fill 0.45s, opacity 0.45s;
+}
+
+.md-typeset .mf-cell--filled {
+  opacity: 0.55;
+}
+
+.md-typeset .mf-cell--diagonal {
+  opacity: 1;
+}
+
+.md-typeset .mf-row {
+  fill: var(--md-accent-fg-color);
+  opacity: 0;
+  transition: opacity 0.2s;
+}
+
+.md-typeset .mf-row--active {
+  opacity: 0.16;
+}
+
+.md-typeset .mf-grid {
+  stroke: var(--md-default-fg-color--lightest);
+  stroke-dasharray: 3 3;
+}
+
+.md-typeset .mf-bar {
+  fill: var(--md-primary-fg-color);
+  opacity: 0.35;
+  transition: opacity 0.3s;
+}
+
+.md-typeset .mf-bar:hover,
+.md-typeset .mf-bar--active {
+  opacity: 0.95;
+}
+
+.md-typeset .mf-line {
+  fill: none;
+  stroke: var(--mf-orders);
+  stroke-width: 2;
+}
+
+.md-typeset .mf-dot {
+  fill: var(--mf-orders);
+}
+
+.md-typeset .mf-tooltip {
+  position: absolute;
+  z-index: 2;
+  max-width: 12rem;
+  padding: 0.4rem 0.6rem;
+  border-radius: 0.4rem;
+  background: var(--md-default-fg-color);
+  color: var(--md-default-bg-color);
+  font-size: 0.68rem;
+  line-height: 1.45;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+
+.md-typeset .mf-tooltip--visible {
+  opacity: 0.94;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .md-typeset .mf-fade {
+    animation: none;
+  }
+}

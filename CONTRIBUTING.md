@@ -37,6 +37,7 @@ versions and for a CPU-only build.
 pytest --cov                  # tests and the coverage gate
 ruff check . && ruff format --check .
 mypy
+python -m tools.figures       # data of the site figures, when docs changed
 zensical build --clean        # when docs or docstrings changed
 ```
 

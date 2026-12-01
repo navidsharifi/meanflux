@@ -1,0 +1,493 @@
+/*
+ * Interactive figures of the MeanFlux documentation.
+ *
+ * A figure is a `<div class="mf-figure" data-figure="name" data-src="...">`
+ * in a page. Its data is a JSON file written by `python -m tools.figures`,
+ * which runs MeanFlux itself. Colours are CSS variables of the site, so a
+ * figure follows the colour scheme of the page without being redrawn.
+ * Animations respect `prefers-reduced-motion` and pause off screen.
+ */
+(function () {
+  "use strict";
+
+  const SVG = "http://www.w3.org/2000/svg";
+
+  /* ------------------------------------------------------------------ */
+  /* Pure helpers (no DOM), also loaded by the tests under Node.         */
+  /* ------------------------------------------------------------------ */
+
+  /** Children of every node, from `edge_index`, sorted by label. */
+  function children(network) {
+    const lists = network.supplier.map(() => []);
+    const [suppliers, customers] = network.edge_index;
+    suppliers.forEach((supplier, edge) => lists[supplier].push(customers[edge]));
+    lists.forEach((list) => list.sort((a, b) => a - b));
+    return lists;
+  }
+
+  /**
+   * Tidy layout of a tree from the root to the leaves. Leaves take
+   * consecutive slots in depth-first order, and a node sits halfway
+   * between its first and its last customer.
+   */
+  function treeLayout(network) {
+    const lists = children(network);
+    const root = network.supplier.indexOf(null);
+    const slot = new Array(network.supplier.length).fill(0);
+    let leaves = 0;
+    const stack = [[root, false]];
+    while (stack.length) {
+      const [node, visited] = stack.pop();
+      const below = lists[node];
+      if (!below.length) {
+        slot[node] = leaves++;
+      } else if (visited) {
+        slot[node] = (slot[below[0]] + slot[below[below.length - 1]]) / 2;
+      } else {
+        stack.push([node, true]);
+        for (let i = below.length - 1; i >= 0; i--) stack.push([below[i], false]);
+      }
+    }
+    return { slot, leaves, depth: Math.max(...network.level), children: lists, root };
+  }
+
+  /** Subsystem of every row after `levels` reduction levels. */
+  function subsystems(size, levels) {
+    const count = 1 << levels;
+    return Array.from({ length: size }, (_, row) => row % count);
+  }
+
+  /** Rows that the Thomas phase updates at sequential step `step`. */
+  function sweepRows(size, levels, step) {
+    const count = 1 << levels;
+    const rows = [];
+    for (let row = step * count; row < Math.min(size, (step + 1) * count); row++) {
+      rows.push(row);
+    }
+    return rows;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* DOM helpers                                                         */
+  /* ------------------------------------------------------------------ */
+
+  function svg(name, attributes, parent) {
+    const element = document.createElementNS(SVG, name);
+    for (const [key, value] of Object.entries(attributes || {})) {
+      element.setAttribute(key, value);
+    }
+    if (parent) parent.appendChild(element);
+    return element;
+  }
+
+  function html(name, attributes, parent, text) {
+    const element = document.createElement(name);
+    for (const [key, value] of Object.entries(attributes || {})) {
+      element.setAttribute(key, value);
+    }
+    if (text !== undefined) element.textContent = text;
+    if (parent) parent.appendChild(element);
+    return element;
+  }
+
+  function button(parent, label, onClick, pressed) {
+    const element = html("button", { type: "button", class: "mf-button" }, parent, label);
+    if (pressed !== undefined) element.setAttribute("aria-pressed", String(pressed));
+    element.addEventListener("click", onClick);
+    return element;
+  }
+
+  function press(buttons, active) {
+    buttons.forEach((element, index) =>
+      element.setAttribute("aria-pressed", String(index === active))
+    );
+  }
+
+  /**
+   * Run `step(seconds)` on every frame while the figure is on screen and
+   * playing. Stops for good once the figure leaves the page.
+   */
+  function animate(container, step) {
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const state = { playing: !reduced, visible: true };
+    const observer = new IntersectionObserver((entries) => {
+      state.visible = entries[0].isIntersecting;
+    });
+    observer.observe(container);
+    let last = null;
+    function frame(time) {
+      if (!container.isConnected) {
+        observer.disconnect();
+        return;
+      }
+      const seconds = last === null ? 0 : Math.min((time - last) / 1000, 0.1);
+      last = time;
+      if (state.playing && state.visible) step(seconds);
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+    return state;
+  }
+
+  function playButton(parent, state) {
+    const element = button(parent, "", () => {
+      state.playing = !state.playing;
+      label();
+    });
+    element.classList.add("mf-button--play");
+    function label() {
+      element.textContent = state.playing ? "Pause" : "Play";
+      element.setAttribute("aria-label", state.playing ? "Pause animation" : "Play animation");
+    }
+    label();
+    return label;
+  }
+
+  function tooltip(container) {
+    const element = html("div", { class: "mf-tooltip", role: "status" }, container);
+    return {
+      show(lines, x, y) {
+        element.replaceChildren(...lines.map((line) => html("div", {}, null, line)));
+        const box = container.getBoundingClientRect();
+        element.style.left = `${Math.min(x - box.left + 14, box.width - 190)}px`;
+        element.style.top = `${y - box.top + 14}px`;
+        element.classList.add("mf-tooltip--visible");
+      },
+      hide() {
+        element.classList.remove("mf-tooltip--visible");
+      },
+    };
+  }
+
+  const format = (value, digits = 2) =>
+    Number(value).toLocaleString("en", { maximumFractionDigits: digits });
+
+  /* ------------------------------------------------------------------ */
+  /* Supply network: goods move downstream, orders upstream.             */
+  /* ------------------------------------------------------------------ */
+
+  function renderNetwork(container, data) {
+    const bar = html("div", { class: "mf-toolbar" }, container);
+    const selector = html("div", { class: "mf-segmented", role: "group", "aria-label": "Network" }, bar);
+    const choices = data.networks.map((network, index) =>
+      button(selector, network.name, () => show(index), index === 0)
+    );
+    const legend = html("div", { class: "mf-legend" }, bar);
+    html("span", { class: "mf-key mf-key--goods" }, legend, "goods");
+    html("span", { class: "mf-key mf-key--orders" }, legend, "orders");
+    const stage = html("div", { class: "mf-stage" }, container);
+    const facts = html("div", { class: "mf-facts" }, container);
+    const tip = tooltip(container);
+    let particles = [];
+    function move(seconds) {
+      for (const particle of particles) {
+        particle.phase = (particle.phase + seconds * particle.speed) % 1;
+        const fraction = particle.upstream ? 1 - particle.phase : particle.phase;
+        const point = particle.path.getPointAtLength(fraction * particle.length);
+        particle.element.setAttribute("transform", `translate(${point.x} ${point.y})`);
+        particle.element.style.opacity = String(Math.sin(Math.PI * particle.phase) ** 0.6);
+      }
+    }
+    const state = animate(container, move);
+    playButton(bar, state);
+
+    function show(index) {
+      press(choices, index);
+      const network = data.networks[index];
+      const layout = treeLayout(network);
+      // A narrow container gets a narrower drawing, so that nodes and
+      // labels keep their size on a phone instead of shrinking with it.
+      const width = Math.round(Math.max(400, Math.min(720, 1.15 * container.clientWidth)));
+      const gap = Math.max(46, Math.min(70, 360 / Math.max(layout.leaves - 1, 1)));
+      const height = 84 + gap * Math.max(layout.leaves - 1, 0);
+      const x = (node) => 40 + ((width - 80) * network.level[node]) / Math.max(layout.depth, 1);
+      const y = (node) => 54 + gap * layout.slot[node];
+      const largest = Math.max(...network.total);
+      const radius = (node) => 7 + 11 * Math.sqrt(network.total[node] / largest);
+
+      const figure = svg("svg", {
+        viewBox: `0 0 ${width} ${height}`,
+        role: "img",
+        "aria-label": `${network.name} supply network with ${network.supplier.length} nodes`,
+        class: "mf-svg mf-fade",
+      });
+      for (let level = 0; level <= layout.depth; level++) {
+        const label = svg("text", { x: x(level === 0 ? layout.root : network.level.indexOf(level)), y: 12, class: "mf-axis-label", "text-anchor": "middle" }, figure);
+        label.textContent = `level ${level}`;
+      }
+      const edges = svg("g", {}, figure);
+      const moving = svg("g", {}, figure);
+      const nodes = svg("g", {}, figure);
+      const [suppliers, customers] = network.edge_index;
+      const edgeOf = new Map();
+      particles = [];
+      suppliers.forEach((supplier, edge) => {
+        const customer = customers[edge];
+        const [x0, y0, x1, y1] = [x(supplier), y(supplier), x(customer), y(customer)];
+        const middle = (x0 + x1) / 2;
+        const path = svg("path", {
+          d: `M${x0},${y0} C${middle},${y0} ${middle},${y1} ${x1},${y1}`,
+          class: "mf-edge",
+          "stroke-width": String(1.5 + 4 * (network.total[customer] / largest)),
+        }, edges);
+        edgeOf.set(customer, path);
+        const length = path.getTotalLength();
+        const count = 1 + Math.round(2 * (network.total[customer] / largest));
+        for (let i = 0; i < count; i++) {
+          particles.push({
+            path, length, upstream: false, speed: 0.32, phase: i / count,
+            element: svg("circle", { r: 3.6, class: "mf-particle mf-particle--goods" }, moving),
+          });
+        }
+        particles.push({
+          path, length, upstream: true, speed: 0.22, phase: (edge * 0.37) % 1,
+          element: svg("rect", { x: -3, y: -3, width: 6, height: 6, rx: 1, class: "mf-particle mf-particle--orders" }, moving),
+        });
+      });
+      network.supplier.forEach((supplier, node) => {
+        const group = svg("g", { class: "mf-node", tabindex: "0", transform: `translate(${x(node)} ${y(node)})` }, nodes);
+        const leaf = !layout.children[node].length;
+        svg("circle", { r: radius(node), class: leaf ? "mf-node__leaf" : supplier === null ? "mf-node__root" : "mf-node__inner" }, group);
+        const label = svg("text", { class: "mf-node__label", "text-anchor": "middle", dy: "0.35em" }, group);
+        label.textContent = String(node);
+        const details = [
+          `node ${node}, level ${network.level[node]}`,
+          supplier === null ? "root, no supplier" : `supplier ${supplier}`,
+          `${layout.children[node].length} customers`,
+          leaf ? `demand ${format(network.demand[node])}` : `total demand ${format(network.total[node])}`,
+        ];
+        const related = [edgeOf.get(node), ...layout.children[node].map((child) => edgeOf.get(child))].filter(Boolean);
+        const enter = (event) => {
+          figure.classList.add("mf-svg--focus");
+          related.forEach((path) => path.classList.add("mf-edge--active"));
+          const box = event.target.getBoundingClientRect ? event.target.getBoundingClientRect() : null;
+          tip.show(details, event.clientX ?? box.right, event.clientY ?? box.bottom);
+        };
+        const leave = () => {
+          figure.classList.remove("mf-svg--focus");
+          related.forEach((path) => path.classList.remove("mf-edge--active"));
+          tip.hide();
+        };
+        group.addEventListener("pointerenter", enter);
+        group.addEventListener("pointermove", (event) => tip.show(details, event.clientX, event.clientY));
+        group.addEventListener("pointerleave", leave);
+        group.addEventListener("focus", (event) => enter(event));
+        group.addEventListener("blur", leave);
+      });
+      stage.replaceChildren(figure);
+      // Place the particles once, so that a paused figure shows them too.
+      move(0);
+      facts.replaceChildren(
+        ...[
+          `${network.supplier.length} nodes`,
+          `${suppliers.length} edges`,
+          `${network.level_sizes.length} levels`,
+          `total demand ${format(network.total[layout.root])}`,
+        ].map((text) => html("span", {}, null, text))
+      );
+    }
+    show(0);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Tridiagonal solve: reduction levels, then the Thomas sweep.         */
+  /* ------------------------------------------------------------------ */
+
+  function renderTridiagonal(container, data) {
+    const size = data.size;
+    const full = data.patterns.length - 1;
+    const bar = html("div", { class: "mf-toolbar" }, container);
+    html("span", { class: "mf-toolbar__label" }, bar, "Reduction levels k");
+    const selector = html("div", { class: "mf-segmented", role: "group", "aria-label": "Reduction levels" }, bar);
+    const choices = data.patterns.map((_, levels) =>
+      button(selector, String(levels), () => {
+        state.playing = false;
+        relabel();
+        set(levels);
+      }, levels === 0)
+    );
+    const layout = html("div", { class: "mf-split" }, container);
+
+    const cell = 20;
+    const offset = 24;
+    const extent = offset + size * cell + 4;
+    const matrix = svg("svg", {
+      viewBox: `0 0 ${extent} ${extent}`,
+      role: "img",
+      "aria-label": `Nonzero pattern of a tridiagonal system of ${size} unknowns`,
+      class: "mf-svg mf-matrix",
+    }, layout);
+    const rows = [];
+    const cells = [];
+    for (let row = 0; row < size; row++) {
+      rows.push(svg("rect", { x: offset - 2, y: offset + row * cell - 1, width: size * cell + 4, height: cell + 2, rx: 4, class: "mf-row" }, matrix));
+    }
+    for (let row = 0; row < size; row++) {
+      for (let column = 0; column < size; column++) {
+        cells.push(svg("rect", { x: offset + column * cell + 2, y: offset + row * cell + 2, width: cell - 4, height: cell - 4, rx: 3, class: "mf-cell" }, matrix));
+      }
+      const label = svg("text", { x: offset - 8, y: offset + row * cell + cell / 2, class: "mf-axis-label", "text-anchor": "end", dy: "0.35em" }, matrix);
+      label.textContent = String(row);
+    }
+
+    const chart = costChart(layout, data.cost);
+    const readout = html("div", { class: "mf-facts" }, container);
+    const state = animate(container, tick);
+    const relabel = playButton(bar, state);
+    let levels = 0;
+    let step = -1;
+    let clock = 0;
+
+    function paint() {
+      const groups = subsystems(size, levels);
+      const coupled = new Set(data.patterns[levels].map(([row, column]) => row * size + column));
+      cells.forEach((element, index) => {
+        const row = Math.floor(index / size);
+        const column = index % size;
+        const filled = row === column || coupled.has(index);
+        element.style.fill = filled ? `var(--mf-series-${groups[row] % 8})` : "";
+        element.classList.toggle("mf-cell--filled", filled);
+        element.classList.toggle("mf-cell--diagonal", row === column);
+      });
+      const active = new Set(step >= 0 ? sweepRows(size, levels, step) : []);
+      rows.forEach((element, row) => element.classList.toggle("mf-row--active", active.has(row)));
+      const systems = 1 << levels;
+      const steps = levels === full ? 0 : Math.ceil(size / systems);
+      readout.replaceChildren(
+        ...[
+          `k = ${levels}`,
+          `${systems} independent ${systems === 1 ? "system" : "systems"}`,
+          `couples rows i ± ${2 ** levels}`,
+          steps ? `${steps} sequential Thomas steps` : "solved by one division",
+        ].map((text) => html("span", {}, null, text))
+      );
+      chart.highlight(levels);
+    }
+
+    function set(value) {
+      levels = value;
+      step = -1;
+      clock = 0;
+      press(choices, levels);
+      paint();
+    }
+
+    function tick(seconds) {
+      clock += seconds;
+      const steps = levels === full ? 0 : Math.ceil(size / (1 << levels));
+      if (step < 0 && clock > 1.1) {
+        clock = 0;
+        if (steps) {
+          step = 0;
+          paint();
+        } else {
+          set((levels + 1) % (full + 1));
+        }
+      } else if (step >= 0 && clock > 0.28) {
+        clock = 0;
+        if (step + 1 < steps) {
+          step += 1;
+          paint();
+        } else {
+          set((levels + 1) % (full + 1));
+        }
+      }
+    }
+    set(0);
+  }
+
+  /** Bars of tensor operations and a line of elements written, per level. */
+  function costChart(parent, cost) {
+    const points = cost.levels;
+    const width = 360;
+    const height = 260;
+    const left = 44;
+    const right = 44;
+    const top = 18;
+    const bottom = 40;
+    const plot = width - left - right;
+    const band = plot / points.length;
+    const chart = svg("svg", {
+      viewBox: `0 0 ${width} ${height}`,
+      role: "img",
+      "aria-label": `Operations and elements written per number of levels, ${cost.systems} systems of ${cost.size} unknowns`,
+      class: "mf-svg mf-chart",
+    }, parent);
+    const logMax = Math.log10(2000);
+    const logMin = Math.log10(50);
+    const yOps = (value) => top + (height - top - bottom) * (1 - (Math.log10(value) - logMin) / (logMax - logMin));
+    const most = Math.max(...points.map((point) => point.elements));
+    const yWork = (value) => top + (height - top - bottom) * (1 - value / most);
+    for (const tick of [100, 1000]) {
+      svg("line", { x1: left, x2: width - right, y1: yOps(tick), y2: yOps(tick), class: "mf-grid" }, chart);
+      const label = svg("text", { x: left - 6, y: yOps(tick), class: "mf-axis-label", "text-anchor": "end", dy: "0.35em" }, chart);
+      label.textContent = format(tick, 0);
+    }
+    const bars = points.map((point, index) => {
+      const x = left + index * band + band * 0.18;
+      const bar = svg("rect", { x, y: yOps(point.operations), width: band * 0.64, height: height - bottom - yOps(point.operations), rx: 3, class: "mf-bar" }, chart);
+      const label = svg("text", { x: x + band * 0.32, y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+      label.textContent = String(point.levels);
+      return bar;
+    });
+    const line = points.map((point, index) => `${index ? "L" : "M"}${left + (index + 0.5) * band},${yWork(point.elements)}`).join(" ");
+    svg("path", { d: line, class: "mf-line" }, chart);
+    points.forEach((point, index) => svg("circle", { cx: left + (index + 0.5) * band, cy: yWork(point.elements), r: 3.2, class: "mf-dot" }, chart));
+    const axis = svg("text", { x: left + plot / 2, y: height - 6, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+    axis.textContent = "reduction levels k";
+    const leftTitle = svg("text", { x: 12, y: (height - bottom + top) / 2, class: "mf-axis-label mf-axis-label--bars", "text-anchor": "middle", transform: `rotate(-90 12 ${(height - bottom + top) / 2})` }, chart);
+    leftTitle.textContent = "operations (log)";
+    const rightTitle = svg("text", { x: width - 12, y: (height - bottom + top) / 2, class: "mf-axis-label mf-axis-label--line", "text-anchor": "middle", transform: `rotate(90 ${width - 12} ${(height - bottom + top) / 2})` }, chart);
+    rightTitle.textContent = "elements written";
+    const tip = tooltip(parent.parentElement);
+    bars.forEach((bar, index) => {
+      const point = points[index];
+      const lines = [
+        `k = ${point.levels}`,
+        `${format(point.operations, 0)} operations`,
+        `${format(point.elements / 1e6, 1)} million elements`,
+        `${point.steps} sequential steps`,
+      ];
+      bar.addEventListener("pointermove", (event) => tip.show(lines, event.clientX, event.clientY));
+      bar.addEventListener("pointerleave", () => tip.hide());
+    });
+    return {
+      highlight(levels) {
+        bars.forEach((bar, index) => bar.classList.toggle("mf-bar--active", index === levels));
+      },
+    };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Mounting                                                            */
+  /* ------------------------------------------------------------------ */
+
+  const renderers = { network: renderNetwork, tridiagonal: renderTridiagonal };
+
+  async function mount(container) {
+    if (container.dataset.mounted) return;
+    container.dataset.mounted = "true";
+    const render = renderers[container.dataset.figure];
+    try {
+      const response = await fetch(new URL(container.dataset.src, document.baseURI));
+      if (!render || !response.ok) throw new Error(`no data for ${container.dataset.figure}`);
+      render(container, await response.json());
+    } catch (error) {
+      container.classList.add("mf-figure--missing");
+      container.textContent =
+        "This figure is drawn from data that `python -m tools.figures` writes. Run it, then rebuild the site.";
+    }
+  }
+
+  function mountAll() {
+    document.querySelectorAll(".mf-figure[data-figure]").forEach(mount);
+  }
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = { children, treeLayout, subsystems, sweepRows };
+  } else if (typeof document$ !== "undefined") {
+    document$.subscribe(mountAll);
+  } else {
+    document.addEventListener("DOMContentLoaded", mountAll);
+  }
+})();

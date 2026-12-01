@@ -54,7 +54,9 @@ dev = [
   # Test-only reference solvers (tests/oracles.py). Never a runtime dependency.
   "scipy>=1.11",
 ]
-docs = ["zensical>=0.0.11", "mkdocstrings-python>=1.10", "matplotlib>=3.8"]
+# The site figures are drawn in the browser from data that `tools.figures`
+# computes with MeanFlux, so the documentation needs no plotting library.
+docs = ["zensical>=0.0.11", "mkdocstrings-python>=1.10"]
 tutorials = ["matplotlib>=3.8"]
 
 [tool.setuptools]
@@ -73,7 +75,7 @@ meanflux = ["py.typed"]
 
 [tool.pytest.ini_options]
 minversion = "8.0"
-testpaths = ["tests", "meanflux"]
+testpaths = ["tests", "meanflux", "tools"]
 # Benchmarks run once as plain tests by default; `--benchmark-enable` times
 # them. The examples in docstrings run as doctests. Unknown markers and
 # config keys are errors, so a typo cannot silently deselect a test.

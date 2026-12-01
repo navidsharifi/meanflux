@@ -19,7 +19,6 @@ watch = ["meanflux"]
 # https://zensical.org/docs/setup/navigation/
 nav = [
   { "Home" = "index.md" },
-  { "Installation" = "installation.md" },
   { "Mathematical formulations" = "formulations.md" },
   { "API reference" = [
     { "Overview" = "api/index.md" },
@@ -31,14 +30,20 @@ nav = [
 # Math is rendered by KaTeX, see https://zensical.org/docs/authoring/math/
 extra_css = [
   "https://cdn.jsdelivr.net/npm/katex@0/dist/katex.min.css",
+  "stylesheets/extra.css",
 ]
 extra_javascript = [
   "javascripts/katex.js",
+  "javascripts/figures.js",
   "https://cdn.jsdelivr.net/npm/katex@0/dist/katex.min.js",
   "https://cdn.jsdelivr.net/npm/katex@0/dist/contrib/auto-render.min.js",
 ]
 
 [project.theme]
+# `overrides/partials/tabs-item.html` renders the `icon` front matter of a
+# page in the navigation tabs, as on the Optora site.
+custom_dir = "overrides"
+favicon = "assets/images/meanflux-mark.svg"
 language = "en"
 features = [
   "announce.dismiss",
@@ -92,6 +97,10 @@ toggle.name = "Switch to light mode"
 [[project.extra.social]]
 icon = "fontawesome/brands/github"
 link = "https://github.com/navidsharifi/meanflux"
+
+[[project.extra.social]]
+icon = "fontawesome/brands/python"
+link = "https://pypi.org/project/meanflux/"
 
 # https://zensical.org/docs/setup/extensions/
 [project.markdown_extensions.abbr]
