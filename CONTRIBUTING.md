@@ -127,13 +127,25 @@ A change to a solver or to a routine in `meanflux/numerics/` should come
 with a benchmark in `tests/benchmarks/`. Each benchmark asserts an exact
 host-synchronisation budget, and CI compares its time against the base
 commit of the pull request. Timings on a shared runner are noisy, so CI
-runs the two commits in alternation several times and compares the best
-time each one reached (`tools/benchmarks.py`). To compare locally, run the
-benchmarks before and after your change on an otherwise idle machine.
+runs the two commits in alternation several times. A benchmark counts as
+slower only if it is slower both in its best run and in its median run
+(`tools/benchmarks.py`). To compare locally, run the benchmarks before and
+after your change on an otherwise idle machine.
 
 ```bash
 pytest tests/benchmarks --benchmark-enable --benchmark-only --benchmark-save=base
 pytest tests/benchmarks --benchmark-enable --benchmark-only --benchmark-compare
+```
+
+On Linux, CPU timings also depend on the memory allocator. With its default
+thresholds glibc returns freed buffers to the operating system, and each
+solve then takes page faults for them again, which costs about a third of
+the time of a CPU solve and differs from one process to the next. The CI
+job fixes the thresholds, and a local comparison on Linux should do the
+same.
+
+```bash
+export MALLOC_TRIM_THRESHOLD_=1073741824 MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TOP_PAD_=268435456
 ```
 
 ## Pull request checklist
