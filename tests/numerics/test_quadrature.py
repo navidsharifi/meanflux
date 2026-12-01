@@ -244,7 +244,14 @@ def test_order_zero_runs_from_zero_below_the_grid_to_the_mass_above_it() -> None
     above = lower_partial_moment(density, GRID.upper + half, grid=GRID)
 
     assert not below.any()
-    assert torch.equal(above, midpoint(density, spacing=GRID.spacing))
+    # The moment adds the cells with a `matmul` and the rule with a `sum`,
+    # so the two agree up to the order of summation, not bit for bit.
+    torch.testing.assert_close(
+        above,
+        midpoint(density, spacing=GRID.spacing),
+        rtol=rounding_tolerance(torch.float64),
+        atol=0.0,
+    )
 
 
 def test_threshold_need_not_be_a_grid_point() -> None:
