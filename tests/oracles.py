@@ -49,6 +49,38 @@ def tridiagonal_system(
     )
 
 
+def upwind_coefficients(
+    *batch: int,
+    size: int,
+    device: torch.device | str = "cpu",
+    dtype: torch.dtype = torch.float64,
+    seed: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return random drifts and diffusion coefficients for an upwind generator.
+
+    Args:
+        *batch: Batch shape of the coefficients.
+        size: Number of grid points.
+        device: Device of the returned tensors.
+        dtype: Floating-point dtype of the returned tensors.
+        seed: Seed of the random generator, for reproducible problems.
+
+    Returns:
+        `(upward_drift, downward_drift, diffusion)`. The drifts are uniform
+        on $[0, 2]$ with shape `(*batch, size)`, and the diffusion is uniform
+        on $[0.1, 1.1]$ with shape `(*batch, 1)`.
+    """
+    generator = torch.Generator().manual_seed(seed)
+    shape = (*batch, size)
+    upward = 2.0 * torch.rand(shape, generator=generator, dtype=torch.float64)
+    downward = 2.0 * torch.rand(shape, generator=generator, dtype=torch.float64)
+    diffusion = 0.1 + torch.rand((*batch, 1), generator=generator, dtype=torch.float64)
+    return tuple(  # type: ignore[return-value]
+        tensor.to(device=device, dtype=dtype)
+        for tensor in (upward, downward, diffusion)
+    )
+
+
 def dense_tridiagonal(
     lower: torch.Tensor, diagonal: torch.Tensor, upper: torch.Tensor
 ) -> torch.Tensor:
@@ -129,6 +161,41 @@ def solve_thomas(
     for i in range(size - 2, -1, -1):
         solution.append(rhs_reduced[i] - upper_reduced[i] * solution[-1])
     return torch.stack(solution[::-1], dim=-1)
+
+
+def upwind_matrix(
+    upward_drift: torch.Tensor,
+    downward_drift: torch.Tensor,
+    diffusion: torch.Tensor,
+    spacing: float,
+) -> torch.Tensor:
+    r"""Assemble the dense upwind generator of one diffusion, entry by entry.
+
+    Each grid point $i$ sends the state up at the rate
+    $b^\uparrow_i / h + \nu_i / h^2$ and down at the rate
+    $b^\downarrow_i / h + \nu_i / h^2$, except across an end of the grid,
+    and the diagonal entry makes the row sum to zero. The loop runs over the
+    grid points in Python, so it shares no code with the vectorised routine.
+
+    Args:
+        upward_drift: Upward part of the drift, shape `(n,)`.
+        downward_drift: Downward part of the drift, shape `(n,)`.
+        diffusion: Diffusion coefficient, shape `(n,)`.
+        spacing: Grid spacing.
+
+    Returns:
+        The generator, shape `(n, n)`, in float64.
+    """
+    size = upward_drift.shape[-1]
+    matrix = torch.zeros(size, size, dtype=torch.float64)
+    for i in range(size):
+        noise = float(diffusion[i]) / spacing**2
+        if i + 1 < size:
+            matrix[i, i + 1] = float(upward_drift[i]) / spacing + noise
+        if i > 0:
+            matrix[i, i - 1] = float(downward_drift[i]) / spacing + noise
+        matrix[i, i] = -matrix[i].sum()
+    return matrix
 
 
 def node_levels(supplier: Sequence[int | None]) -> list[int]:

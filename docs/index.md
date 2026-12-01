@@ -104,6 +104,16 @@ Every figure on this site is drawn in the browser from data that
 
     [:octicons-arrow-right-24: `meanflux.core`](api/core.md#grids)
 
+-   :lucide-arrow-left-right:{ .lg .middle } __Upwind operators__
+
+    ---
+
+    `one_sided_differences` and `upwind_generator` build the monotone
+    scheme. The generator has nonnegative rates and rows that sum to zero,
+    so its transpose moves a density without losing mass or sign.
+
+    [:octicons-arrow-right-24: `meanflux.numerics`](api/numerics.md#upwind-operators)
+
 -   :lucide-grid-3x3:{ .lg .middle } __Tridiagonal solver__
 
     ---
@@ -112,7 +122,7 @@ Every figure on this site is drawn in the browser from data that
     of parallel cyclic reduction and the Thomas algorithm, in place, with
     rules for reverse mode, forward mode and `torch.func.vmap`.
 
-    [:octicons-arrow-right-24: `meanflux.numerics`](api/numerics.md)
+    [:octicons-arrow-right-24: `meanflux.numerics`](api/numerics.md#tridiagonal-systems)
 
 -   :lucide-gauge:{ .lg .middle } __Working precision__
 

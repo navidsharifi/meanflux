@@ -8,6 +8,22 @@ icon: lucide/grid-3x3
 equilibrium solvers share. Every routine accepts leading batch dimensions,
 runs on any PyTorch device, and never synchronises the device with the host.
 
+## Upwind operators
+
+<div class="mf-figure" data-figure="operators" data-src="../../assets/figures/operators.json"></div>
+<p class="mf-caption">An Ornstein-Uhlenbeck density moves from a narrow
+Gaussian at x = &minus;2 to the stationary one under implicit steps of the
+transposed upwind generator. The mass h&nbsp;&Sigma;&nbsp;m stays at one
+and no value turns negative on any grid. The dashed curve is the exact
+density, and a finer grid shrinks the error at close to first order.
+Hover for values.</p>
+
+::: meanflux.numerics.operators
+    options:
+      members:
+        - one_sided_differences
+        - upwind_generator
+
 ## Tridiagonal systems
 
 <div class="mf-figure" data-figure="tridiagonal" data-src="../../assets/figures/tridiagonal.json"></div>

@@ -381,6 +381,45 @@
   fill: var(--mf-orders);
 }
 
+.md-typeset .mf-area {
+  fill: var(--md-primary-fg-color);
+  opacity: 0.16;
+}
+
+.md-typeset .mf-line--scheme {
+  stroke: var(--md-primary-fg-color);
+  stroke-width: 2.2;
+}
+
+.md-typeset .mf-line--exact {
+  stroke: var(--md-default-fg-color--light);
+  stroke-width: 1.6;
+  stroke-dasharray: 5 4;
+}
+
+.md-typeset .mf-backlog {
+  fill: var(--mf-orders);
+  opacity: 0.07;
+}
+
+.md-typeset .mf-marker {
+  fill: var(--md-primary-fg-color);
+  stroke: var(--md-default-bg-color);
+  stroke-width: 1.5;
+}
+
+.md-typeset .mf-key--scheme::before {
+  border-radius: 50%;
+  background: var(--md-primary-fg-color);
+}
+
+.md-typeset .mf-key--exact::before {
+  width: 0.9rem;
+  height: 0;
+  border-top: 2px dashed var(--md-default-fg-color--light);
+  vertical-align: 0.2rem;
+}
+
 .md-typeset .mf-tooltip {
   position: absolute;
   z-index: 2;

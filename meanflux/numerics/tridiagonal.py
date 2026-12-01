@@ -76,6 +76,7 @@ from typing import Any, cast
 import torch
 import torch.nn.functional as F
 
+from meanflux.core._validation import validate_tensors
 from meanflux.core.precision import working_dtype
 
 __all__ = ["solve_tridiagonal"]
@@ -147,17 +148,7 @@ def solve_tridiagonal(
 
 def _validate(*tensors: torch.Tensor) -> None:
     """Check dtypes, devices and shapes, using tensor metadata only."""
-    dtype, device = tensors[0].dtype, tensors[0].device
-    if not dtype.is_floating_point:
-        raise TypeError(f"Expected real floating-point tensors, got {dtype}.")
-    if any(tensor.dtype != dtype for tensor in tensors):
-        dtypes = sorted({str(tensor.dtype) for tensor in tensors})
-        raise TypeError(f"Expected one dtype for all inputs, got {dtypes}.")
-    if any(tensor.device != device for tensor in tensors):
-        devices = sorted({str(tensor.device) for tensor in tensors})
-        raise ValueError(f"Expected one device for all inputs, got {devices}.")
-    if any(tensor.dim() == 0 for tensor in tensors):
-        raise ValueError("Expected tensors of shape (*batch, n), got a scalar.")
+    validate_tensors(*tensors)
     sizes = {tensor.shape[-1] for tensor in tensors}
     if len(sizes) != 1:
         raise ValueError(f"Expected one system size n, got sizes {sorted(sizes)}.")

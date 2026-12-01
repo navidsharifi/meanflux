@@ -104,11 +104,26 @@ $$
 with $h = (x_{\max} - x_{\min}) / (N_x - 1)$ and $\Delta t = T / N_t$. These
 are the classes [`Grid` and `TimeGrid`](api/core.md).
 
-Time is discretised with implicit Euler steps and the
-Hamiltonian with a monotone upwind numerical Hamiltonian. The discrete FP
-operator is the transpose of the linearised discrete HJB operator. This
-construction conserves the total mass of the density and keeps it
-non-negative.
+Time is discretised with implicit Euler steps. The gradient of the value
+function enters through the one-sided differences
+$(D^+ u)_i = (u_{i+1} - u_i) / h$ and $(D^- u)_i = (u_i - u_{i-1}) / h$,
+and through a monotone upwind numerical Hamiltonian
+$g(x_i, (D^+ u)_i, (D^- u)_i)$, which is nonincreasing in its first
+difference and nondecreasing in its second. Linearised in $u$, the scheme
+is the generator of a Markov chain on the grid[^7],
+
+$$
+(A u)_i = \left( \frac{b^\uparrow_i}{h} + \frac{\nu}{h^2} \right) (u_{i+1} - u_i)
++ \left( \frac{b^\downarrow_i}{h} + \frac{\nu}{h^2} \right) (u_{i-1} - u_i) ,
+$$
+
+with $b^\uparrow = -\partial_{q_1} g \ge 0$ and
+$b^\downarrow = \partial_{q_2} g \ge 0$. Its off-diagonal entries are
+nonnegative and its rows sum to zero. Both ends of the grid reflect, so no
+rate leads out of it. The discrete FP operator is the transpose $A^\top$,
+the adjoint of the linearised discrete HJB operator, and an implicit FP
+step conserves the mass $h \sum_i m_i$ and keeps the density
+nonnegative[^8].
 
 Each implicit step of either equation is a tridiagonal linear system per
 scenario and per node, with row $i$
@@ -117,8 +132,9 @@ $$
 a_i \, x_{i-1} + b_i \, x_i + c_i \, x_{i+1} = d_i .
 $$
 
-The monotone scheme makes these matrices diagonally dominant by rows, so
-they can be solved without pivoting[^5]. MeanFlux solves all of them at
+The matrices $I - \Delta t \, A$ of the HJB steps are diagonally dominant
+by rows, and their transposes, which the FP steps solve, by columns. Both
+can be solved without pivoting[^5]. MeanFlux solves all of them at
 once with a hybrid of parallel cyclic reduction and the Thomas
 algorithm[^6]. Reduction levels split every system into independent
 interleaved subsystems until there are enough of them to occupy the
@@ -149,3 +165,5 @@ $$
 [^4]: R. T. Rockafellar and S. Uryasev (2000). Optimization of conditional value-at-risk. *Journal of Risk*, 2(3), 21-41.
 [^5]: N. J. Higham (2002). *Accuracy and Stability of Numerical Algorithms*, 2nd edition, Section 9.5. SIAM.
 [^6]: Y. Zhang, J. Cohen and J. D. Owens (2010). Fast tridiagonal solvers on the GPU. *Proceedings of the 15th ACM SIGPLAN Symposium on Principles and Practice of Parallel Programming*, 127-136.
+[^7]: H. J. Kushner and P. Dupuis (2001). *Numerical Methods for Stochastic Control Problems in Continuous Time*, 2nd edition. Springer.
+[^8]: Y. Achdou, J. Han, J.-M. Lasry, P.-L. Lions and B. Moll (2022). Income and wealth distribution in macroeconomics: a continuous-time approach. *The Review of Economic Studies*, 89(1), 45-86.

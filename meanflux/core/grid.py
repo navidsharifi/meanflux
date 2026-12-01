@@ -19,7 +19,7 @@ from dataclasses import dataclass
 
 import torch
 
-from meanflux.core._validation import finite_float, validate_count
+from meanflux.core._validation import finite_float, positive_float, validate_count
 
 __all__ = ["Grid", "TimeGrid"]
 
@@ -134,9 +134,7 @@ class TimeGrid:
 
     def __post_init__(self) -> None:
         """Validate the fields and store the horizon as a float."""
-        horizon = finite_float(self.horizon, "horizon")
-        if horizon <= 0.0:
-            raise ValueError(f"Expected horizon > 0, got {horizon}.")
+        horizon = positive_float(self.horizon, "horizon")
         validate_count(self.steps, "steps", minimum=1)
         object.__setattr__(self, "horizon", horizon)
 

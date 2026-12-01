@@ -67,6 +67,23 @@
     return rows;
   }
 
+  /** Points of the uniform grid with `size` points on [lower, upper]. */
+  function gridPoints(lower, upper, size) {
+    const spacing = (upper - lower) / (size - 1);
+    return Array.from({ length: size }, (_, index) => lower + index * spacing);
+  }
+
+  /** Gaussian density with the given mean and variance at `x`. */
+  function gaussian(x, mean, variance) {
+    return Math.exp(-((x - mean) ** 2) / (2 * variance)) / Math.sqrt(2 * Math.PI * variance);
+  }
+
+  /** Index of the grid point closest to `x`, clamped to the grid. */
+  function nearestIndex(lower, upper, size, x) {
+    const index = Math.round(((x - lower) / (upper - lower)) * (size - 1));
+    return Math.min(size - 1, Math.max(0, index));
+  }
+
   /* ------------------------------------------------------------------ */
   /* DOM helpers                                                         */
   /* ------------------------------------------------------------------ */
@@ -459,10 +476,145 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* Upwind operators: a density moved by implicit Fokker-Planck steps.  */
+  /* ------------------------------------------------------------------ */
+
+  function renderOperators(container, data) {
+    const bar = html("div", { class: "mf-toolbar" }, container);
+    html("span", { class: "mf-toolbar__label" }, bar, "Grid points");
+    const selector = html("div", { class: "mf-segmented", role: "group", "aria-label": "Grid points" }, bar);
+    const choices = data.grids.map((grid, index) =>
+      button(selector, String(grid.size), () => choose(index), index === 0)
+    );
+    const legend = html("div", { class: "mf-legend" }, bar);
+    html("span", { class: "mf-key mf-key--scheme" }, legend, "upwind scheme");
+    html("span", { class: "mf-key mf-key--exact" }, legend, "exact");
+    const stage = html("div", { class: "mf-stage" }, container);
+    const facts = html("div", { class: "mf-facts" }, container);
+    const tip = tooltip(container);
+
+    // A narrow container gets a narrower drawing, so that the labels keep
+    // their size on a phone instead of shrinking with it.
+    const width = Math.round(Math.max(380, Math.min(680, container.clientWidth)));
+    const height = 290;
+    const [left, right, top, bottom] = [40, 14, 14, 38];
+    const frames = data.times.length;
+    const fine = gridPoints(data.lower, data.upper, 241);
+    const exact = data.moments.map(([mean, variance]) => fine.map((point) => gaussian(point, mean, variance)));
+    const peak = Math.max(...exact.flat(), ...data.grids.flatMap((grid) => grid.density.flat()));
+    const yMax = Math.ceil(peak * 4) / 4;
+    const x = (value) => left + ((width - left - right) * (value - data.lower)) / (data.upper - data.lower);
+    const y = (value) => top + (height - top - bottom) * (1 - value / yMax);
+    const path = (xs, ys) =>
+      xs.map((value, index) => `${index ? "L" : "M"}${x(value).toFixed(1)},${y(ys[index]).toFixed(1)}`).join("");
+
+    const figure = svg("svg", {
+      viewBox: `0 0 ${width} ${height}`,
+      role: "img",
+      "aria-label": "Density of an Ornstein-Uhlenbeck process under implicit upwind steps, next to the exact Gaussian density",
+      class: "mf-svg mf-fade",
+    });
+    svg("rect", { x: x(data.lower), y: top, width: x(0) - x(data.lower), height: height - top - bottom, class: "mf-backlog" }, figure);
+    const backlog = svg("text", { x: x(data.lower) + 6, y: top + 12, class: "mf-axis-label" }, figure);
+    backlog.textContent = "backlog, x < 0";
+    for (let tick = 0; tick <= yMax + 1e-9; tick += 0.25) {
+      svg("line", { x1: left, x2: width - right, y1: y(tick), y2: y(tick), class: "mf-grid" }, figure);
+      const label = svg("text", { x: left - 6, y: y(tick), class: "mf-axis-label", "text-anchor": "end", dy: "0.35em" }, figure);
+      label.textContent = format(tick);
+    }
+    for (let tick = Math.ceil(data.lower); tick <= data.upper; tick += 1) {
+      const label = svg("text", { x: x(tick), y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, figure);
+      label.textContent = String(tick);
+    }
+    const axis = svg("text", { x: (left + width - right) / 2, y: height - 4, class: "mf-axis-label", "text-anchor": "middle" }, figure);
+    axis.textContent = "inventory x";
+    const area = svg("path", { class: "mf-area" }, figure);
+    const scheme = svg("path", { class: "mf-line mf-line--scheme" }, figure);
+    const reference = svg("path", { class: "mf-line mf-line--exact" }, figure);
+    const marker = svg("circle", { r: 4, class: "mf-marker", visibility: "hidden" }, figure);
+    stage.replaceChildren(figure);
+
+    let gridIndex = 0;
+    let frame = 0;
+    let clock = 0;
+    let pointer = null;
+
+    function paint() {
+      const grid = data.grids[gridIndex];
+      const points = gridPoints(data.lower, data.upper, grid.size);
+      const line = path(points, grid.density[frame]);
+      scheme.setAttribute("d", line);
+      area.setAttribute("d", `${line}L${x(data.upper)},${y(0)}L${x(data.lower)},${y(0)}Z`);
+      reference.setAttribute("d", path(fine, exact[frame]));
+      facts.replaceChildren(
+        ...[
+          `t = ${data.times[frame].toFixed(2)}`,
+          `h = ${format(grid.spacing, 3)}`,
+          `largest error ${grid.error[frame].toFixed(3)}`,
+          `mass drift ${grid.mass_drift.toExponential(0)}`,
+          grid.minimum >= 0 ? "density ≥ 0" : `smallest density ${grid.minimum}`,
+        ].map((text) => html("span", {}, null, text))
+      );
+      if (pointer !== null) inspect(pointer);
+    }
+
+    function inspect(event) {
+      const box = figure.getBoundingClientRect();
+      const drawn = ((event.clientX - box.left) / box.width) * width;
+      const value = data.lower + ((drawn - left) / (width - left - right)) * (data.upper - data.lower);
+      const grid = data.grids[gridIndex];
+      const index = nearestIndex(data.lower, data.upper, grid.size, value);
+      const point = gridPoints(data.lower, data.upper, grid.size)[index];
+      const density = grid.density[frame][index];
+      const [mean, variance] = data.moments[frame];
+      marker.setAttribute("cx", x(point));
+      marker.setAttribute("cy", y(density));
+      marker.setAttribute("visibility", "visible");
+      tip.show(
+        [`x = ${format(point, 3)}`, `scheme ${format(density, 3)}`, `exact ${format(gaussian(point, mean, variance), 3)}`],
+        event.clientX,
+        event.clientY
+      );
+    }
+
+    figure.addEventListener("pointermove", (event) => {
+      pointer = { clientX: event.clientX, clientY: event.clientY };
+      inspect(pointer);
+    });
+    figure.addEventListener("pointerleave", () => {
+      pointer = null;
+      marker.setAttribute("visibility", "hidden");
+      tip.hide();
+    });
+
+    function choose(index) {
+      gridIndex = index;
+      press(choices, index);
+      paint();
+    }
+
+    function tick(seconds) {
+      clock += seconds;
+      const hold = frame === frames - 1 ? 1.6 : frame === 0 ? 0.8 : 0.16;
+      if (clock > hold) {
+        clock = 0;
+        frame = (frame + 1) % frames;
+        paint();
+      }
+    }
+
+    const state = animate(container, tick);
+    playButton(bar, state);
+    // With reduced motion the figure starts paused, so it shows the end state.
+    if (!state.playing) frame = frames - 1;
+    paint();
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Mounting                                                            */
   /* ------------------------------------------------------------------ */
 
-  const renderers = { network: renderNetwork, tridiagonal: renderTridiagonal };
+  const renderers = { network: renderNetwork, operators: renderOperators, tridiagonal: renderTridiagonal };
 
   async function mount(container) {
     if (container.dataset.mounted) return;
@@ -484,7 +636,7 @@
   }
 
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { children, treeLayout, subsystems, sweepRows };
+    module.exports = { children, treeLayout, subsystems, sweepRows, gridPoints, gaussian, nearestIndex };
   } else if (typeof document$ !== "undefined") {
     document$.subscribe(mountAll);
   } else {
