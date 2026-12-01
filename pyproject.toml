@@ -90,8 +90,9 @@ filterwarnings = [
   "ignore:Skipping device Apple Paravirtual device:UserWarning",
   # PyTorch 2.15 calls its own deprecated `torch.jit.script` when it imports
   # the decompositions for forward-mode differentiation, on the first use of
-  # `torch.func.jvp` or `torch.autograd.forward_ad` in a process.
-  "ignore:.torch.jit.script. is deprecated:FutureWarning",
+  # `torch.func.jvp` or `torch.autograd.forward_ad` in a process. Under
+  # Python 3.14 the same call warns that it "is not supported".
+  "ignore:.torch.jit.script. is (deprecated|not supported in Python 3.14):FutureWarning",
   # pytest-benchmark raises this while pytest is still starting, where an
   # error aborts the whole run with an internal error. It stays visible as a
   # warning. `tests/benchmarks/conftest.py` removes the fields that differ
