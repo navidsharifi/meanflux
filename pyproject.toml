@@ -88,6 +88,11 @@ filterwarnings = [
   # GPU of the hosted macOS runners does not support Metal 2.0, and PyTorch
   # says so once per process. MeanFlux never selects the MPS device itself.
   "ignore:Skipping device Apple Paravirtual device:UserWarning",
+  # PyTorch 2.15 calls its own deprecated `torch.jit.script` when it imports
+  # the decompositions for forward-mode differentiation, on the first use of
+  # `torch.func.jvp` or `torch.autograd.forward_ad` in a process. Under
+  # Python 3.14 the same call warns that it "is not supported".
+  "ignore:.torch.jit.script. is (deprecated|not supported in Python 3.14):FutureWarning",
   # pytest-benchmark raises this while pytest is still starting, where an
   # error aborts the whole run with an internal error. It stays visible as a
   # warning. `tests/benchmarks/conftest.py` removes the fields that differ
@@ -165,9 +170,14 @@ files = ["meanflux", "tests", "tools"]
 # `importlib` import mode.
 explicit_package_bases = true
 strict = true
-# These PyTorch modules define `broadcast_tensors`, `broadcast_shapes` and
-# `Tensor.backward` without annotations. Calls into them are allowed, and
+# These PyTorch modules define `broadcast_tensors`, `broadcast_shapes`,
+# `Tensor.backward` and `TorchDispatchMode` (used by the operation counter of
+# the test suite) without annotations. Calls into them are allowed, and
 # every other untyped call stays an error.
-untyped_calls_exclude = ["torch.functional", "torch._tensor"]
+untyped_calls_exclude = [
+  "torch.functional",
+  "torch._tensor",
+  "torch.utils._python_dispatch",
+]
 warn_unreachable = true
 enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
