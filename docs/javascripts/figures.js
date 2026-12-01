@@ -84,6 +84,11 @@
     return Math.min(size - 1, Math.max(0, index));
   }
 
+  /** Length of the part of the cell around `centre` that lies below `a`. */
+  function coveredWidth(a, centre, spacing) {
+    return Math.min(spacing, Math.max(0, a - (centre - spacing / 2)));
+  }
+
   /* ------------------------------------------------------------------ */
   /* DOM helpers                                                         */
   /* ------------------------------------------------------------------ */
@@ -611,10 +616,174 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* Quadrature: a threshold moved across a cell-constant density.       */
+  /* ------------------------------------------------------------------ */
+
+  function renderQuadrature(container, data) {
+    const bar = html("div", { class: "mf-toolbar" }, container);
+    html("span", { class: "mf-toolbar__label" }, bar, "Drag the threshold a");
+    const legend = html("div", { class: "mf-legend" }, bar);
+    html("span", { class: "mf-key mf-key--probability" }, legend, "P(X ≤ a)");
+    html("span", { class: "mf-key mf-key--shortfall" }, legend, "E[(a − X)⁺]");
+    html("span", { class: "mf-key mf-key--exact" }, legend, "Gaussian");
+    const stage = html("div", { class: "mf-stage" }, container);
+    const facts = html("div", { class: "mf-facts" }, container);
+
+    const width = Math.round(Math.max(380, Math.min(680, container.clientWidth)));
+    const [left, right] = [44, 44];
+    const top = { from: 12, to: 160 };
+    const bottom = { from: 196, to: 330 };
+    const height = 364;
+    const half = data.spacing / 2;
+    const span = data.thresholds;
+    const xMin = span.lower;
+    const xMax = span.upper;
+    const x = (value) => left + ((width - left - right) * (value - xMin)) / (xMax - xMin);
+    const fromX = (pixel) => xMin + ((pixel - left) / (width - left - right)) * (xMax - xMin);
+    const centres = gridPoints(data.lower, data.upper, data.size);
+    const variance = data.deviation ** 2;
+    const fine = gridPoints(xMin, xMax, 241);
+    const pdf = fine.map((point) => gaussian(point, data.mean, variance));
+    const densityMax = Math.ceil(Math.max(...data.density, ...pdf) * 10) / 10;
+    const yDensity = (value) => top.to - ((top.to - top.from) * value) / densityMax;
+    const shortfallMax = Math.ceil(Math.max(...data.shortfall, ...data.gaussian_shortfall));
+    const yProbability = (value) => bottom.to - (bottom.to - bottom.from) * value;
+    const yShortfall = (value) => bottom.to - ((bottom.to - bottom.from) * value) / shortfallMax;
+    const thresholds = gridPoints(span.lower, span.upper, span.size);
+    const line = (ys, scale) => thresholds.map((value, index) => `${index ? "L" : "M"}${x(value).toFixed(1)},${scale(ys[index]).toFixed(1)}`).join("");
+
+    const figure = svg("svg", {
+      viewBox: `0 0 ${width} ${height}`,
+      role: "img",
+      "aria-label": "Cell-constant density with a movable threshold, and its lower partial moments of order 0 and 1 against the threshold",
+      class: "mf-svg mf-fade mf-draggable",
+    });
+    for (const [from, to] of [[top.from, top.to], [bottom.from, bottom.to]]) {
+      svg("line", { x1: left, x2: width - right, y1: to, y2: to, class: "mf-grid" }, figure);
+      svg("line", { x1: left, x2: width - right, y1: from, y2: from, class: "mf-grid" }, figure);
+    }
+    for (let tick = Math.ceil(xMin); tick <= xMax; tick += 1) {
+      for (const y of [top.to + 14, bottom.to + 14]) {
+        const label = svg("text", { x: x(tick), y, class: "mf-axis-label", "text-anchor": "middle" }, figure);
+        label.textContent = String(tick);
+      }
+    }
+    for (const [value, text] of [[0, "0"], [0.5, "0.5"], [1, "1"]]) {
+      const label = svg("text", { x: left - 6, y: yProbability(value), class: "mf-axis-label mf-axis-label--probability", "text-anchor": "end", dy: "0.35em" }, figure);
+      label.textContent = text;
+    }
+    for (const value of [0, shortfallMax / 2, shortfallMax]) {
+      const label = svg("text", { x: width - right + 6, y: yShortfall(value), class: "mf-axis-label mf-axis-label--shortfall", dy: "0.35em" }, figure);
+      label.textContent = format(value, 1);
+    }
+    const densityLabel = svg("text", { x: left - 6, y: top.from + 8, class: "mf-axis-label", "text-anchor": "end" }, figure);
+    densityLabel.textContent = "m";
+
+    const cells = centres.map((centre, index) => {
+      const height = top.to - yDensity(data.density[index]);
+      svg("rect", { x: x(centre - half) + 0.5, y: yDensity(data.density[index]), width: x(centre + half) - x(centre - half) - 1, height, class: "mf-cell-bar" }, figure);
+      return svg("rect", { x: x(centre - half) + 0.5, y: yDensity(data.density[index]), width: 0, height, class: "mf-cell-bar mf-cell-bar--below" }, figure);
+    });
+    svg("path", { d: fine.map((point, index) => `${index ? "L" : "M"}${x(point).toFixed(1)},${yDensity(pdf[index]).toFixed(1)}`).join(""), class: "mf-line mf-line--exact" }, figure);
+
+    svg("path", { d: line(data.gaussian_probability, yProbability), class: "mf-line mf-line--exact" }, figure);
+    svg("path", { d: line(data.gaussian_shortfall, yShortfall), class: "mf-line mf-line--exact" }, figure);
+    svg("path", { d: line(data.probability, yProbability), class: "mf-line mf-line--probability" }, figure);
+    svg("path", { d: line(data.shortfall, yShortfall), class: "mf-line mf-line--shortfall" }, figure);
+    const markerProbability = svg("circle", { r: 4, class: "mf-marker mf-marker--probability" }, figure);
+    const markerShortfall = svg("circle", { r: 4, class: "mf-marker mf-marker--shortfall" }, figure);
+
+    const rule = svg("line", { y1: top.from - 4, y2: bottom.to, class: "mf-threshold" }, figure);
+    const handle = svg("circle", { r: 7, cy: top.from + 2, class: "mf-threshold__handle", tabindex: "0", role: "slider", "aria-label": "Threshold a", "aria-valuemin": String(xMin), "aria-valuemax": String(xMax) }, figure);
+    stage.replaceChildren(figure);
+
+    let index = nearestIndex(span.lower, span.upper, span.size, 0);
+    let direction = 1;
+    let clock = 0;
+
+    function paint() {
+      const a = thresholds[index];
+      const pixel = x(a);
+      rule.setAttribute("x1", pixel);
+      rule.setAttribute("x2", pixel);
+      handle.setAttribute("cx", pixel);
+      handle.setAttribute("aria-valuenow", a.toFixed(2));
+      cells.forEach((cell, cellIndex) => {
+        const covered = coveredWidth(a, centres[cellIndex], data.spacing);
+        cell.setAttribute("width", Math.max(0, x(centres[cellIndex] - half + covered) - x(centres[cellIndex] - half) - 1));
+      });
+      markerProbability.setAttribute("cx", pixel);
+      markerProbability.setAttribute("cy", yProbability(data.probability[index]));
+      markerShortfall.setAttribute("cx", pixel);
+      markerShortfall.setAttribute("cy", yShortfall(data.shortfall[index]));
+      facts.replaceChildren(
+        ...[
+          `a = ${a.toFixed(2)}`,
+          `P(X ≤ a) = ${data.probability[index].toFixed(4)} (Gaussian ${data.gaussian_probability[index].toFixed(4)})`,
+          `E[(a − X)⁺] = ${data.shortfall[index].toFixed(4)} (Gaussian ${data.gaussian_shortfall[index].toFixed(4)})`,
+        ].map((text) => html("span", {}, null, text))
+      );
+    }
+
+    function moveTo(value) {
+      index = nearestIndex(span.lower, span.upper, span.size, value);
+      paint();
+    }
+
+    const state = animate(container, (seconds) => {
+      clock += seconds;
+      if (clock < 0.06) return;
+      clock = 0;
+      if (index + direction < 0 || index + direction >= span.size) direction = -direction;
+      index += direction;
+      paint();
+    });
+    const relabel = playButton(bar, state);
+
+    function stop() {
+      state.playing = false;
+      relabel();
+    }
+
+    function fromPointer(event) {
+      const box = figure.getBoundingClientRect();
+      return fromX(((event.clientX - box.left) / box.width) * width);
+    }
+
+    let dragging = false;
+    figure.addEventListener("pointerdown", (event) => {
+      dragging = true;
+      stop();
+      figure.setPointerCapture(event.pointerId);
+      moveTo(fromPointer(event));
+    });
+    figure.addEventListener("pointermove", (event) => {
+      if (dragging) moveTo(fromPointer(event));
+    });
+    figure.addEventListener("pointerup", () => {
+      dragging = false;
+    });
+    handle.addEventListener("keydown", (event) => {
+      const step = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1 }[event.key];
+      if (!step) return;
+      event.preventDefault();
+      stop();
+      index = Math.min(span.size - 1, Math.max(0, index + step));
+      paint();
+    });
+    paint();
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Mounting                                                            */
   /* ------------------------------------------------------------------ */
 
-  const renderers = { network: renderNetwork, operators: renderOperators, tridiagonal: renderTridiagonal };
+  const renderers = {
+    network: renderNetwork,
+    operators: renderOperators,
+    quadrature: renderQuadrature,
+    tridiagonal: renderTridiagonal,
+  };
 
   async function mount(container) {
     if (container.dataset.mounted) return;
@@ -636,7 +805,16 @@
   }
 
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { children, treeLayout, subsystems, sweepRows, gridPoints, gaussian, nearestIndex };
+    module.exports = {
+      children,
+      treeLayout,
+      subsystems,
+      sweepRows,
+      gridPoints,
+      gaussian,
+      nearestIndex,
+      coveredWidth,
+    };
   } else if (typeof document$ !== "undefined") {
     document$.subscribe(mountAll);
   } else {

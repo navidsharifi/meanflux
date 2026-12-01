@@ -5,9 +5,78 @@ so that a test compares the package against a different computation of the
 same quantity.
 """
 
+import math
 from collections.abc import Sequence
+from fractions import Fraction
 
 import torch
+
+
+def exact_partial_moment(
+    density: Sequence[float],
+    threshold: float,
+    *,
+    lower: float,
+    spacing: float,
+    order: int,
+) -> float:
+    r"""Integrate $(a - x)^k$ against a cell-constant density in exact arithmetic.
+
+    Cell $i$ is $[x_i - h/2, x_i + h/2]$ with $x_i = x_{\min} + i h$, and its
+    part below $a$ contributes $m_i \left((a - l)^{k+1} - (a - t)^{k+1}\right)
+    / (k + 1)$ with $l$ its left face and $t = \min(a, x_i + h/2)$. Every
+    float is converted to a `Fraction`, so the only rounding is the final
+    conversion to `float`.
+
+    Args:
+        density: Cell values $m_i$.
+        threshold: Threshold $a$.
+        lower: First grid point $x_{\min}$.
+        spacing: Grid spacing $h$.
+        order: Order $k \ge 0$.
+
+    Returns:
+        The lower partial moment, rounded once to float64.
+    """
+    step = Fraction(spacing)
+    target = Fraction(threshold)
+    total = Fraction(0)
+    for index, value in enumerate(density):
+        centre = Fraction(lower) + index * step
+        left = centre - step / 2
+        top = min(centre + step / 2, target)
+        if top > left:
+            total += (
+                Fraction(value)
+                * ((target - left) ** (order + 1) - (target - top) ** (order + 1))
+                / (order + 1)
+            )
+    return float(total)
+
+
+def gaussian_partial_moment(
+    threshold: float, *, mean: float, deviation: float, order: int
+) -> float:
+    r"""Return the lower partial moment of order 0 or 1 of a Gaussian law.
+
+    With $z = (a - \mu) / \sigma$, order 0 is $\Phi(z)$ and order 1 is
+    $(a - \mu) \Phi(z) + \sigma \varphi(z)$.
+
+    Args:
+        threshold: Threshold $a$.
+        mean: Mean $\mu$.
+        deviation: Standard deviation $\sigma$.
+        order: 0 or 1.
+
+    Returns:
+        The moment.
+    """
+    z = (threshold - mean) / deviation
+    cdf = 0.5 * math.erfc(-z / math.sqrt(2.0))
+    if order == 0:
+        return cdf
+    pdf = math.exp(-0.5 * z * z) / math.sqrt(2.0 * math.pi)
+    return (threshold - mean) * cdf + deviation * pdf
 
 
 def tridiagonal_system(

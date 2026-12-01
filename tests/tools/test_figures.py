@@ -12,7 +12,14 @@ import torch
 
 from meanflux import SupplyNetwork
 from tests.oracles import looped_customer_sum, node_levels
-from tools.figures import FIGURES, network, operators, render, tridiagonal
+from tools.figures import (
+    FIGURES,
+    network,
+    operators,
+    quadrature,
+    render,
+    tridiagonal,
+)
 from tools.figures.__main__ import main
 
 SCRIPT = Path(__file__).parents[2] / "docs" / "javascripts" / "figures.js"
@@ -167,6 +174,38 @@ def test_upwind_error_falls_as_the_grid_is_refined() -> None:
     assert all(1.5 < coarse / fine < 2.5 for coarse, fine in itertools.pairwise(finals))
 
 
+def test_quadrature_figure_runs_from_no_mass_to_all_of_it() -> None:
+    data = quadrature.figure()
+
+    thresholds = data["thresholds"]
+    assert (thresholds["lower"], thresholds["upper"]) == (-3.25, 3.25)
+    assert len(data["probability"]) == len(data["shortfall"]) == thresholds["size"]
+    assert data["probability"][0] == 0.0
+    assert data["probability"][-1] == pytest.approx(1.0, abs=1e-5)
+    assert data["shortfall"] == sorted(data["shortfall"])
+    assert data["density"][0] < max(data["density"])
+
+
+def test_quadrature_figure_stays_close_to_the_gaussian_law() -> None:
+    data = quadrature.figure()
+
+    # h = 0.5 is coarse on purpose. The error is of order h^2 / 24 times
+    # the second derivative of the law.
+    for name in ("probability", "shortfall"):
+        gaps = [
+            abs(cells - exact)
+            for cells, exact in zip(data[name], data[f"gaussian_{name}"], strict=True)
+        ]
+        assert max(gaps) < 0.02
+
+
+def test_gaussian_moment_has_the_closed_form_values() -> None:
+    assert quadrature.gaussian_moment(0.6, 0) == pytest.approx(0.5)
+    assert quadrature.gaussian_moment(0.6, 1) == pytest.approx(
+        1 / math.sqrt(2 * math.pi)
+    )
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
 def test_browser_helpers_lay_out_trees_and_sweeps(tmp_path: Path) -> None:
     data = tmp_path / "network.json"
@@ -182,6 +221,7 @@ def test_browser_helpers_lay_out_trees_and_sweeps(tmp_path: Path) -> None:
     out.push(figures.subsystems(8, 2), figures.sweepRows(10, 2, 2));
     out.push(figures.gridPoints(-1, 1, 5), figures.gaussian(0.5, 0.5, 0.25));
     out.push([-9, -1, 0.26, 0.24, 9].map((x) => figures.nearestIndex(-1, 1, 5, x)));
+    out.push([-1, 0.25, 0.4, 0.75, 2].map((a) => figures.coveredWidth(a, 0.5, 0.5)));
     console.log(JSON.stringify(out));
     """
 
@@ -189,9 +229,17 @@ def test_browser_helpers_lay_out_trees_and_sweeps(tmp_path: Path) -> None:
         ["node", "-e", check], capture_output=True, text=True, check=True
     )
 
-    distribution, mixed, serial, groups, rows, points, density, nearest = json.loads(
-        result.stdout
-    )
+    (
+        distribution,
+        mixed,
+        serial,
+        groups,
+        rows,
+        points,
+        density,
+        nearest,
+        covered,
+    ) = json.loads(result.stdout)
     assert (distribution["leaves"], distribution["depth"]) == (6, 2)
     # The root sits halfway between its first and its last customer.
     assert (
@@ -206,6 +254,7 @@ def test_browser_helpers_lay_out_trees_and_sweeps(tmp_path: Path) -> None:
     assert points == [-1.0, -0.5, 0.0, 0.5, 1.0]
     assert density == pytest.approx(1.0 / math.sqrt(2.0 * math.pi * 0.25))
     assert nearest == [0, 0, 3, 2, 4]
+    assert covered == pytest.approx([0.0, 0.0, 0.15, 0.5, 0.5])
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")

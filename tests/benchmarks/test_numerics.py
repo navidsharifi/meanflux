@@ -5,13 +5,16 @@ solve, with 64 demand scenarios, 3 nodes and 401 grid points, so 192
 tridiagonal systems solved at once. A second workload with 6400 systems
 exercises the hybrid path, where the batch alone occupies the device. The
 upwind operators run on the same shape, once on their own and once as the
-assembly and solve of a whole implicit step. All of them run on the GPU
-when one is available.
+assembly and solve of a whole implicit step, and so do the quadratures of
+the density. All of them run on the GPU when one is available.
 """
 
 import torch
 
+from meanflux import Grid
 from meanflux.numerics import (
+    lower_partial_moment,
+    midpoint,
     one_sided_differences,
     solve_tridiagonal,
     upwind_generator,
@@ -102,3 +105,22 @@ def test_implicit_upwind_step(guarded_benchmark: GuardedBenchmark) -> None:
     solution = guarded_benchmark(implicit_step, host_syncs=0)
 
     assert solution.shape == (SCENARIOS, NODES, GRID)
+
+
+def test_midpoint(guarded_benchmark: GuardedBenchmark) -> None:
+    density = torch.rand(SCENARIOS, NODES, GRID, dtype=torch.float64, device=DEVICE)
+
+    mass = guarded_benchmark(lambda: midpoint(density, spacing=0.2), host_syncs=0)
+
+    assert mass.shape == (SCENARIOS, NODES)
+
+
+def test_lower_partial_moment(guarded_benchmark: GuardedBenchmark) -> None:
+    grid = Grid(lower=-20.0, upper=60.0, size=GRID)
+    density = torch.rand(SCENARIOS, NODES, GRID, dtype=torch.float64, device=DEVICE)
+
+    backlog = guarded_benchmark(
+        lambda: lower_partial_moment(density, 0.0, grid=grid, order=1), host_syncs=0
+    )
+
+    assert backlog.shape == (SCENARIOS, NODES)
