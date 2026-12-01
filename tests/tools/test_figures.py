@@ -1,6 +1,8 @@
 """Tests for `tools.figures` and the browser code that draws its data."""
 
+import itertools
 import json
+import math
 import shutil
 import subprocess
 from pathlib import Path
@@ -10,7 +12,7 @@ import torch
 
 from meanflux import SupplyNetwork
 from tests.oracles import looped_customer_sum, node_levels
-from tools.figures import FIGURES, network, render, tridiagonal
+from tools.figures import FIGURES, network, operators, render, tridiagonal
 from tools.figures.__main__ import main
 
 SCRIPT = Path(__file__).parents[2] / "docs" / "javascripts" / "figures.js"
@@ -137,6 +139,34 @@ def test_tridiagonal_figure_covers_every_number_of_levels() -> None:
     assert operations[0] > 10 * operations[7]
 
 
+def test_exact_moments_run_from_the_initial_to_the_stationary_density() -> None:
+    assert operators.moments(0.0) == pytest.approx((-2.0, 0.1))
+    assert operators.moments(50.0) == pytest.approx((1.0, 0.5))
+
+
+def test_upwind_scheme_keeps_mass_and_positivity_on_every_grid() -> None:
+    run = operators.evolve(41)
+
+    assert run["size"] == 41
+    assert run["spacing"] == pytest.approx(0.2)
+    assert len(run["density"]) == len(run["error"]) == 21
+    assert all(len(frame) == 41 for frame in run["density"])
+    assert run["mass_drift"] < 1e-12
+    assert run["minimum"] >= 0.0
+    assert run["error"][0] < 1e-9
+
+
+def test_upwind_error_falls_as_the_grid_is_refined() -> None:
+    data = operators.figure()
+
+    finals = [grid["error"][-1] for grid in data["grids"]]
+    assert [grid["size"] for grid in data["grids"]] == [41, 81, 161]
+    assert len(data["times"]) == len(data["moments"]) == 21
+    assert data["times"][-1] == pytest.approx(3.0)
+    # First order in space and time, still short of the asymptotic ratio 2.
+    assert all(1.5 < coarse / fine < 2.5 for coarse, fine in itertools.pairwise(finals))
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
 def test_browser_helpers_lay_out_trees_and_sweeps(tmp_path: Path) -> None:
     data = tmp_path / "network.json"
@@ -150,6 +180,8 @@ def test_browser_helpers_lay_out_trees_and_sweeps(tmp_path: Path) -> None:
                 slot: layout.slot }};
     }});
     out.push(figures.subsystems(8, 2), figures.sweepRows(10, 2, 2));
+    out.push(figures.gridPoints(-1, 1, 5), figures.gaussian(0.5, 0.5, 0.25));
+    out.push([-9, -1, 0.26, 0.24, 9].map((x) => figures.nearestIndex(-1, 1, 5, x)));
     console.log(JSON.stringify(out));
     """
 
@@ -157,7 +189,9 @@ def test_browser_helpers_lay_out_trees_and_sweeps(tmp_path: Path) -> None:
         ["node", "-e", check], capture_output=True, text=True, check=True
     )
 
-    distribution, mixed, serial, groups, rows = json.loads(result.stdout)
+    distribution, mixed, serial, groups, rows, points, density, nearest = json.loads(
+        result.stdout
+    )
     assert (distribution["leaves"], distribution["depth"]) == (6, 2)
     # The root sits halfway between its first and its last customer.
     assert (
@@ -169,6 +203,9 @@ def test_browser_helpers_lay_out_trees_and_sweeps(tmp_path: Path) -> None:
     assert (serial["leaves"], serial["depth"]) == (1, 3)
     assert groups == [0, 1, 2, 3, 0, 1, 2, 3]
     assert rows == [8, 9]
+    assert points == [-1.0, -0.5, 0.0, 0.5, 1.0]
+    assert density == pytest.approx(1.0 / math.sqrt(2.0 * math.pi * 0.25))
+    assert nearest == [0, 0, 3, 2, 4]
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
