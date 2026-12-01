@@ -63,7 +63,17 @@ checked by the linter or by `tests/test_architecture.py`.
   the host. `tests/conftest.py` provides `host_sync_counter` to check this.
 - When the fastest algorithm depends on the batch size or the device,
   choose it from shapes and device properties, never from tensor values.
-- Solvers are stateless, and problem and result containers are immutable.
+- Inheritance follows PyTorch. A class that holds a tensor or defines a
+  tensor computation is a `torch.nn.Module` and implements `forward`. A
+  value object without tensors, such as `Grid`, and a result record is a
+  frozen dataclass. A public class is one or the other, which
+  `tests/test_architecture.py` checks. Functions stay functions, as in
+  `torch.linalg` and `torch.nn.functional`.
+- In a module, a fixed tensor is a buffer and a calibrated one is an
+  `nn.Parameter`. Each tensor is registered by one module only, so that
+  `.to()` never leaves two copies behind.
+- The `forward` of a module writes no buffer, parameter or attribute. A
+  warm start is passed in with the problem.
 - Modules live at `meanflux/<area>/<module>.py`, and each one has a test
   file at `tests/<area>/test_<module>.py`.
 - The finite-difference solver is the reference. A new solver is tested
@@ -82,7 +92,7 @@ by the linter and by `tests/test_architecture.py`.
 | --- | --- | --- |
 | Module | lowercase snake_case noun, one concept per module | `tridiagonal.py` |
 | Class | CapWords noun, with the concept as the suffix | `OrderRateHamiltonian` |
-| Abstract base class | the bare concept | `Hamiltonian`, `Solver` |
+| Abstract base class | the bare concept, inheriting `nn.Module` and `ABC` | `Hamiltonian`, `Solver` |
 | Problem, result, solver | one shared stem | `<Stem>Problem`, `<Stem>Result`, `<Stem>Solver` |
 | Function that acts | `verb_object`, as in `torch.linalg` | `solve_tridiagonal` |
 | Function that returns a quantity | noun phrase | `stockout_probability` |
@@ -90,8 +100,8 @@ by the linter and by `tests/test_architecture.py`.
 | Private name | leading underscore | `_reduce`, `_version.py` |
 | Test | `test_` and the behaviour in plain words | `test_batched_solve_equals_looped_solves` |
 
-- A solver is run with `solver.solve(problem)`. The package root holds no
-  workflow function.
+- A solver is run with `solver.solve(problem)`, which is the same call as
+  `solver(problem)`. The package root holds no workflow function.
 - A name is public only when it is listed in the `__all__` of its module.
   The subpackage re-exports it, and everything else starts with an
   underscore.

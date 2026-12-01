@@ -12,6 +12,6 @@ is run with ``solver.solve(problem)``.
 
 from meanflux import core, numerics
 from meanflux._version import __version__
-from meanflux.core import Grid, TimeGrid
+from meanflux.core import Grid, SupplyNetwork, TimeGrid
 
-__all__ = ["Grid", "TimeGrid", "__version__", "core", "numerics"]
+__all__ = ["Grid", "SupplyNetwork", "TimeGrid", "__version__", "core", "numerics"]

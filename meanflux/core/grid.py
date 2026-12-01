@@ -15,10 +15,11 @@ References:
     methods. *SIAM Journal on Numerical Analysis*, 48(3), 1136-1162.
 """
 
-import math
 from dataclasses import dataclass
 
 import torch
+
+from meanflux.core._validation import finite_float, validate_count
 
 __all__ = ["Grid", "TimeGrid"]
 
@@ -64,11 +65,11 @@ class Grid:
 
     def __post_init__(self) -> None:
         """Validate the fields and store the bounds as floats."""
-        lower = _finite_float(self.lower, "lower")
-        upper = _finite_float(self.upper, "upper")
+        lower = finite_float(self.lower, "lower")
+        upper = finite_float(self.upper, "upper")
         if lower >= upper:
             raise ValueError(f"Expected lower < upper, got {lower} and {upper}.")
-        _validate_count(self.size, "size", minimum=2)
+        validate_count(self.size, "size", minimum=2)
         object.__setattr__(self, "lower", lower)
         object.__setattr__(self, "upper", upper)
 
@@ -133,10 +134,10 @@ class TimeGrid:
 
     def __post_init__(self) -> None:
         """Validate the fields and store the horizon as a float."""
-        horizon = _finite_float(self.horizon, "horizon")
+        horizon = finite_float(self.horizon, "horizon")
         if horizon <= 0.0:
             raise ValueError(f"Expected horizon > 0, got {horizon}.")
-        _validate_count(self.steps, "steps", minimum=1)
+        validate_count(self.steps, "steps", minimum=1)
         object.__setattr__(self, "horizon", horizon)
 
     @property
@@ -168,28 +169,3 @@ class TimeGrid:
             and the last entry equal 0 and `horizon` exactly.
         """
         return torch.linspace(0.0, self.horizon, self.size, dtype=dtype, device=device)
-
-
-def _finite_float(value: object, name: str) -> float:
-    """Return `value` as a float, rejecting anything but a finite real number.
-
-    Tensors are rejected on purpose. Reading a number out of a tensor would
-    synchronise the device with the host.
-    """
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(
-            f"Expected {name} to be a Python real number, got {type(value).__name__}."
-        )
-    if not math.isfinite(value):
-        raise ValueError(f"Expected {name} to be finite, got {value}.")
-    return float(value)
-
-
-def _validate_count(value: object, name: str, *, minimum: int) -> None:
-    """Check that `value` is a Python integer of at least `minimum`."""
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(
-            f"Expected {name} to be a Python integer, got {type(value).__name__}."
-        )
-    if value < minimum:
-        raise ValueError(f"Expected {name} >= {minimum}, got {value}.")

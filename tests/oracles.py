@@ -5,6 +5,8 @@ so that a test compares the package against a different computation of the
 same quantity.
 """
 
+from collections.abc import Sequence
+
 import torch
 
 
@@ -127,3 +129,44 @@ def solve_thomas(
     for i in range(size - 2, -1, -1):
         solution.append(rhs_reduced[i] - upper_reduced[i] * solution[-1])
     return torch.stack(solution[::-1], dim=-1)
+
+
+def node_levels(supplier: Sequence[int | None]) -> list[int]:
+    """Return the level of every node of a tree by walking up to the root.
+
+    `SupplyNetwork` finds the levels by a breadth-first search from the root.
+    This walks the chain of suppliers of each node instead.
+
+    Args:
+        supplier: Supplier of each node, `None` for the root.
+
+    Returns:
+        The distance of each node from the root.
+    """
+    levels = []
+    for node in range(len(supplier)):
+        level, current = 0, supplier[node]
+        while current is not None:
+            level, current = level + 1, supplier[current]
+        levels.append(level)
+    return levels
+
+
+def looped_customer_sum(
+    supplier: Sequence[int | None], values: torch.Tensor
+) -> torch.Tensor:
+    """Sum the values of the customers of every node, one node at a time.
+
+    Args:
+        supplier: Supplier of each node, `None` for the root.
+        values: Per-node values of shape `(*batch, V)`.
+
+    Returns:
+        A tensor of the shape of `values` whose entry `v` is the sum of
+        `values[..., w]` over the customers `w` of node `v`.
+    """
+    total = torch.zeros_like(values)
+    for customer, supplier_node in enumerate(supplier):
+        if supplier_node is not None:
+            total[..., supplier_node] += values[..., customer]
+    return total
