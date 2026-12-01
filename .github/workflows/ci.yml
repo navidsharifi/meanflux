@@ -90,6 +90,9 @@ jobs:
       - run: ruff check .
       - run: ruff format --check .
       - run: mypy
+      # The figures of the site are drawn in the browser from data that
+      # MeanFlux computes here.
+      - run: python -m tools.figures
       - run: zensical build --clean
 
   # Builds the distributions, then installs the wheel into a clean

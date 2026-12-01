@@ -52,6 +52,7 @@ pre-commit install
 pytest --cov
 ruff check . && ruff format --check .
 mypy
+python -m tools.figures
 zensical build --clean
 ```
 
