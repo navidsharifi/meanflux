@@ -47,3 +47,16 @@ def test_tridiagonal_forward_and_backward(
     grads = guarded_benchmark(step, host_syncs=0)
 
     assert all(grad.shape == (SCENARIOS, NODES, GRID) for grad in grads)
+
+
+def test_tridiagonal_forward_and_jvp(guarded_benchmark: GuardedBenchmark) -> None:
+    system = tridiagonal_system(SCENARIOS, NODES, size=GRID, device=DEVICE)
+
+    def step() -> tuple[torch.Tensor, torch.Tensor]:
+        solution, tangent = torch.func.jvp(solve_tridiagonal, system, system)[:2]
+        return solution, tangent
+
+    solution, tangent = guarded_benchmark(step, host_syncs=0)
+
+    assert solution.shape == (SCENARIOS, NODES, GRID)
+    assert tangent.shape == (SCENARIOS, NODES, GRID)

@@ -61,6 +61,10 @@ checked by the linter or by `tests/test_architecture.py`.
 - No `.item()`, `.cpu()`, or Python `if` on a tensor value inside a solver
   iteration, because each of them forces the device to synchronise with
   the host. `tests/conftest.py` provides `host_sync_counter` to check this.
+- A GPU solve of a few hundred systems is bound by the number of kernels
+  it launches, so count the tensor operations of a routine and pin them
+  in a test. `tests/conftest.py` provides `operation_counter` for this.
+  The count depends on shapes only, which a wall-clock time does not.
 - When the fastest algorithm depends on the batch size or the device,
   choose it from shapes and device properties, never from tensor values.
 - Inheritance follows PyTorch. A class that holds a tensor or defines a

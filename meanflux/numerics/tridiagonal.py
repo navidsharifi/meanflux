@@ -31,10 +31,27 @@ so the solve never synchronises the device with the host. Results for
 different batch sizes can differ in the last bits, because the number of
 levels differs.
 
+Every row is first divided by its diagonal entry. Both phases then work on
+three arrays instead of four, in place on buffers of their own, and the
+inputs are never modified. A reduction level takes eight tensor operations
+and a row of the Thomas phase four, whatever the size of the batch. The
+working memory is one buffer of $3 (n + 2^k)$ numbers per system without
+reduction, and two such buffers with it.
+
 Neither phase pivots. Both are stable when the matrix is diagonally
 dominant by rows (Higham, 2002, Section 9.5), and every reduction level
 preserves that property (Heller, 1976). The monotone schemes in MeanFlux
 produce such matrices.
+
+Note:
+    On a CPU under Linux, the default thresholds of the glibc allocator
+    return these buffers to the operating system after every solve, and the
+    next solve takes page faults for them again. For 192 systems on 401
+    points this is about 1000 page faults and a third of the time of a
+    solve (2.8 ms against 2.0 ms, 4 threads, float64). Setting
+    `MALLOC_TRIM_THRESHOLD_=1073741824`, `MALLOC_MMAP_THRESHOLD_=33554432`
+    and `MALLOC_TOP_PAD_=268435456` in the environment keeps the buffers.
+    A GPU is not affected, because PyTorch caches its device memory.
 
 References:
     D. Heller (1976). Some aspects of the cyclic reduction algorithm for
@@ -52,6 +69,7 @@ References:
     Practice of Parallel Programming*, 127-136.
 """
 
+import math
 from functools import cache
 from typing import Any, cast
 
@@ -65,6 +83,9 @@ __all__ = ["solve_tridiagonal"]
 _SYSTEMS_PER_MULTIPROCESSOR = 1024
 _SYSTEMS_PER_CPU_THREAD = 256
 
+# Positions of the three arrays of a normalised system along dimension 0.
+_LOWER, _UPPER, _RHS = 0, 1, 2
+
 
 def solve_tridiagonal(
     lower: torch.Tensor,
@@ -77,10 +98,13 @@ def solve_tridiagonal(
     The four inputs broadcast against each other over their leading
     dimensions, so one matrix can be shared by many right-hand sides and the
     other way round. The solve is differentiable with respect to all four
-    inputs. Its backward pass costs one more tridiagonal solve, with the
-    transposed matrix, and does not store intermediate results. The solve
-    never synchronises the device with the host. Half-precision inputs are
-    solved in float32 and the solution is rounded back, see
+    inputs, in reverse and in forward mode. Its backward pass costs one more
+    tridiagonal solve, with the transposed matrix, and does not store
+    intermediate results. A forward-mode tangent (`torch.func.jvp`) costs
+    one more solve with the same matrix. Under `torch.func.vmap` the mapped
+    dimension becomes one more batch dimension. The solve never synchronises
+    the device with the host and never modifies its inputs. Half-precision
+    inputs are solved in float32 and the solution is rounded back, see
     `meanflux.core.working_dtype`.
 
     Args:
@@ -160,62 +184,152 @@ def _reduction_levels(size: int, systems: int, device: torch.device) -> int:
     return min(full, needed)
 
 
-def _reduce(
+def _normalized_rows(
     lower: torch.Tensor,
     diagonal: torch.Tensor,
     upper: torch.Tensor,
     rhs: torch.Tensor,
-    levels: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    r"""Run `levels` levels of parallel cyclic reduction.
+    rows: torch.Tensor,
+    scratch: torch.Tensor,
+    border: int,
+) -> None:
+    r"""Divide every row by its diagonal entry and store the result in `rows`.
 
-    At level $\ell$ with stride $s = 2^\ell$, row $i$ subtracts multiples of
-    rows $i - s$ and $i + s$ to eliminate its couplings to them. Rows near
-    the ends have no such neighbour, and their couplings to it are already
-    zero, so those updates are computed on slices and padded with zeros.
-    The updates are out of place, so that `torch.func.vmap` can map over any
-    subset of the inputs.
+    Row $i$ becomes $\hat a_i x_{i-1} + x_i + \hat c_i x_{i+1} = \hat d_i$.
+    The three arrays $\hat a$, $\hat c$ and $\hat d$ are stored along the
+    first dimension and the rows along the second, ahead of the batch
+    dimensions. A sweep over the rows then reads one contiguous slab of all
+    systems per step, and the neighbours of all rows at a fixed distance are
+    one slice. Row $i$ is stored at position `border + i`. Every other
+    position holds zeros, which is the identity row $x = 0$, so a row can
+    read a neighbour outside the system.
+
+    The inputs are first copied into this layout and then divided in
+    place. A copy that changes the memory order is about twice as fast on
+    a CPU as a multiplication that does (3.8 against 7.7 ms for 6400 x 401
+    numbers in float64).
+
+    Args:
+        lower: Sub-diagonal, broadcastable to `(*batch, n)`.
+        diagonal: Diagonal, broadcastable to `(*batch, n)`.
+        upper: Super-diagonal, broadcastable to `(*batch, n)`.
+        rhs: Right-hand side, broadcastable to `(*batch, n)`.
+        rows: Zero tensor of shape `(3, extent, *batch)`, written in place.
+        scratch: Tensor of shape `(n, *batch)`, overwritten.
+        border: Position of row 0 in `rows`.
     """
+    size = diagonal.shape[-1]
+    shape = (*rows.shape[2:], size)
+    centre = rows[:, border : border + size]
+    # `lower[..., 0]` and `upper[..., -1]` are not part of the system, so
+    # their slots keep the zero they were created with.
+    _reorder(centre[_LOWER, 1:], lower.expand(shape).movedim(-1, 0)[1:])
+    _reorder(centre[_UPPER, :-1], upper.expand(shape).movedim(-1, 0)[:-1])
+    _reorder(centre[_RHS], rhs.expand(shape).movedim(-1, 0))
+    _reorder(scratch, diagonal.expand(shape).movedim(-1, 0))
+    centre.mul_(scratch.reciprocal_())
+
+
+def _reorder(target: torch.Tensor, source: torch.Tensor) -> None:
+    """Copy `source` into `target` when the two differ in memory order.
+
+    Both get a leading dimension of size one. For two-dimensional tensors
+    PyTorch otherwise takes a single-threaded transpose, which was slower
+    than its general copy in the measured cases (0.08 against 0.02 ms for
+    192 x 401 numbers and 4.3 against 2.2 ms for 6400 x 401, float64 on 4
+    threads). The general copy loses only for very large batches of very
+    small systems (15 against 9 ms for 100000 x 64).
+    """
+    target.unsqueeze(0).copy_(source.unsqueeze(0))
+
+
+def _reduce(
+    rows: torch.Tensor, scale: torch.Tensor, border: int, levels: int
+) -> torch.Tensor:
+    r"""Run `levels` levels of parallel cyclic reduction on normalised rows.
+
+    At level $\ell$ with stride $s = 2^\ell$, row $i$ is coupled to the rows
+    $i \pm s$. Substituting their equations gives
+
+    $$
+    \beta_i = 1 - \hat a_i \hat c_{i-s} - \hat c_i \hat a_{i+s} , \qquad
+    \hat a_i' = -\frac{\hat a_i \hat a_{i-s}}{\beta_i} , \qquad
+    \hat c_i' = -\frac{\hat c_i \hat c_{i+s}}{\beta_i} , \qquad
+    \hat d_i' = \frac{\hat d_i - \hat a_i \hat d_{i-s}
+    - \hat c_i \hat d_{i+s}}{\beta_i} ,
+    $$
+
+    which couples row $i$ to the rows $i \pm 2s$. A level reads one buffer
+    and writes the other, and the neighbours at distance $s$ are slices of
+    the buffer that is read, so a level allocates nothing. It takes eight
+    tensor operations whatever the size of the batch.
+
+    Args:
+        rows: Normalised rows of shape `(3, extent, *batch)` with at least
+            `border` zero rows on both sides of the system. Overwritten
+            when `levels > 1`.
+        scale: Tensor of shape `(n, *batch)`, overwritten.
+        border: Position of row 0, at least the largest stride.
+        levels: Number of levels.
+
+    Returns:
+        The buffer that holds the reduced rows, of the shape of `rows`.
+    """
+    if levels == 0:
+        return rows
+    source, target = rows, torch.zeros_like(rows)
+    size = scale.shape[0]
+    centre = slice(border, border + size)
     for level in range(levels):
         stride = 1 << level
-        before, after = (stride, 0), (0, stride)
-        inverse = diagonal.reciprocal()
-        from_prev = lower[..., stride:] * inverse[..., :-stride]
-        from_next = upper[..., :-stride] * inverse[..., stride:]
-        lower, diagonal, upper, rhs = (
-            -F.pad(lower[..., :-stride] * from_prev, before),
-            diagonal
-            - F.pad(upper[..., :-stride] * from_prev, before)
-            - F.pad(lower[..., stride:] * from_next, after),
-            -F.pad(upper[..., stride:] * from_next, after),
-            rhs
-            - F.pad(rhs[..., :-stride] * from_prev, before)
-            - F.pad(rhs[..., stride:] * from_next, after),
-        )
-    return lower, diagonal, upper, rhs
+        here, new = source[:, centre], target[:, centre]
+        before = source[:, border - stride : border - stride + size]
+        after = source[:, border + stride : border + stride + size]
+        # `new` first holds the three products with the row before, and
+        # `scale` becomes -1 / beta.
+        torch.mul(before, here[_LOWER], out=new)
+        new[_RHS].addcmul_(here[_UPPER], after[_RHS]).sub_(here[_RHS])
+        new[_UPPER].addcmul_(here[_UPPER], after[_LOWER])
+        torch.sub(new[_UPPER], 1.0, out=scale).reciprocal_()
+        torch.mul(after[_UPPER], here[_UPPER], out=new[_UPPER])
+        new.mul_(scale)
+        source, target = target, source
+    return source
 
 
-def _thomas(
-    lower: torch.Tensor,
-    diagonal: torch.Tensor,
-    upper: torch.Tensor,
-    rhs: torch.Tensor,
-) -> torch.Tensor:
-    """Solve along dimension 0 with the Thomas algorithm.
+def _thomas(table: torch.Tensor) -> torch.Tensor:
+    r"""Solve normalised systems along dimension 1 with the Thomas algorithm.
 
-    The sequential dimension comes first, so that each step reads one
-    contiguous slab of all the independent systems.
+    The forward sweep replaces $\hat c_i$ and $\hat d_i$ by
+
+    $$
+    c_i^* = \frac{\hat c_i}{1 - \hat a_i c_{i-1}^*} , \qquad
+    d_i^* = \frac{\hat d_i - \hat a_i d_{i-1}^*}{1 - \hat a_i c_{i-1}^*} ,
+    $$
+
+    and the backward sweep replaces $d_i^*$ by $x_i = d_i^* - c_i^* x_{i+1}$.
+    Both sweeps work in place, with three and one tensor operations per
+    row.
+
+    Args:
+        table: Normalised rows of shape `(3, rows, *batch)`, overwritten.
+
+    Returns:
+        The solution, a view of `table` of shape `(rows, *batch)`.
     """
-    upper_reduced = [upper[0] / diagonal[0]]
-    rhs_reduced = [rhs[0] / diagonal[0]]
-    for row in range(1, diagonal.shape[0]):
-        pivot = diagonal[row] - lower[row] * upper_reduced[-1]
-        upper_reduced.append(upper[row] / pivot)
-        rhs_reduced.append((rhs[row] - lower[row] * rhs_reduced[-1]) / pivot)
-    solution = [rhs_reduced[-1]]
-    for row in range(diagonal.shape[0] - 2, -1, -1):
-        solution.append(rhs_reduced[row] - upper_reduced[row] * solution[-1])
-    return torch.stack(solution[::-1])
+    lowers = table[_LOWER].unbind(0)
+    uppers = table[_UPPER].unbind(0)
+    solution = table[_RHS].unbind(0)
+    tails = table[_UPPER:].unbind(1)
+    one = table.new_ones(())
+    pivot = table.new_empty(table.shape[2:])
+    for row in range(1, len(lowers)):
+        torch.addcmul(one, lowers[row], uppers[row - 1], value=-1.0, out=pivot)
+        solution[row].addcmul_(lowers[row], solution[row - 1], value=-1.0)
+        tails[row].div_(pivot)
+    for row in range(len(lowers) - 2, -1, -1):
+        solution[row].addcmul_(uppers[row], solution[row + 1], value=-1.0)
+    return table[_RHS]
 
 
 def _solve(
@@ -225,34 +339,42 @@ def _solve(
     rhs: torch.Tensor,
     levels: int | None = None,
 ) -> torch.Tensor:
-    """Solve validated systems, choosing the number of levels if not given."""
-    lower, diagonal, upper, rhs = torch.broadcast_tensors(lower, diagonal, upper, rhs)
+    """Solve validated systems, choosing the number of levels if not given.
+
+    The working memory is one buffer of three numbers per row without
+    reduction and two such buffers with it, each widened by about
+    `2 ** levels` rows, plus one array of the size of the solution.
+    """
+    batch = torch.broadcast_shapes(
+        *(tensor.shape[:-1] for tensor in (lower, diagonal, upper, rhs))
+    )
     size = diagonal.shape[-1]
     if size == 0:
-        return rhs / diagonal
+        return diagonal.new_empty((*batch, 0))
     if levels is None:
-        levels = _reduction_levels(size, diagonal.numel() // size, diagonal.device)
-    lower, diagonal, upper, rhs = _reduce(
-        F.pad(lower[..., 1:], (1, 0)),
-        diagonal,
-        F.pad(upper[..., :-1], (0, 1)),
-        rhs,
-        levels,
-    )
-    if levels == (size - 1).bit_length():
-        return rhs / diagonal
-    # Split each system into its 2**levels interleaved subsystems, padded
-    # with identity rows to equal length, with the sequential dimension
-    # first. The padding rows are decoupled, because after the reduction no
-    # row couples to an index outside the system.
+        levels = _reduction_levels(size, math.prod(batch), diagonal.device)
+    # After the reduction each system has split into 2**levels interleaved
+    # subsystems. Their rows are consecutive once the system is padded with
+    # identity rows to a multiple of that number, and the zero rows after
+    # the system are such rows.
     group = 1 << levels
-    padding = (0, -size % group)
-    split = [
-        F.pad(tensor, padding, value=fill).unflatten(-1, (-1, group)).movedim(-2, 0)
-        for tensor, fill in ((lower, 0.0), (diagonal, 1.0), (upper, 0.0), (rhs, 0.0))
-    ]
-    solution = _thomas(*(tensor.contiguous() for tensor in split))
-    return solution.movedim(0, -2).flatten(-2)[..., :size]
+    border = group >> 1
+    reduced = levels == (size - 1).bit_length()
+    padded = size if reduced else -(-size // group) * group
+    rows = diagonal.new_zeros((3, border + max(size + border, padded), *batch))
+    # The memory of the result serves as scratch space until the solution
+    # is written to it.
+    result = diagonal.new_empty((*batch, size))
+    scratch = result.view(size, *batch)
+    _normalized_rows(lower, diagonal, upper, rhs, rows, scratch, border)
+    rows = _reduce(rows, scratch, border, levels)
+    if reduced:
+        solution = rows[_RHS, border : border + size]
+    else:
+        table = rows[:, border : border + padded].unflatten(1, (-1, group))
+        solution = _thomas(table).flatten(0, 1)[:size]
+    _reorder(result, solution.movedim(0, -1))
+    return result
 
 
 class _TridiagonalSolve(torch.autograd.Function):
@@ -261,10 +383,14 @@ class _TridiagonalSolve(torch.autograd.Function):
     For $A x = d$ and an upstream gradient $g = \partial L / \partial x$, the
     adjoint $\lambda = A^{-\top} g$ gives $\partial L / \partial d = \lambda$
     and $\partial L / \partial A = -\lambda x^\top$, restricted to the three
-    diagonals.
-    """
+    diagonals. In forward mode, tangents $\dot A$ and $\dot d$ of the inputs
+    give the tangent $\dot x = A^{-1} (\dot d - \dot A x)$ of the solution,
+    which is one more solve with the same matrix.
 
-    generate_vmap_rule = True
+    The solve is batched over leading dimensions, so its `torch.func.vmap`
+    rule only moves the mapped dimension to the front. `forward` therefore
+    always runs on plain tensors, and may work in place.
+    """
 
     @staticmethod
     def forward(
@@ -281,12 +407,18 @@ class _TridiagonalSolve(torch.autograd.Function):
     ) -> None:
         lower, diagonal, upper, _ = inputs
         ctx.save_for_backward(lower, diagonal, upper, output)
+        ctx.save_for_forward(lower, diagonal, upper, output)
+        # A missing gradient or tangent arrives as `None` and costs nothing,
+        # instead of as a tensor of zeros.
+        ctx.set_materialize_grads(False)
         ctx.shapes = tuple(tensor.shape for tensor in inputs)
 
     @staticmethod
     def backward(
-        ctx: Any, grad_solution: torch.Tensor
+        ctx: Any, grad_solution: torch.Tensor | None
     ) -> tuple[torch.Tensor | None, ...]:
+        if grad_solution is None:
+            return None, None, None, None
         lower, diagonal, upper, solution = ctx.saved_tensors
         transposed_lower = F.pad(upper, (1, 0))[..., :-1]
         transposed_upper = F.pad(lower, (0, 1))[..., 1:]
@@ -296,10 +428,12 @@ class _TridiagonalSolve(torch.autograd.Function):
                 transposed_lower, diagonal, transposed_upper, grad_solution
             ),
         )
+        negative = -adjoint
+        neighbours = F.pad(solution, (1, 1))
         grads = (
-            -adjoint * F.pad(solution, (1, 0))[..., :-1],
-            -adjoint * solution,
-            -adjoint * F.pad(solution, (0, 1))[..., 1:],
+            negative * neighbours[..., :-2],
+            negative * solution,
+            negative * neighbours[..., 2:],
             adjoint,
         )
         return tuple(
@@ -308,3 +442,54 @@ class _TridiagonalSolve(torch.autograd.Function):
                 grads, ctx.shapes, ctx.needs_input_grad, strict=True
             )
         )
+
+    @staticmethod
+    def jvp(
+        ctx: Any,
+        lower_tangent: torch.Tensor | None,
+        diagonal_tangent: torch.Tensor | None,
+        upper_tangent: torch.Tensor | None,
+        rhs_tangent: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        lower, diagonal, upper, solution = ctx.saved_tensors
+        neighbours = F.pad(solution, (1, 1))
+        residual = rhs_tangent
+        for tangent, values in (
+            (lower_tangent, neighbours[..., :-2]),
+            (diagonal_tangent, solution),
+            (upper_tangent, neighbours[..., 2:]),
+        ):
+            if tangent is not None:
+                product = tangent * values
+                residual = -product if residual is None else residual - product
+        if residual is None:
+            return None
+        tangent = _TridiagonalSolve.apply(lower, diagonal, upper, residual)
+        return cast(torch.Tensor, tangent).expand_as(solution)
+
+    @staticmethod
+    def vmap(
+        info: Any, in_dims: tuple[int | None, ...], *inputs: torch.Tensor
+    ) -> tuple[torch.Tensor, int]:
+        """Map the solve over one more leading dimension.
+
+        Each mapped input gets its mapped dimension first, followed by
+        dimensions of size one up to the largest number of batch dimensions
+        of an example, so that the inputs broadcast as they do without
+        `vmap`. The solve is called again through `apply`, which handles a
+        further level of `vmap` or of differentiation.
+        """
+        rank = max(
+            tensor.dim() - (dim is not None)
+            for tensor, dim in zip(inputs, in_dims, strict=True)
+        )
+        aligned = []
+        for tensor, dim in zip(inputs, in_dims, strict=True):
+            if dim is not None:
+                tensor = tensor.movedim(dim, 0)
+                example = tensor.shape[1:]
+                tensor = tensor.reshape(
+                    info.batch_size, *(1,) * (rank - len(example)), *example
+                )
+            aligned.append(tensor)
+        return cast(torch.Tensor, _TridiagonalSolve.apply(*aligned)), 0

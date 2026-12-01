@@ -1,5 +1,6 @@
 """Tests for `meanflux.numerics.tridiagonal`."""
 
+from collections.abc import Callable
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -10,8 +11,13 @@ from hypothesis import strategies as st
 from torch.autograd import gradcheck, gradgradcheck
 
 from meanflux.numerics import solve_tridiagonal
-from meanflux.numerics.tridiagonal import _reduction_levels, _solve, _target_systems
-from tests.fixture_types import HostSyncCounter
+from meanflux.numerics.tridiagonal import (
+    _reduction_levels,
+    _solve,
+    _target_systems,
+    _TridiagonalSolve,
+)
+from tests.fixture_types import HostSyncCounter, OperationCounter
 from tests.oracles import solve_dense, solve_thomas, tridiagonal_system
 from tests.tolerances import rounding_tolerance
 
@@ -391,3 +397,399 @@ def test_rejects_batch_shapes_that_do_not_broadcast() -> None:
 
     with pytest.raises(ValueError, match="broadcast"):
         solve_tridiagonal(lower, diagonal, upper, rhs)
+
+
+# The solve works in place on its own buffers. These tests pin what a caller
+# can rely on: the inputs are untouched, and the solution is an ordinary
+# contiguous tensor that owns its memory.
+
+
+@pytest.mark.parametrize("batch", [(), (5,), (2, 3)])
+def test_solve_leaves_its_inputs_unchanged(
+    batch: tuple[int, ...], device: torch.device
+) -> None:
+    system = [
+        tensor.requires_grad_()
+        for tensor in tridiagonal_system(*batch, size=33, device=device)
+    ]
+    copies = [tensor.detach().clone() for tensor in system]
+    versions = [tensor._version for tensor in system]
+
+    solve_tridiagonal(*system).sum().backward()
+    torch.func.jvp(solve_tridiagonal, tuple(copies), tuple(copies))
+
+    for tensor, copy, version in zip(system, copies, versions, strict=True):
+        assert torch.equal(tensor.detach(), copy)
+        assert tensor._version == version
+
+
+@pytest.mark.parametrize(
+    ("batch", "size", "levels"),
+    [((), 9, 0), ((), 9, 4), ((4,), 10, 0), ((4,), 10, 2), ((2, 3), 17, 5)],
+)
+def test_solution_is_contiguous_and_owns_its_memory(
+    batch: tuple[int, ...], size: int, levels: int, device: torch.device
+) -> None:
+    system = tridiagonal_system(*batch, size=size, device=device)
+
+    solution = _solve(*system, levels=levels)
+
+    assert solution.shape == (*batch, size)
+    assert solution.is_contiguous()
+    assert solution._base is None
+    addresses = {tensor.untyped_storage().data_ptr() for tensor in system}
+    assert solution.untyped_storage().data_ptr() not in addresses
+    assert solution.untyped_storage().nbytes() == solution.numel() * 8
+
+
+def test_modifying_the_solution_before_differentiation_is_an_error() -> None:
+    lower, diagonal, upper, rhs = tridiagonal_system(3, size=12)
+    rhs.requires_grad_()
+    solution = solve_tridiagonal(lower, diagonal, upper, rhs)
+
+    # The backward pass reads the solution, so autograd refuses a changed
+    # one instead of returning a wrong gradient.
+    loss = solution.mul_(2.0).sum()
+
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        loss.backward()
+
+
+def test_strided_and_expanded_inputs_match_their_contiguous_copies(
+    device: torch.device,
+) -> None:
+    lower, diagonal, upper, rhs = tridiagonal_system(6, 40, size=4, device=device)
+    # Transposed, sliced with a step, and expanded without memory.
+    lower, diagonal, upper = (
+        tensor.transpose(0, 1)[::2] for tensor in (lower, diagonal, upper)
+    )
+    shared = rhs[0, :1].expand(20, 6, 4)
+    assert not diagonal.is_contiguous()
+
+    solution = solve_tridiagonal(lower, diagonal, upper, shared)
+    reference = solve_tridiagonal(
+        lower.contiguous(), diagonal.contiguous(), upper.contiguous(), shared.clone()
+    )
+
+    assert torch.equal(solution, reference)
+
+
+def test_repeated_solves_and_gradients_are_bitwise_equal(
+    device: torch.device, dtype: torch.dtype
+) -> None:
+    system = [
+        tensor.requires_grad_()
+        for tensor in tridiagonal_system(70, size=129, device=device, dtype=dtype)
+    ]
+
+    def run() -> tuple[torch.Tensor, ...]:
+        solution = solve_tridiagonal(*system)
+        return (solution, *torch.autograd.grad(solution.square().sum(), system))
+
+    first, second = run(), run()
+
+    for one, other in zip(first, second, strict=True):
+        assert torch.equal(one, other)
+
+
+# The solve is batched over leading dimensions, and its `vmap` rule moves the
+# mapped dimension there.
+
+
+@pytest.mark.parametrize(
+    "in_dims",
+    [
+        (0, 0, 0, 0),
+        (1, 1, 1, 1),
+        (-2, 0, 1, -2),
+        (None, 0, None, None),
+        (0, None, None, 0),
+        (None, None, 1, None),
+    ],
+)
+def test_vmap_over_any_dimension_of_any_subset_of_inputs(
+    in_dims: tuple[int | None, ...],
+) -> None:
+    system = tridiagonal_system(3, 4, size=6)
+    # Mapped inputs keep one batch dimension of size 4 besides the mapped
+    # one of size 3. Unmapped inputs keep the batch dimension of size 4.
+    inputs = [
+        tensor[0] if dim is None else tensor.movedim(0, dim)
+        for tensor, dim in zip(system, in_dims, strict=True)
+    ]
+
+    mapped = torch.func.vmap(solve_tridiagonal, in_dims=in_dims)(*inputs)
+
+    looped = torch.stack(
+        [
+            solve_tridiagonal(
+                *(
+                    tensor if dim is None else tensor.select(dim, index)
+                    for tensor, dim in zip(inputs, in_dims, strict=True)
+                )
+            )
+            for index in range(3)
+        ]
+    )
+    torch.testing.assert_close(mapped, looped)
+
+
+def test_vmap_aligns_inputs_with_different_numbers_of_batch_dimensions() -> None:
+    lower, diagonal, upper, _ = tridiagonal_system(7, size=6)
+    rhs = torch.randn(5, 6, dtype=torch.float64)
+
+    # Each example has a matrix without batch dimension and 5 right-hand
+    # sides, so the mapped dimension of size 7 must not meet the 5.
+    mapped = torch.func.vmap(solve_tridiagonal, in_dims=(0, 0, 0, None))(
+        lower, diagonal, upper, rhs
+    )
+
+    assert mapped.shape == (7, 5, 6)
+    reference = solve_dense(
+        lower[:, None], diagonal[:, None], upper[:, None], rhs.expand(7, 5, 6)
+    )
+    torch.testing.assert_close(mapped, reference)
+
+
+def test_nested_vmap_equals_the_batched_solve() -> None:
+    system = tridiagonal_system(3, 4, size=8)
+
+    mapped = torch.func.vmap(torch.func.vmap(solve_tridiagonal))(*system)
+
+    torch.testing.assert_close(mapped, solve_tridiagonal(*system))
+
+
+def test_vmap_of_a_jacobian_equals_the_looped_jacobians() -> None:
+    lower, diagonal, upper, rhs = tridiagonal_system(4, size=5)
+
+    def solve(diagonal: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
+        return solve_tridiagonal(lower[0], diagonal, upper[0], rhs)
+
+    for jacobian in (torch.func.jacrev(solve), torch.func.jacfwd(solve)):
+        mapped = torch.func.vmap(jacobian)(diagonal, rhs)
+        looped = torch.stack(
+            [jacobian(diagonal[index], rhs[index]) for index in range(4)]
+        )
+        torch.testing.assert_close(mapped, looped)
+
+
+# Forward-mode differentiation: the tangent of the solution solves the same
+# system with the right-hand side `rhs_tangent - matrix_tangent @ solution`.
+
+
+def _jvp(
+    function: Callable[..., torch.Tensor],
+    primals: tuple[torch.Tensor, ...],
+    tangents: tuple[torch.Tensor, ...],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the value and the directional derivative of `function`."""
+    value, derivative = torch.func.jvp(function, primals, tangents)[:2]
+    return value, derivative
+
+
+@pytest.mark.parametrize("size", [1, 2, 5, 8, 33])
+def test_jvp_matches_central_differences(size: int) -> None:
+    system = tridiagonal_system(2, size=size)
+    generator = torch.Generator().manual_seed(size)
+    tangents = tuple(
+        torch.randn(tensor.shape, generator=generator, dtype=torch.float64)
+        for tensor in system
+    )
+    step = 1e-6
+
+    primal, tangent = _jvp(solve_tridiagonal, system, tangents)
+
+    pairs = list(zip(system, tangents, strict=True))
+    ahead = solve_tridiagonal(*(x + step * v for x, v in pairs))
+    behind = solve_tridiagonal(*(x - step * v for x, v in pairs))
+    torch.testing.assert_close(primal, solve_tridiagonal(*system))
+    torch.testing.assert_close(
+        tangent, (ahead - behind) / (2.0 * step), rtol=1e-7, atol=1e-8
+    )
+
+
+@pytest.mark.parametrize("size", [1, 2, 5, 8])
+def test_forward_mode_passes_the_first_and_second_order_checks(size: int) -> None:
+    system = [tensor.requires_grad_() for tensor in tridiagonal_system(2, size=size)]
+
+    assert gradcheck(solve_tridiagonal, system, check_forward_ad=True)
+    assert gradgradcheck(solve_tridiagonal, system, check_fwd_over_rev=True)
+
+
+def test_forward_mode_jacobian_equals_reverse_mode(device: torch.device) -> None:
+    system = tridiagonal_system(3, size=9, device=device)
+    arguments = (0, 1, 2, 3)
+
+    forward = torch.func.jacfwd(solve_tridiagonal, argnums=arguments)(*system)
+    reverse = torch.func.jacrev(solve_tridiagonal, argnums=arguments)(*system)
+
+    for one, other in zip(forward, reverse, strict=True):
+        torch.testing.assert_close(one, other, rtol=1e-10, atol=1e-12)
+
+
+@pytest.mark.parametrize("index", [0, 1, 2, 3])
+def test_jvp_with_respect_to_one_input_matches_the_dense_solve(index: int) -> None:
+    system = tridiagonal_system(3, size=7)
+    direction = torch.randn(3, 7, dtype=torch.float64)
+
+    def partial(tensor: torch.Tensor) -> torch.Tensor:
+        inputs = [*system[:index], tensor, *system[index + 1 :]]
+        return solve_tridiagonal(*inputs)
+
+    def dense(tensor: torch.Tensor) -> torch.Tensor:
+        inputs = [*system[:index], tensor, *system[index + 1 :]]
+        return solve_dense(*inputs)
+
+    _, tangent = _jvp(partial, (system[index],), (direction,))
+    _, reference = _jvp(dense, (system[index],), (direction,))
+
+    torch.testing.assert_close(tangent, reference, rtol=1e-10, atol=1e-12)
+
+
+def test_jvp_has_the_shape_of_the_solution_when_inputs_broadcast() -> None:
+    lower, diagonal, upper, _ = tridiagonal_system(size=6)
+    rhs = torch.randn(4, 6, dtype=torch.float64)
+    direction = torch.randn(6, dtype=torch.float64)
+
+    # Only the shared matrix has a tangent, and the solution is batched.
+    _, tangent = _jvp(
+        lambda diagonal: solve_tridiagonal(lower, diagonal, upper, rhs),
+        (diagonal,),
+        (direction,),
+    )
+
+    assert tangent.shape == (4, 6)
+    solution = solve_tridiagonal(lower, diagonal, upper, rhs)
+    reference = solve_dense(lower, diagonal, upper, -direction * solution)
+    torch.testing.assert_close(tangent, reference, rtol=1e-10, atol=1e-12)
+
+
+def test_tangents_of_the_ignored_entries_have_no_effect() -> None:
+    lower, diagonal, upper, rhs = tridiagonal_system(2, size=6)
+    lower_direction = torch.zeros_like(lower)
+    upper_direction = torch.zeros_like(upper)
+    lower_direction[..., 0] = 1.0
+    upper_direction[..., -1] = 1.0
+
+    _, tangent = _jvp(
+        lambda lower, upper: solve_tridiagonal(lower, diagonal, upper, rhs),
+        (lower, upper),
+        (lower_direction, upper_direction),
+    )
+
+    assert torch.equal(tangent, torch.zeros_like(tangent))
+
+
+def test_half_precision_jvp_keeps_the_input_dtype(half_dtype: torch.dtype) -> None:
+    system = tuple(tensor.to(half_dtype) for tensor in tridiagonal_system(2, size=8))
+
+    primal, tangent = _jvp(solve_tridiagonal, system, system)
+
+    assert primal.dtype == half_dtype
+    assert tangent.dtype == half_dtype
+    assert bool(torch.isfinite(tangent).all())
+
+
+def test_jvp_without_any_tangent_returns_none() -> None:
+    lower, diagonal, upper, rhs = tridiagonal_system(2, size=6)
+    solution = solve_tridiagonal(lower, diagonal, upper, rhs)
+    context = SimpleNamespace(saved_tensors=(lower, diagonal, upper, solution))
+
+    assert _TridiagonalSolve.jvp(context, None, None, None, None) is None
+    only_rhs = _TridiagonalSolve.jvp(context, None, None, None, rhs)
+    assert only_rhs is not None
+    torch.testing.assert_close(only_rhs, solution)
+
+
+def test_jvp_never_synchronises(host_sync_counter: HostSyncCounter) -> None:
+    system = tridiagonal_system(3, size=65)
+
+    with host_sync_counter() as syncs:
+        torch.func.jvp(solve_tridiagonal, system, system)
+
+    assert syncs == []
+
+
+# Operation budgets. A GPU solve of a few hundred systems is bound by the
+# number of kernels it launches, and that number depends on shapes only.
+
+
+@pytest.mark.parametrize(("small", "large"), [(9, 17), (17, 33), (33, 65)])
+def test_a_reduction_level_costs_eight_operations(
+    small: int, large: int, operation_counter: OperationCounter
+) -> None:
+    counts = []
+    for size in (small, large):
+        system = tridiagonal_system(3, size=size)
+        with operation_counter() as operations:
+            _solve(*system, levels=(size - 1).bit_length())
+        counts.append(len(operations))
+
+    # Both solves reduce fully, and the larger one needs one level more.
+    assert counts[1] - counts[0] == 8
+
+
+@pytest.mark.parametrize("levels", [0, 2])
+def test_a_thomas_row_costs_four_operations(
+    levels: int, operation_counter: OperationCounter
+) -> None:
+    counts = []
+    for rows in (10, 30):
+        system = tridiagonal_system(3, size=rows << levels)
+        with operation_counter() as operations:
+            _solve(*system, levels=levels)
+        counts.append(len(operations))
+
+    assert counts[1] - counts[0] == 4 * 20
+
+
+@pytest.mark.parametrize(
+    ("size", "levels"), [(1, 0), (64, 0), (401, 0), (401, 3), (401, 7), (401, 9)]
+)
+def test_operation_count_stays_within_its_budget(
+    size: int, levels: int, operation_counter: OperationCounter
+) -> None:
+    system = tridiagonal_system(5, size=size)
+    rows = 0 if levels == (size - 1).bit_length() else -(-size // (1 << levels))
+
+    with operation_counter() as operations:
+        _solve(*system, levels=levels)
+
+    # Twelve operations set the buffers up and copy the solution out.
+    assert len(operations) <= 12 + 8 * levels + 4 * rows
+
+
+def test_backward_and_jvp_add_one_solve_and_a_few_operations(
+    operation_counter: OperationCounter,
+) -> None:
+    system = [tensor.requires_grad_() for tensor in tridiagonal_system(5, size=65)]
+    detached = tuple(tensor.detach() for tensor in system)
+    with operation_counter() as forward:
+        solve_tridiagonal(*detached)
+
+    with operation_counter() as reverse:
+        torch.autograd.grad(solve_tridiagonal(*system).sum(), system)
+    with operation_counter() as tangent:
+        torch.func.jvp(solve_tridiagonal, detached, detached)
+
+    assert len(reverse) <= 2 * len(forward) + 16
+    assert len(tangent) <= 2 * len(forward) + 16
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("levels", [0, 3, 9])
+def test_gpu_memory_stays_within_two_reduction_buffers(levels: int) -> None:
+    systems, size = 64, 401
+    system = tridiagonal_system(systems, size=size, device="cuda")
+    extent = size + (1 << levels) + (1 << levels >> 1)
+    buffers = 2 if levels else 1
+    budget = 8 * systems * (3 * extent * buffers + size)
+    _solve(*system, levels=levels)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_allocated()
+
+    _solve(*system, levels=levels)
+
+    peak = torch.cuda.max_memory_allocated() - before
+    assert peak <= 1.05 * budget + 4096
