@@ -124,6 +124,42 @@
   vertical-align: -0.25em;
 }
 
+/* Benchmark stat tiles, as on the Optora site. */
+.md-typeset .stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: 0.8rem;
+  margin: 1rem 0 1.4rem;
+}
+
+.md-typeset .stat {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  padding: 0.9rem 1rem;
+  border: 0.05rem solid var(--md-default-fg-color--lightest);
+  border-radius: 0.6rem;
+  background: var(--md-code-bg-color);
+}
+
+.md-typeset .stat__label {
+  font-size: 0.68rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--md-default-fg-color--light);
+}
+
+.md-typeset .stat__value {
+  font-size: 1.6rem;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.md-typeset .stat__note {
+  font-size: 0.7rem;
+  color: var(--md-default-fg-color--light);
+}
+
 /* Interactive figures (docs/javascripts/figures.js). */
 .md-typeset .mf-figure {
   position: relative;
@@ -478,6 +514,74 @@
 .md-typeset .mf-draggable {
   cursor: ew-resize;
   touch-action: pan-y;
+}
+
+.md-typeset .mf-figure--plain {
+  padding: 0;
+  border: none;
+  background: none;
+  font-size: inherit;
+}
+
+.md-typeset .mf-legend--toggles {
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.md-typeset .mf-button--series {
+  min-width: 0;
+  padding: 0.15rem 0.55rem;
+  border-color: var(--mf-series);
+}
+
+.md-typeset .mf-button--series::before {
+  content: "";
+  display: inline-block;
+  width: 0.5rem;
+  height: 0.5rem;
+  margin-right: 0.3rem;
+  border-radius: 50%;
+  background: var(--mf-series);
+}
+
+.md-typeset .mf-button--series[aria-pressed="false"] {
+  opacity: 0.45;
+}
+
+.md-typeset .mf-button--series[aria-pressed="true"] {
+  background: none;
+  color: inherit;
+}
+
+.md-typeset .mf-line--series {
+  stroke-width: 2;
+}
+
+.md-typeset .mf-line--reference {
+  stroke-dasharray: 5 4;
+}
+
+.md-typeset .mf-guide {
+  stroke: var(--md-default-fg-color--light);
+  stroke-dasharray: 2 3;
+}
+
+.md-typeset .mf-bar--default {
+  fill: var(--mf-orders);
+  opacity: 0.8;
+}
+
+.md-typeset .mf-bar--fixed {
+  fill: var(--mf-goods);
+  opacity: 0.8;
+}
+
+.md-typeset .mf-key--default::before {
+  background: var(--mf-orders);
+}
+
+.md-typeset .mf-key--fixed::before {
+  background: var(--mf-goods);
 }
 
 .md-typeset .mf-tooltip {

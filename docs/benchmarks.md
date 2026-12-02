@@ -1,0 +1,107 @@
+---
+icon: lucide/gauge
+---
+
+# Benchmarks
+
+Every number on this page is measured when the site is built. The
+documentation workflow installs this commit of MeanFlux, times each routine
+of `meanflux.numerics` on the CPU of the GitHub-hosted runner, and counts
+its tensor operations and host syncs. Nothing is typed in by hand, and the
+[environment](#environment) table records the machine.
+
+!!! note "CPU numbers, by design"
+
+    The documentation runner has no GPU. The charts show how the cost grows
+    with the batch and with the grid, not the peak throughput of a device.
+    A GPU solve of a few hundred systems is bound by kernel launches, so on
+    a GPU the operation counts below say more about its cost than a CPU
+    time does. [Reproducing](#reproducing) shows how to time any device.
+
+<div class="mf-figure" data-figure="benchmarks-tiles" data-src="../assets/figures/benchmarks.json"></div>
+
+## Summary
+
+The workload is one implicit time step of a network solve, 64 demand
+scenarios of 3 nodes on 401 grid points, so 192 tridiagonal systems in
+float64. The implicit upwind step builds the generator $A$ with
+`upwind_generator` and solves $(I - \Delta t \, A) \, u = f$ with
+`solve_tridiagonal`. The reference is a Thomas solve that loops over the
+rows in Python and is vectorised over the systems.
+
+<div class="mf-figure" data-figure="benchmarks-summary" data-src="../assets/figures/benchmarks.json"></div>
+
+Operations and host syncs depend on the shapes only. The test suite pins
+both as exact budgets on every CI platform, so a change that adds a kernel
+launch or a synchronisation fails the build.
+
+## Scaling with the batch
+
+<div class="mf-figure" data-figure="benchmarks-systems" data-src="../assets/figures/benchmarks.json"></div>
+<p class="mf-caption">Median time per call on logarithmic axes, from one
+system to 12288. A flat start means that the fixed cost of dispatching
+each operation dominates, and the slope on the right is the arithmetic.
+Click a routine in the legend to hide it, and switch to the time per
+system to read the throughput.</p>
+
+## Scaling with the grid
+
+<div class="mf-figure" data-figure="benchmarks-size" data-src="../assets/figures/benchmarks.json"></div>
+<p class="mf-caption">Median time per call for 192 systems as the grid
+grows from 51 to 3201 points. The reference takes one Python step per
+grid point, so its cost grows with the grid at a high constant, while
+every MeanFlux routine works on whole slabs of the batch.</p>
+
+## Allocator on Linux
+
+With its default thresholds, the glibc allocator returns the buffers of a
+solve to the operating system, and the next solve maps them again. The
+chart counts the minor page faults per solve in fresh processes, with the
+default allocator and with the fixed thresholds that the CI benchmark job
+sets. A buffer above 32 MiB, the largest threshold glibc accepts, is still
+mapped again for every solve.
+
+<div class="mf-figure" data-figure="benchmarks-allocator" data-src="../assets/figures/benchmarks.json"></div>
+
+=== "Linux shell"
+
+    ```bash
+    export MALLOC_TRIM_THRESHOLD_=1073741824
+    export MALLOC_MMAP_THRESHOLD_=33554432
+    export MALLOC_TOP_PAD_=268435456
+    ```
+
+A GPU is not affected, because PyTorch caches its device memory.
+
+## Reproducing
+
+One command measures everything on this page and writes the data that the
+charts read. The variable `MEANFLUX_BENCHMARK_DEVICE` selects another
+device.
+
+=== "bash"
+
+    ```bash
+    pip install -e ".[dev,docs]"
+    python -m tools.figures benchmarks
+    MEANFLUX_BENCHMARK_DEVICE=cuda python -m tools.figures benchmarks
+    ```
+
+=== "PowerShell"
+
+    ```powershell
+    pip install -e ".[dev,docs]"
+    python -m tools.figures benchmarks
+    $env:MEANFLUX_BENCHMARK_DEVICE = "cuda"; python -m tools.figures benchmarks
+    ```
+
+Separately, every pull request times `tests/benchmarks/` against its base
+commit in alternating runs, as
+[`CONTRIBUTING.md`](https://github.com/navidsharifi/meanflux/blob/main/CONTRIBUTING.md)
+describes.
+
+[Raw results of this build (JSON)](assets/figures/benchmarks.json){ .md-button }
+
+## Environment
+
+<div class="mf-figure" data-figure="benchmarks-environment" data-src="../assets/figures/benchmarks.json"></div>
