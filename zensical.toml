@@ -24,6 +24,7 @@ nav = [
   { "API reference" = [
     { "Overview" = "api/index.md" },
     { "Core" = "api/core.md" },
+    { "Hamiltonians" = "api/hamiltonians.md" },
     { "Numerics" = "api/numerics.md" },
   ] },
 ]

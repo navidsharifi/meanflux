@@ -21,7 +21,14 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
-from tools.figures import benchmarks, network, operators, quadrature, tridiagonal
+from tools.figures import (
+    benchmarks,
+    hamiltonians,
+    network,
+    operators,
+    quadrature,
+    tridiagonal,
+)
 
 __all__ = ["FIGURES", "OUTPUT", "render"]
 
@@ -30,6 +37,7 @@ OUTPUT = Path("docs/assets/figures")
 
 FIGURES: dict[str, Callable[[], dict[str, Any]]] = {
     "benchmarks": benchmarks.figure,
+    "hamiltonians": hamiltonians.figure,
     "network": network.figure,
     "operators": operators.figure,
     "quadrature": quadrature.figure,

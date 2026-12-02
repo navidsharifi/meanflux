@@ -6,10 +6,113 @@ same quantity.
 """
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from fractions import Fraction
 
 import torch
+
+
+def legendre_hamiltonian(
+    momentum: float,
+    *,
+    demand: float,
+    fill_factor: float,
+    ordering_cost: float,
+    nonnegative_orders: bool,
+) -> tuple[float, float]:
+    r"""Maximise $-(\varphi q - D) p - c q^2 / 2$ over the order rate numerically.
+
+    SciPy's bounded scalar minimiser searches the order rate, on $[0, Q]$
+    for nonnegative orders and on $[-Q, Q]$ otherwise, with $Q$ large
+    enough to contain the maximiser. It shares no formula with the package.
+
+    Args:
+        momentum: Momentum $p$.
+        demand: Demand rate $D$.
+        fill_factor: Fill factor $\varphi$.
+        ordering_cost: Cost $c > 0$ of ordering.
+        nonnegative_orders: Whether orders must be nonnegative.
+
+    Returns:
+        The maximum $H_0(p)$ and the maximiser $q^*(p)$.
+    """
+    # SciPy is a test dependency only. `tools.figures` imports this module in
+    # the documentation build, which does not install it.
+    from scipy import optimize
+
+    def loss(rate: float) -> float:
+        return (fill_factor * rate - demand) * momentum + 0.5 * ordering_cost * rate**2
+
+    bound = 10.0 * (1.0 + abs(fill_factor * momentum) / ordering_cost)
+    lower = 0.0 if nonnegative_orders else -bound
+    result = optimize.minimize_scalar(
+        loss, bounds=(lower, bound), method="bounded", options={"xatol": 1e-12}
+    )
+    rate = float(result.x)
+    if nonnegative_orders and loss(0.0) <= loss(rate):
+        rate = 0.0
+    return -loss(rate), rate
+
+
+def engquist_osher_integral(
+    slope: Callable[[float], float],
+    momentum_part: Callable[[float], float],
+    forward_difference: float,
+    backward_difference: float,
+) -> float:
+    r"""Return $H_0(0) + \int_0^{q_2} (H_0')^+ + \int_0^{q_1} (H_0')^-$ by quadrature.
+
+    This is the definition of the Engquist-Osher numerical Hamiltonian, with
+    the integrals computed by `scipy.integrate.quad` instead of a closed
+    form.
+
+    Args:
+        slope: $H_0'$, a function of one momentum.
+        momentum_part: $H_0$, a function of one momentum.
+        forward_difference: $q_1$.
+        backward_difference: $q_2$.
+
+    Returns:
+        $g(q_1, q_2)$.
+    """
+    from scipy import integrate
+
+    def rising(value: float) -> float:
+        return max(slope(value), 0.0)
+
+    def falling(value: float) -> float:
+        return min(slope(value), 0.0)
+
+    options = {"epsabs": 1e-13, "epsrel": 1e-13, "limit": 200}
+    up = integrate.quad(rising, 0.0, backward_difference, **options)[0]
+    down = integrate.quad(falling, 0.0, forward_difference, **options)[0]
+    return momentum_part(0.0) + float(up) + float(down)
+
+
+def cell_average(
+    function: Callable[[float], float], centre: float, spacing: float
+) -> float:
+    """Average `function` over the cell of width `spacing` around `centre`.
+
+    Zero is passed to `scipy.integrate.quad` as a break point when it lies
+    in the cell, where the running costs of MeanFlux have their kink.
+
+    Args:
+        function: Integrand of one state.
+        centre: Centre of the cell.
+        spacing: Width of the cell.
+
+    Returns:
+        The average.
+    """
+    from scipy import integrate
+
+    left, right = centre - spacing / 2, centre + spacing / 2
+    points = [0.0] if left < 0.0 < right else None
+    value = integrate.quad(
+        function, left, right, points=points, epsabs=1e-14, epsrel=1e-13
+    )[0]
+    return float(value) / spacing
 
 
 def exact_partial_moment(
