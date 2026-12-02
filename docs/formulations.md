@@ -125,6 +125,23 @@ the adjoint of the linearised discrete HJB operator, and an implicit FP
 step conserves the mass $h \sum_i m_i$ and keeps the density
 nonnegative[^8].
 
+The Hamiltonians of MeanFlux are separable, $H(x, p) = H_0(p) - \ell(x)$,
+with a running cost $\ell$. For $H_0$ the scheme takes the numerical
+Hamiltonian of Engquist and Osher[^11]. With the nonincreasing part
+$H_\downarrow(p) = \int_0^p \min\big(H_0'(s), 0\big) \, ds$,
+
+$$
+g(q_1, q_2) = H_\downarrow(q_1) + H_0(q_2) - H_\downarrow(q_2) ,
+\qquad
+b^\uparrow = \big(-H_0'(q_1)\big)^+ , \quad b^\downarrow = \big(H_0'(q_2)\big)^+ .
+$$
+
+Opposite drifts are netted before the split, so the scheme adds the
+numerical diffusion $\tfrac{h}{2} |H_0'|$ and not the sum of the separate
+rates. The running cost enters through its exact average over each cell,
+so a kink of $\ell$ at zero is integrated correctly whether or not zero is
+a grid point.
+
 Each implicit step of either equation is a tridiagonal linear system per
 scenario and per node, with row $i$
 
@@ -182,3 +199,4 @@ so the stockout threshold $x = 0$ need not be a grid point.
 [^8]: Y. Achdou, J. Han, J.-M. Lasry, P.-L. Lions and B. Moll (2022). Income and wealth distribution in macroeconomics: a continuous-time approach. *The Review of Economic Studies*, 89(1), 45-86.
 [^9]: V. S. Bawa (1975). Optimal rules for ordering uncertain prospects. *Journal of Financial Economics*, 2(1), 95-121.
 [^10]: P. C. Fishburn (1977). Mean-risk analysis with risk associated with below-target returns. *The American Economic Review*, 67(2), 116-126.
+[^11]: B. Engquist and S. Osher (1980). Stable and entropy satisfying approximations for transonic flow calculations. *Mathematics of Computation*, 34(149), 45-75.

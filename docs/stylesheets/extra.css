@@ -584,6 +584,29 @@
   background: var(--mf-goods);
 }
 
+.md-typeset .mf-line--forward {
+  stroke: var(--mf-series-0);
+}
+
+.md-typeset .mf-line--backward {
+  stroke: var(--mf-series-1);
+}
+
+.md-typeset .mf-key--forward::before {
+  border-radius: 50%;
+  background: var(--mf-series-0);
+}
+
+.md-typeset .mf-key--backward::before {
+  border-radius: 50%;
+  background: var(--mf-series-1);
+}
+
+.md-typeset .mf-legend--wide {
+  flex-wrap: wrap;
+  margin: 0.2rem 0 0.1rem;
+}
+
 .md-typeset .mf-tooltip {
   position: absolute;
   z-index: 2;

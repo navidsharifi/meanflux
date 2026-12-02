@@ -4,6 +4,7 @@ The rules are stated in `CONTRIBUTING.md`. Checking them here means a
 layout drift fails the test suite instead of waiting for a reviewer.
 """
 
+import ast
 import dataclasses
 import importlib
 import inspect
@@ -24,6 +25,10 @@ TESTS = Path(__file__).parent
 # meanflux/<area>/<module>.py is the deepest allowed path, with one exception.
 MAX_PARTS = 2
 DEEPER_AREAS = {("solvers", "neural")}
+
+# Subpackages of MeanFlux that a subpackage may import. A subpackage that is
+# not listed may import every one of them (D53, D107).
+LAYERS = {"core": set(), "numerics": {"core"}, "hamiltonians": {"core"}}
 
 # Imported lazily at the call site, or never imported by the package at all.
 OPTIONAL_MODULES = ("optora", "scipy", "matplotlib", "hypothesis", "pytest")
@@ -217,3 +222,54 @@ def test_import_loads_no_optional_dependency() -> None:
         [sys.executable, "-c", script], capture_output=True, text=True, check=True
     )
     assert result.stdout.strip() == "[]"
+
+
+def _imported_subpackages(path: Path) -> set[str]:
+    """Return the subpackages of MeanFlux that a source file imports."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    names = [
+        *(
+            alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Import)
+            for alias in node.names
+        ),
+        *(
+            node.module
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom) and node.module
+        ),
+    ]
+    return {
+        name.split(".")[1]
+        for name in names
+        if name.startswith("meanflux.") and not name.split(".")[1].startswith("_")
+    }
+
+
+@pytest.mark.parametrize("area", sorted(LAYERS))
+def test_lower_layers_import_only_the_layers_below_them(area: str) -> None:
+    allowed = LAYERS[area] | {area}
+    violations = {
+        path.relative_to(PACKAGE).as_posix(): sorted(imported - allowed)
+        for path in (PACKAGE / area).rglob("*.py")
+        if (imported := _imported_subpackages(path)) - allowed
+    }
+
+    assert not violations
+
+
+def test_layer_check_finds_an_import_from_a_higher_layer(tmp_path: Path) -> None:
+    source = tmp_path / "module.py"
+    source.write_text(
+        "\n".join(
+            [
+                "import meanflux.numerics",
+                "from meanflux.core.grid import Grid",
+                "from meanflux._version import __version__",
+                "import torch",
+            ]
+        )
+    )
+
+    assert _imported_subpackages(source) == {"numerics", "core"}

@@ -1028,6 +1028,116 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* Hamiltonian: Engquist-Osher splitting and the drifts it gives.      */
+  /* ------------------------------------------------------------------ */
+
+  function renderHamiltonians(container, data) {
+    const bar = html("div", { class: "mf-toolbar" }, container);
+    html("span", { class: "mf-toolbar__label" }, bar, "Fill φ");
+    const fillGroup = html("div", { class: "mf-segmented", role: "group", "aria-label": "Fill factor" }, bar);
+    const fills = data.fills.map((fill, index) => button(fillGroup, String(fill), () => set(index, demand), index === 0));
+    html("span", { class: "mf-toolbar__label" }, bar, "Demand D");
+    const demandGroup = html("div", { class: "mf-segmented", role: "group", "aria-label": "Demand" }, bar);
+    const demands = data.demands.map((value, index) => button(demandGroup, String(value), () => set(fill, index), index === 1));
+    const legend = html("div", { class: "mf-legend mf-legend--wide" }, container);
+    html("span", { class: "mf-key mf-key--scheme" }, legend, "H₀");
+    html("span", { class: "mf-key mf-key--forward" }, legend, "from q₁ = D⁺u");
+    html("span", { class: "mf-key mf-key--backward" }, legend, "from q₂ = D⁻u");
+    html("span", { class: "mf-key mf-key--exact" }, legend, "split term by term");
+    const stage = html("div", { class: "mf-stage" }, container);
+    const facts = html("div", { class: "mf-facts" }, container);
+    const tip = tooltip(container);
+    const width = Math.round(Math.max(380, Math.min(680, container.clientWidth)));
+    const [left, right] = [44, 14];
+    const panels = { top: [14, 168], bottom: [204, 338] };
+    const height = 372;
+    const xs = data.momenta;
+    const x = (value) => left + ((width - left - right) * (value - xs[0])) / (xs[xs.length - 1] - xs[0]);
+    let fill = 0;
+    let demand = 1;
+
+    function scale([top, bottom], values) {
+      const low = Math.min(0, ...values);
+      const high = Math.max(...values, low + 1e-9);
+      return (value) => bottom - ((bottom - top) * (value - low)) / (high - low);
+    }
+
+    function path(ys, y) {
+      return xs.map((value, index) => `${index ? "L" : "M"}${x(value).toFixed(1)},${y(ys[index]).toFixed(1)}`).join("");
+    }
+
+    function draw() {
+      const series = data.cases[`${fill}-${demand}`];
+      const figure = svg("svg", {
+        viewBox: `0 0 ${width} ${height}`,
+        role: "img",
+        "aria-label": "Momentum part of the Hamiltonian with its decreasing and increasing parts, and the upwind drifts against the momentum",
+        class: "mf-svg",
+      });
+      const top = scale(panels.top, [...series.hamiltonian, ...series.decreasing, ...series.increasing]);
+      const bottom = scale(panels.bottom, [...series.upward, ...series.downward, ...series.orders, data.demands[demand]]);
+      for (const [panel, y, label] of [[panels.top, top, "H₀ and its parts"], [panels.bottom, bottom, "drift"]]) {
+        svg("line", { x1: left, x2: width - right, y1: y(0), y2: y(0), class: "mf-grid" }, figure);
+        const title = svg("text", { x: left, y: panel[0] - 2, class: "mf-axis-label" }, figure);
+        title.textContent = label;
+      }
+      for (let tick = Math.ceil(xs[0]); tick <= xs[xs.length - 1]; tick += 1) {
+        svg("line", { x1: x(tick), x2: x(tick), y1: panels.top[0], y2: panels.bottom[1], class: "mf-grid" }, figure);
+        const label = svg("text", { x: x(tick), y: panels.bottom[1] + 16, class: "mf-axis-label", "text-anchor": "middle" }, figure);
+        label.textContent = String(tick);
+      }
+      const axis = svg("text", { x: (left + width - right) / 2, y: height - 2, class: "mf-axis-label", "text-anchor": "middle" }, figure);
+      axis.textContent = "momentum p = ∂ₓu";
+      const lines = [
+        [series.decreasing, top, "mf-line mf-line--forward", "decreasing part"],
+        [series.increasing, top, "mf-line mf-line--backward", "increasing part"],
+        [series.hamiltonian, top, "mf-line mf-line--scheme", "H₀"],
+        [series.orders, bottom, "mf-line mf-line--exact", "order drift φq*"],
+        [series.upward, bottom, "mf-line mf-line--forward", "upward drift"],
+        [series.downward, bottom, "mf-line mf-line--backward", "downward drift"],
+      ];
+      for (const [ys, y, className] of lines) svg("path", { d: path(ys, y), class: className }, figure);
+      svg("line", { x1: left, x2: width - right, y1: bottom(data.demands[demand]), y2: bottom(data.demands[demand]), class: "mf-line mf-line--exact" }, figure);
+      const guide = svg("line", { y1: panels.top[0], y2: panels.bottom[1], class: "mf-guide", visibility: "hidden" }, figure);
+      figure.addEventListener("pointermove", (event) => {
+        const box = figure.getBoundingClientRect();
+        const value = xs[0] + ((((event.clientX - box.left) / box.width) * width - left) / (width - left - right)) * (xs[xs.length - 1] - xs[0]);
+        const index = nearestIndex(xs[0], xs[xs.length - 1], xs.length, value);
+        guide.setAttribute("x1", x(xs[index]));
+        guide.setAttribute("x2", x(xs[index]));
+        guide.setAttribute("visibility", "visible");
+        tip.show([`p = ${format(xs[index], 2)}`, ...lines.map(([ys, , , name]) => `${name}: ${format(ys[index], 3)}`)], event.clientX, event.clientY);
+      });
+      figure.addEventListener("pointerleave", () => {
+        guide.setAttribute("visibility", "hidden");
+        tip.hide();
+      });
+      stage.replaceChildren(figure);
+      // Numerical diffusion grows with the sum of the two rates. Where the
+      // netted drift is smallest, compare it with the sum of a split.
+      const netted = series.upward.map((value, index) => value + series.downward[index]);
+      const index = netted.indexOf(Math.min(...netted));
+      const split = series.orders[index] + data.demands[demand];
+      facts.replaceChildren(
+        ...[
+          `φ = ${data.fills[fill]}, D = ${data.demands[demand]}`,
+          `rates at p = ${format(xs[index], 2)}: ${format(netted[index], 2)} netted, ${format(split, 2)} split`,
+        ].map((text) => html("span", {}, null, text))
+      );
+    }
+
+    function set(fillIndex, demandIndex) {
+      fill = fillIndex;
+      demand = demandIndex;
+      press(fills, fill);
+      press(demands, demand);
+      draw();
+    }
+
+    set(0, 1);
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Mounting                                                            */
   /* ------------------------------------------------------------------ */
 
@@ -1038,6 +1148,7 @@
     "benchmarks-summary": renderBenchmarkSummary,
     "benchmarks-systems": (container, data) => scalingChart(container, data, "systems"),
     "benchmarks-tiles": renderBenchmarkTiles,
+    hamiltonians: renderHamiltonians,
     network: renderNetwork,
     operators: renderOperators,
     quadrature: renderQuadrature,

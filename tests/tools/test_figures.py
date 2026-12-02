@@ -17,6 +17,7 @@ from tests.oracles import looped_customer_sum, node_levels
 from tools.figures import (
     FIGURES,
     benchmarks,
+    hamiltonians,
     network,
     operators,
     quadrature,
@@ -227,6 +228,36 @@ def test_gaussian_moment_has_the_closed_form_values() -> None:
     assert quadrature.gaussian_moment(0.6, 1) == pytest.approx(
         1 / math.sqrt(2 * math.pi)
     )
+
+
+def test_hamiltonian_parts_add_up_to_the_momentum_part() -> None:
+    data = hamiltonians.figure()
+
+    assert len(data["cases"]) == len(data["fills"]) * len(data["demands"])
+    for case in data["cases"].values():
+        total = [
+            down + up
+            for down, up in zip(case["decreasing"], case["increasing"], strict=True)
+        ]
+        assert total == pytest.approx(case["hamiltonian"], abs=2e-4)
+
+
+@pytest.mark.parametrize("demand", [0.5, 1.0, 2.0])
+def test_hamiltonian_drifts_without_fill_follow_the_demand(demand: float) -> None:
+    case = hamiltonians.splitting(0.0, demand)
+
+    assert not any(case["upward"])
+    assert case["downward"] == pytest.approx([demand] * len(case["downward"]))
+
+
+def test_netted_drifts_never_exceed_the_rates_of_a_split() -> None:
+    case = hamiltonians.splitting(0.6, 1.0)
+
+    for up, down, orders in zip(
+        case["upward"], case["downward"], case["orders"], strict=True
+    ):
+        assert up * down == 0.0
+        assert up + down <= orders + 1.0 + 1e-12
 
 
 def test_measure_returns_the_median_and_the_best_time() -> None:

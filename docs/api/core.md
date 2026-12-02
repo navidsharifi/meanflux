@@ -31,6 +31,18 @@ serves, computed level by level with <code>sum_customers</code>.</p>
       members:
         - SupplyNetwork
 
+## Hamiltonian
+
+`Hamiltonian` is the abstract base of the Hamiltonians of
+[`meanflux.hamiltonians`](hamiltonians.md). It turns the mathematics of a
+subclass into the numerical Hamiltonian, the upwind drifts and the cell
+averages of the running cost that the schemes use.
+
+::: meanflux.core.hamiltonian_base
+    options:
+      members:
+        - Hamiltonian
+
 ## Precision
 
 ::: meanflux.core.precision

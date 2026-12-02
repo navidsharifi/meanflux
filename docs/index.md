@@ -104,6 +104,16 @@ Every figure on this site is drawn in the browser from data that
 
     [:octicons-arrow-right-24: `meanflux.core`](api/core.md#grids)
 
+-   :lucide-trending-up:{ .lg .middle } __Hamiltonians__
+
+    ---
+
+    `OrderRateHamiltonian` prices nonnegative orders against holding and
+    backlog costs, and `LinearQuadraticHamiltonian` is the exact test case.
+    Both give the monotone numerical Hamiltonian and its upwind drifts.
+
+    [:octicons-arrow-right-24: `meanflux.hamiltonians`](api/hamiltonians.md)
+
 -   :lucide-arrow-left-right:{ .lg .middle } __Upwind operators__
 
     ---

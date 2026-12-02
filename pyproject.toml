@@ -183,3 +183,9 @@ untyped_calls_exclude = [
 ]
 warn_unreachable = true
 enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
+
+# SciPy is a test-only dependency (`tests/oracles.py`) without inline types.
+# Its results are converted to Python floats where they are returned.
+[[tool.mypy.overrides]]
+module = ["scipy", "scipy.*"]
+ignore_missing_imports = true

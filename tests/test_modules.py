@@ -34,7 +34,11 @@ import torch
 from torch import nn
 
 import meanflux
-from meanflux import SupplyNetwork
+from meanflux import (
+    LinearQuadraticHamiltonian,
+    OrderRateHamiltonian,
+    SupplyNetwork,
+)
 
 
 @dataclass(frozen=True)
@@ -77,7 +81,62 @@ def module_inputs_supply_network(device: torch.device) -> list[ModuleInput]:
     ]
 
 
+def hamiltonian_input(device: torch.device) -> tuple[object, ...]:
+    """Return points, momenta and demands of three nodes on nine points."""
+    points = torch.linspace(-2.0, 2.0, 9, device=device)
+    momentum = torch.linspace(-3.0, 3.0, 9, device=device).expand(3, 9)
+    return points, momentum, torch.tensor([1.0, 2.0, 0.0], device=device)
+
+
+def module_inputs_order_rate_hamiltonian(device: torch.device) -> list[ModuleInput]:
+    costs = torch.tensor([1.0, 2.0, 4.0], device=device)
+    return [
+        ModuleInput(
+            lambda: OrderRateHamiltonian(costs.clone(), 0.1, 1.0, device=device),
+            forward_input=hamiltonian_input(device),
+            desc="buffers",
+        ),
+        ModuleInput(
+            lambda: OrderRateHamiltonian(
+                nn.Parameter(costs.clone()),
+                nn.Parameter(torch.tensor(0.1, device=device)),
+                torch.ones(3, device=device),
+            ),
+            forward_input=hamiltonian_input(device),
+            desc="parameters",
+        ),
+    ]
+
+
+def module_inputs_linear_quadratic_hamiltonian(
+    device: torch.device,
+) -> list[ModuleInput]:
+    return [
+        ModuleInput(
+            lambda: LinearQuadraticHamiltonian(1.0, 2.0, 0.5, device=device),
+            forward_input=hamiltonian_input(device),
+            desc="scalars",
+        ),
+        ModuleInput(
+            lambda: LinearQuadraticHamiltonian(
+                nn.Parameter(torch.ones(3, device=device)),
+                torch.full((3,), 2.0, device=device),
+                nn.Parameter(torch.zeros(3, device=device)),
+            ),
+            forward_input=hamiltonian_input(device),
+            desc="parameters",
+        ),
+    ]
+
+
 module_db: list[ModuleInfo] = [
+    ModuleInfo(
+        LinearQuadraticHamiltonian,
+        module_inputs_func=module_inputs_linear_quadratic_hamiltonian,
+    ),
+    ModuleInfo(
+        OrderRateHamiltonian, module_inputs_func=module_inputs_order_rate_hamiltonian
+    ),
     ModuleInfo(SupplyNetwork, module_inputs_func=module_inputs_supply_network),
 ]
 
