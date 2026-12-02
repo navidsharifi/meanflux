@@ -159,6 +159,19 @@ $$
 \mathrm{CVaR}_\alpha = \min_{\eta \in \mathbb{R}} \left\{ \eta + \frac{1}{1 - \alpha} \int_{\mathbb{R}} \big( x^- - \eta \big)^+ \, m(T, x) \, dx \right\} .
 $$
 
+All three integrals are lower partial moments[^9] [^10],
+
+$$
+\mathrm{LPM}_k(a) = \int_{-\infty}^{a} (a - x)^k \, m(x) \, dx ,
+$$
+
+with $\pi = \mathrm{LPM}_0(0)$, $B = \mathrm{LPM}_1(0)$, and
+$\int (x^- - \eta)^+ m \, dx = \mathrm{LPM}_1(-\eta)$ for $\eta \ge 0$. On the
+grid the density is constant on each cell $[x_i - h/2, x_i + h/2]$, the
+reading under which the upwind scheme conserves the mass $h \sum_i m_i$.
+MeanFlux computes these moments exactly for that density at any threshold,
+so the stockout threshold $x = 0$ need not be a grid point.
+
 [^1]: J.-M. Lasry and P.-L. Lions (2007). Mean field games. *Japanese Journal of Mathematics*, 2(1), 229-260.
 [^2]: M. Huang, R. P. Malhamé and P. E. Caines (2006). Large population stochastic dynamic games. *Communications in Information and Systems*, 6(3), 221-252.
 [^3]: Y. Achdou and I. Capuzzo-Dolcetta (2010). Mean field games: numerical methods. *SIAM Journal on Numerical Analysis*, 48(3), 1136-1162.
@@ -167,3 +180,5 @@ $$
 [^6]: Y. Zhang, J. Cohen and J. D. Owens (2010). Fast tridiagonal solvers on the GPU. *Proceedings of the 15th ACM SIGPLAN Symposium on Principles and Practice of Parallel Programming*, 127-136.
 [^7]: H. J. Kushner and P. Dupuis (2001). *Numerical Methods for Stochastic Control Problems in Continuous Time*, 2nd edition. Springer.
 [^8]: Y. Achdou, J. Han, J.-M. Lasry, P.-L. Lions and B. Moll (2022). Income and wealth distribution in macroeconomics: a continuous-time approach. *The Review of Economic Studies*, 89(1), 45-86.
+[^9]: V. S. Bawa (1975). Optimal rules for ordering uncertain prospects. *Journal of Financial Economics*, 2(1), 95-121.
+[^10]: P. C. Fishburn (1977). Mean-risk analysis with risk associated with below-target returns. *The American Economic Review*, 67(2), 116-126.
