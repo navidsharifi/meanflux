@@ -1,21 +1,15 @@
 """Shared pytest fixtures for the MeanFlux test suite."""
 
 import os
-from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
-from typing import Any
-from unittest.mock import patch
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import pytest
 import torch
 from hypothesis import settings
 
 from tests.fixture_types import HostSyncCounter, OperationCounter
-from tools.operations import OperationRecorder
-
-# Converting a tensor to a Python value blocks until the device has produced
-# that value. These are the conversions a solver loop can reach.
-HOST_CONVERSIONS = ("__bool__", "__int__", "__float__", "__index__", "item", "tolist")
+from tools.operations import HostSyncRecorder, OperationRecorder
 
 FLOAT_DTYPES = (torch.float32, torch.float64)
 
@@ -96,22 +90,8 @@ def host_sync_counter() -> HostSyncCounter:
 
     @contextmanager
     def counter() -> Iterator[list[str]]:
-        syncs: list[str] = []
-
-        def counting(name: str, original: Callable[..., Any]) -> Callable[..., Any]:
-            def wrapper(tensor: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
-                syncs.append(name)
-                return original(tensor, *args, **kwargs)
-
-            return wrapper
-
-        with ExitStack() as stack:
-            for name in HOST_CONVERSIONS:
-                original = getattr(torch.Tensor, name)
-                stack.enter_context(
-                    patch.object(torch.Tensor, name, counting(name, original))
-                )
-            yield syncs
+        with HostSyncRecorder() as recorder:
+            yield recorder.names
 
     return counter
 

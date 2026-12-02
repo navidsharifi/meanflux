@@ -137,6 +137,12 @@ slower only if it is slower both in its best run and in its median run
 (`tools/benchmarks.py`). To compare locally, run the benchmarks before and
 after your change on an otherwise idle machine.
 
+A new routine of `meanflux/numerics/` also gets an entry in `ROUTINES` of
+`tools/figures/benchmarks.py`, which the
+[Benchmarks page](https://navidsharifi.github.io/meanflux/benchmarks/) of
+the site measures on every build. `MEANFLUX_BENCHMARK_DEVICE=cuda python -m
+tools.figures benchmarks` measures it on a GPU.
+
 ```bash
 pytest tests/benchmarks --benchmark-enable --benchmark-only --benchmark-save=base
 pytest tests/benchmarks --benchmark-enable --benchmark-only --benchmark-compare

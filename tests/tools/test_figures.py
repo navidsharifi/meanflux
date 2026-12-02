@@ -5,15 +5,18 @@ import json
 import math
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 import torch
 
+import meanflux
 from meanflux import SupplyNetwork
 from tests.oracles import looped_customer_sum, node_levels
 from tools.figures import (
     FIGURES,
+    benchmarks,
     network,
     operators,
     quadrature,
@@ -23,8 +26,28 @@ from tools.figures import (
 from tools.figures.__main__ import main
 
 SCRIPT = Path(__file__).parents[2] / "docs" / "javascripts" / "figures.js"
+CPU = torch.device("cpu")
 
 
+@pytest.fixture
+def small_benchmarks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shrink the workload of the Benchmarks page to a few milliseconds."""
+    smaller = {
+        "_SYSTEMS": 4,
+        "_SIZE": 17,
+        "_BATCHES": (1, 3),
+        "_GRID_SIZES": (9, 17),
+        "_SAMPLES": 2,
+        "_SAMPLE_SECONDS": 1e-4,
+        "_ALLOCATOR_SHAPES": ((4, 17),),
+        "_ALLOCATOR_PROCESSES": 1,
+        "_ALLOCATOR_SOLVES": 2,
+    }
+    for name, value in smaller.items():
+        monkeypatch.setattr(benchmarks, name, value)
+
+
+@pytest.mark.usefixtures("small_benchmarks")
 def test_every_figure_writes_one_json_file(tmp_path: Path) -> None:
     paths = render(tmp_path)
 
@@ -206,6 +229,145 @@ def test_gaussian_moment_has_the_closed_form_values() -> None:
     )
 
 
+def test_measure_returns_the_median_and_the_best_time() -> None:
+    calls: list[int] = []
+
+    result = benchmarks.measure(lambda: calls.append(1), device=CPU, samples=3)
+
+    assert 0.0 < result["best"] <= result["median"]
+    assert len(calls) >= 2 + 1 + 3
+
+
+@pytest.mark.usefixtures("small_benchmarks")
+def test_benchmark_summary_counts_operations_and_no_host_syncs() -> None:
+    rows = {row["key"]: row for row in benchmarks.summary(CPU)}
+
+    assert list(rows) == list(benchmarks.ROUTINES)
+    assert all(row["label"] == benchmarks.ROUTINES[key] for key, row in rows.items())
+    assert all(row["host_syncs"] == 0 for row in rows.values())
+    assert all(0.0 < row["best"] <= row["median"] for row in rows.values())
+    # The budgets of the test suite, read here by the same recorder.
+    assert rows["upwind_generator"]["operations"] == 7
+    assert rows["one_sided_differences"]["operations"] == 4
+    assert rows["midpoint"]["operations"] == 2
+    solve = rows["solve_tridiagonal"]["operations"]
+    assert rows["implicit_step"]["operations"] > solve + 7
+    assert rows["thomas"]["operations"] > solve
+
+
+@pytest.mark.usefixtures("small_benchmarks")
+@pytest.mark.parametrize(
+    ("axis", "values", "fixed"), [("systems", [1, 3], 17), ("size", [9, 17], 4)]
+)
+def test_benchmark_scaling_times_every_routine_at_every_point(
+    axis: str, values: list[int], fixed: int
+) -> None:
+    data = benchmarks.scaling(CPU, axis=axis)
+
+    assert (data["axis"], data["values"], data["fixed"]) == (axis, values, fixed)
+    assert [series["key"] for series in data["series"]] == list(benchmarks.ROUTINES)
+    assert all(
+        len(series["median"]) == 2 and min(series["median"]) > 0.0
+        for series in data["series"]
+    )
+
+
+def test_benchmark_scaling_rejects_an_unknown_axis() -> None:
+    with pytest.raises(ValueError, match="axis"):
+        benchmarks.scaling(CPU, axis="time")
+
+
+def test_allocator_is_measured_on_linux_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    assert benchmarks.allocator() is None
+    with pytest.raises(OSError, match="Windows"):
+        benchmarks.allocation_sample(4, 17, 2)
+
+
+@pytest.mark.usefixtures("small_benchmarks")
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="glibc only")
+def test_allocator_compares_the_default_with_fixed_thresholds() -> None:
+    result = benchmarks.allocator()
+
+    assert result is not None
+    assert result["thresholds"] == benchmarks.THRESHOLDS
+    assert [(row["systems"], row["setting"]) for row in result["rows"]] == [
+        (4, "default"),
+        (4, "fixed"),
+    ]
+    assert all(
+        row["faults"] >= 0.0 and row["milliseconds"] > 0.0 for row in result["rows"]
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no resource module")
+def test_allocation_sample_counts_the_page_faults_of_each_solve() -> None:
+    sample = benchmarks.allocation_sample(4, 17, 3)
+
+    assert sample["faults"] >= 0.0
+    assert sample["milliseconds"] > 0.0
+
+
+def test_benchmark_environment_names_the_device_and_the_versions() -> None:
+    environment = benchmarks.environment(CPU)
+
+    assert (environment["device"], environment["device_name"]) == ("cpu", "CPU")
+    assert environment["torch"] == torch.__version__
+    assert environment["meanflux"] == meanflux.__version__
+    assert environment["threads"] == torch.get_num_threads()
+    assert environment["processor"]
+    assert environment["dtype"] == "float64"
+
+
+def test_benchmark_commit_is_none_without_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    def missing(*args: object, **kwargs: object) -> None:
+        raise OSError("git is not installed")
+
+    monkeypatch.setattr(subprocess, "run", missing)
+
+    assert benchmarks.environment(CPU)["commit"] is None
+
+
+@pytest.mark.usefixtures("small_benchmarks")
+def test_benchmark_device_comes_from_the_environment_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(benchmarks.DEVICE_VARIABLE, "cpu")
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    data = benchmarks.figure()
+
+    assert data["environment"]["device"] == "cpu"
+    assert data["workload"] == {"systems": 4, "size": 17, "step": 0.01}
+    assert data["allocator"] is None
+    assert [row["key"] for row in data["summary"]] == list(benchmarks.ROUTINES)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_browser_helpers_format_the_benchmark_axes() -> None:
+    check = f"""
+    const figures = require({json.dumps(str(SCRIPT))});
+    const scale = figures.logScale(1, 100, 0, 200);
+    console.log(JSON.stringify([
+      figures.logTicks(2e-5, 3e-1),
+      figures.logTicks(1e-4, 5e-3),
+      [1.234, 0.0412, 3.3e-4, 2.2e-6, 5e-10].map(figures.formatSeconds),
+      [1, 10, 100].map(scale),
+    ]));
+    """
+
+    result = subprocess.run(
+        ["node", "-e", check], capture_output=True, encoding="utf-8", check=True
+    )
+
+    decades, dense, durations, positions = json.loads(result.stdout)
+    assert decades == pytest.approx([1e-4, 1e-3, 1e-2, 1e-1])
+    assert dense == pytest.approx([1e-4, 2e-4, 5e-4, 1e-3, 2e-3, 5e-3])
+    assert durations == ["1.23 s", "41.2 ms", "330 µs", "2.2 µs", "0.5 ns"]
+    assert positions == pytest.approx([0.0, 100.0, 200.0])
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
 def test_browser_helpers_lay_out_trees_and_sweeps(tmp_path: Path) -> None:
     data = tmp_path / "network.json"
@@ -226,7 +388,7 @@ def test_browser_helpers_lay_out_trees_and_sweeps(tmp_path: Path) -> None:
     """
 
     result = subprocess.run(
-        ["node", "-e", check], capture_output=True, text=True, check=True
+        ["node", "-e", check], capture_output=True, encoding="utf-8", check=True
     )
 
     (

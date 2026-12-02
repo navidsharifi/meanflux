@@ -89,6 +89,37 @@
     return Math.min(spacing, Math.max(0, a - (centre - spacing / 2)));
   }
 
+  /** Map [low, high] to [from, to] on a logarithmic axis. */
+  function logScale(low, high, from, to) {
+    const [a, b] = [Math.log10(low), Math.log10(high)];
+    return (value) => from + ((to - from) * (Math.log10(value) - a)) / (b - a || 1);
+  }
+
+  /** Powers of ten, with 2 and 5 between them when few decades are shown. */
+  function logTicks(low, high) {
+    const ticks = [];
+    const steps = Math.log10(high / low) < 2.5 ? [1, 2, 5] : [1];
+    for (let power = Math.floor(Math.log10(low)); power <= Math.ceil(Math.log10(high)); power++) {
+      for (const step of steps) {
+        // Parsing the decimal string rounds correctly on every engine, while
+        // `10 ** power` is one ulp off for negative powers in some versions
+        // of V8, which dropped the tick 1e-4 from [1e-4, 5e-3] on CI.
+        const tick = Number(`${step}e${power}`);
+        if (tick >= low && tick <= high) ticks.push(tick);
+      }
+    }
+    return ticks;
+  }
+
+  /** A duration in seconds with the unit that keeps it between 1 and 1000. */
+  function formatSeconds(seconds) {
+    const units = [[1, "s"], [1e-3, "ms"], [1e-6, "µs"], [1e-9, "ns"]];
+    const [scale, unit] = units.find(([size]) => seconds >= size) || units[units.length - 1];
+    const value = seconds / scale;
+    const digits = value >= 100 ? 0 : value >= 10 ? 1 : 2;
+    return `${Number(value.toFixed(digits))} ${unit}`;
+  }
+
   /* ------------------------------------------------------------------ */
   /* DOM helpers                                                         */
   /* ------------------------------------------------------------------ */
@@ -775,10 +806,238 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* Benchmarks page: tiles, tables, scaling charts, allocator.          */
+  /* ------------------------------------------------------------------ */
+
+  function benchmarkRow(data, key) {
+    return data.summary.find((row) => row.key === key);
+  }
+
+  function renderBenchmarkTiles(container, data) {
+    container.classList.add("mf-figure--plain");
+    const step = benchmarkRow(data, "implicit_step");
+    const solve = benchmarkRow(data, "solve_tridiagonal");
+    const thomas = benchmarkRow(data, "thomas");
+    const syncs = data.summary.reduce((total, row) => total + row.host_syncs, 0);
+    const shape = `${data.workload.systems} systems × ${data.workload.size} points`;
+    const tiles = [
+      ["Implicit upwind step", formatSeconds(step.median), `generator and solve, ${shape}, ${data.environment.device_name}`],
+      ["Against looped Thomas", `${format(thomas.median / solve.median, 1)}×`, "faster than a Thomas solve that loops over the rows in Python"],
+      ["Host syncs", String(syncs), "in every routine on this page"],
+      ["Operations per step", String(step.operations), "tensor operations of one implicit step, fixed by the shapes"],
+    ];
+    const grid = html("div", { class: "stat-grid" }, container);
+    for (const [label, value, note] of tiles) {
+      const tile = html("div", { class: "stat" }, grid);
+      html("span", { class: "stat__label" }, tile, label);
+      html("span", { class: "stat__value" }, tile, value);
+      html("span", { class: "stat__note" }, tile, note);
+    }
+  }
+
+  function table(container, header, rows, label) {
+    container.classList.add("mf-figure--plain");
+    const wrapper = html("div", { class: "md-typeset__table" }, container);
+    const element = html("table", { "aria-label": label }, wrapper);
+    const head = html("tr", {}, html("thead", {}, element));
+    header.forEach((cell) => html("th", {}, head, cell));
+    const body = html("tbody", {}, element);
+    rows.forEach((row) => {
+      const line = html("tr", {}, body);
+      row.forEach((cell, index) => {
+        const item = html("td", {}, line);
+        // A Python name is shown as code, a description as plain text.
+        if (index === 0 && /^[a-z_]+$/.test(cell)) html("code", {}, item, cell);
+        else item.textContent = cell;
+      });
+    });
+  }
+
+  function renderBenchmarkSummary(container, data) {
+    table(
+      container,
+      ["Routine", "Median", "Best", "Operations", "Host syncs"],
+      data.summary.map((row) => [row.label, formatSeconds(row.median), formatSeconds(row.best), String(row.operations), String(row.host_syncs)]),
+      "Time, operations and host syncs of every routine"
+    );
+  }
+
+  function renderBenchmarkEnvironment(container, data) {
+    const env = data.environment;
+    table(
+      container,
+      ["Item", "Value"],
+      [
+        ["date", env.date],
+        ["commit", env.commit || "unknown"],
+        ["device", `${env.device} (${env.device_name})`],
+        ["processor", env.processor],
+        ["threads", String(env.threads)],
+        ["system", env.system],
+        ["python", env.python],
+        ["torch", env.torch],
+        ["meanflux", env.meanflux],
+        ["dtype", env.dtype],
+      ],
+      "Machine and software of the measurements"
+    );
+  }
+
+  function scalingChart(container, data, part) {
+    const scaling = data[part];
+    const perUnit = part === "systems" ? "system" : "grid point";
+    const unitCount = (value) => (part === "systems" ? value : value * scaling.fixed);
+    const bar = html("div", { class: "mf-toolbar" }, container);
+    const selector = html("div", { class: "mf-segmented", role: "group", "aria-label": "Time shown" }, bar);
+    let normalised = false;
+    const modes = [
+      button(selector, "per call", () => setMode(false), true),
+      button(selector, `per ${perUnit}`, () => setMode(true), false),
+    ];
+    const legend = html("div", { class: "mf-legend mf-legend--toggles" }, bar);
+    const visible = new Set(scaling.series.map((series) => series.key));
+    const toggles = scaling.series.map((series, index) => {
+      const toggle = button(legend, series.label, () => {
+        if (visible.has(series.key)) visible.delete(series.key);
+        else visible.add(series.key);
+        toggle.setAttribute("aria-pressed", String(visible.has(series.key)));
+        draw();
+      }, true);
+      toggle.classList.add("mf-button--series");
+      toggle.style.setProperty("--mf-series", `var(--mf-series-${index % 8})`);
+      return toggle;
+    });
+    const stage = html("div", { class: "mf-stage" }, container);
+    const tip = tooltip(container);
+    const width = Math.round(Math.max(380, Math.min(720, container.clientWidth)));
+    const height = 300;
+    const [left, right, top, bottom] = [58, 16, 14, 42];
+    const xs = scaling.values;
+    const x = logScale(Math.min(...xs), Math.max(...xs), left, width - right);
+
+    function values(series) {
+      return series.median.map((seconds, index) => (normalised ? seconds / unitCount(xs[index]) : seconds));
+    }
+
+    function draw() {
+      const shown = scaling.series.filter((series) => visible.has(series.key));
+      const all = (shown.length ? shown : scaling.series).flatMap(values);
+      const [low, high] = [Math.min(...all), Math.max(...all)];
+      const y = logScale(high * 1.4, low / 1.4, top, height - bottom);
+      const figure = svg("svg", {
+        viewBox: `0 0 ${width} ${height}`,
+        role: "img",
+        "aria-label": `Median time ${normalised ? `per ${perUnit}` : "per call"} against the ${part === "systems" ? "number of systems" : "grid size"}, logarithmic axes`,
+        class: "mf-svg",
+      });
+      for (const tick of logTicks(low / 1.4, high * 1.4)) {
+        svg("line", { x1: left, x2: width - right, y1: y(tick), y2: y(tick), class: "mf-grid" }, figure);
+        const label = svg("text", { x: left - 6, y: y(tick), class: "mf-axis-label", "text-anchor": "end", dy: "0.35em" }, figure);
+        label.textContent = formatSeconds(tick);
+      }
+      xs.forEach((value) => {
+        const label = svg("text", { x: x(value), y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, figure);
+        label.textContent = format(value, 0);
+      });
+      const axis = svg("text", { x: (left + width - right) / 2, y: height - 4, class: "mf-axis-label", "text-anchor": "middle" }, figure);
+      axis.textContent = part === "systems" ? `systems of ${scaling.fixed} points` : `grid points, ${scaling.fixed} systems`;
+      const guide = svg("line", { y1: top, y2: height - bottom, class: "mf-guide", visibility: "hidden" }, figure);
+      scaling.series.forEach((series, index) => {
+        if (!visible.has(series.key)) return;
+        const ys = values(series);
+        const colour = `var(--mf-series-${index % 8})`;
+        svg("path", {
+          d: xs.map((value, point) => `${point ? "L" : "M"}${x(value).toFixed(1)},${y(ys[point]).toFixed(1)}`).join(""),
+          class: `mf-line mf-line--series${series.key === "thomas" ? " mf-line--reference" : ""}`,
+          style: `stroke: ${colour}`,
+        }, figure);
+        xs.forEach((value, point) => svg("circle", { cx: x(value), cy: y(ys[point]), r: 3, style: `fill: ${colour}` }, figure));
+      });
+      figure.addEventListener("pointermove", (event) => {
+        const box = figure.getBoundingClientRect();
+        const drawn = ((event.clientX - box.left) / box.width) * width;
+        let index = 0;
+        xs.forEach((value, point) => {
+          if (Math.abs(x(value) - drawn) < Math.abs(x(xs[index]) - drawn)) index = point;
+        });
+        guide.setAttribute("x1", x(xs[index]));
+        guide.setAttribute("x2", x(xs[index]));
+        guide.setAttribute("visibility", "visible");
+        const lines = [part === "systems" ? `${format(xs[index], 0)} systems` : `${format(xs[index], 0)} points`];
+        scaling.series.forEach((series) => {
+          if (visible.has(series.key)) lines.push(`${series.label}: ${formatSeconds(values(series)[index])}`);
+        });
+        tip.show(lines, event.clientX, event.clientY);
+      });
+      figure.addEventListener("pointerleave", () => {
+        guide.setAttribute("visibility", "hidden");
+        tip.hide();
+      });
+      stage.replaceChildren(figure);
+    }
+
+    function setMode(value) {
+      normalised = value;
+      press(modes, value ? 1 : 0);
+      draw();
+    }
+
+    toggles.forEach((toggle) => toggle.setAttribute("aria-pressed", "true"));
+    draw();
+  }
+
+  function renderBenchmarkAllocator(container, data) {
+    const result = data.allocator;
+    if (!result) {
+      container.classList.add("mf-figure--missing");
+      container.textContent = `Measured on Linux only, since only glibc has these thresholds. This build ran on ${data.environment.system}.`;
+      return;
+    }
+    const legend = html("div", { class: "mf-legend" }, html("div", { class: "mf-toolbar" }, container));
+    html("span", { class: "mf-key mf-key--default" }, legend, "default allocator");
+    html("span", { class: "mf-key mf-key--fixed" }, legend, "fixed thresholds");
+    const layout = html("div", { class: "mf-split" }, container);
+    const shapes = [...new Set(result.rows.map((row) => `${row.systems} × ${row.size}`))];
+    for (const [field, title, formatter] of [
+      ["faults", "minor page faults per solve", (value) => format(value, 0)],
+      ["milliseconds", "time per solve", (value) => formatSeconds(value / 1000)],
+    ]) {
+      const width = 340;
+      const height = 230;
+      const [left, right, top, bottom] = [16, 16, 30, 40];
+      const chart = svg("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": `${title} with the default allocator and with fixed thresholds`, class: "mf-svg" }, layout);
+      const heading = svg("text", { x: width / 2, y: 14, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+      heading.textContent = title;
+      const band = (width - left - right) / shapes.length;
+      shapes.forEach((shape, index) => {
+        const rows = result.rows.filter((row) => `${row.systems} × ${row.size}` === shape);
+        const most = Math.max(...rows.map((row) => row[field]), 1e-12);
+        rows.forEach((row, offset) => {
+          const barHeight = ((height - top - bottom) * row[field]) / most;
+          const barX = left + index * band + band * (0.18 + 0.33 * offset);
+          svg("rect", { x: barX, y: height - bottom - barHeight, width: band * 0.3, height: barHeight, rx: 3, class: `mf-bar mf-bar--${row.setting}` }, chart);
+          const value = svg("text", { x: barX + band * 0.15, y: height - bottom - barHeight - 4, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+          value.textContent = formatter(row[field]);
+        });
+        const label = svg("text", { x: left + (index + 0.5) * band, y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+        label.textContent = shape;
+      });
+    }
+    const facts = html("div", { class: "mf-facts" }, container);
+    html("span", {}, facts, `median of ${result.processes} fresh processes per setting, ${result.solves} solves each`);
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Mounting                                                            */
   /* ------------------------------------------------------------------ */
 
   const renderers = {
+    "benchmarks-allocator": renderBenchmarkAllocator,
+    "benchmarks-environment": renderBenchmarkEnvironment,
+    "benchmarks-size": (container, data) => scalingChart(container, data, "size"),
+    "benchmarks-summary": renderBenchmarkSummary,
+    "benchmarks-systems": (container, data) => scalingChart(container, data, "systems"),
+    "benchmarks-tiles": renderBenchmarkTiles,
     network: renderNetwork,
     operators: renderOperators,
     quadrature: renderQuadrature,
@@ -814,6 +1073,9 @@
       gaussian,
       nearestIndex,
       coveredWidth,
+      logScale,
+      logTicks,
+      formatSeconds,
     };
   } else if (typeof document$ !== "undefined") {
     document$.subscribe(mountAll);

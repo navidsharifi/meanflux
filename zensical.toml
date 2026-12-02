@@ -20,6 +20,7 @@ watch = ["meanflux"]
 nav = [
   { "Home" = "index.md" },
   { "Mathematical formulations" = "formulations.md" },
+  { "Benchmarks" = "benchmarks.md" },
   { "API reference" = [
     { "Overview" = "api/index.md" },
     { "Core" = "api/core.md" },
