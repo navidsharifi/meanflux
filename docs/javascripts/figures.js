@@ -101,7 +101,10 @@
     const steps = Math.log10(high / low) < 2.5 ? [1, 2, 5] : [1];
     for (let power = Math.floor(Math.log10(low)); power <= Math.ceil(Math.log10(high)); power++) {
       for (const step of steps) {
-        const tick = step * 10 ** power;
+        // Parsing the decimal string rounds correctly on every engine, while
+        // `10 ** power` is one ulp off for negative powers in some versions
+        // of V8, which dropped the tick 1e-4 from [1e-4, 5e-3] on CI.
+        const tick = Number(`${step}e${power}`);
         if (tick >= low && tick <= high) ticks.push(tick);
       }
     }
