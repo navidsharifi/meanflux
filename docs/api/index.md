@@ -10,7 +10,7 @@ part of the public interface when it is listed in the `__all__` of
 
 | Subpackage | Contents |
 | --- | --- |
-| [`meanflux.core`](core.md) | State and time grids, supply network, base class of the Hamiltonians, working precision |
+| [`meanflux.core`](core.md) | State and time grids, supply network, base classes of the Hamiltonians and the solvers, convergence per scenario, working precision |
 | [`meanflux.hamiltonians`](hamiltonians.md) | Hamiltonians with a quadratic cost of ordering |
 | [`meanflux.numerics`](numerics.md) | Upwind operators, quadrature, batched tridiagonal solver |
 
