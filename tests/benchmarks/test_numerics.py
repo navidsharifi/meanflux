@@ -6,9 +6,11 @@ tridiagonal systems solved at once. A second workload with 6400 systems
 exercises the hybrid path, where the batch alone occupies the device. The
 upwind operators run on the same shape, once on their own and once as the
 assembly and solve of a whole implicit step, and so do the quadratures of
-the density. All of them run on the GPU when one is available.
+the density. All of them run on the GPU when one is available. The replay of
+a solve captured in a CUDA graph is timed on a GPU only.
 """
 
+import pytest
 import torch
 
 from meanflux import Grid
@@ -21,6 +23,7 @@ from meanflux.numerics import (
 )
 from tests.fixture_types import GuardedBenchmark
 from tests.oracles import tridiagonal_system, upwind_coefficients
+from tools.tridiagonal_levels import captured
 
 SCENARIOS, NODES, GRID = 64, 3, 401
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
@@ -124,3 +127,11 @@ def test_lower_partial_moment(guarded_benchmark: GuardedBenchmark) -> None:
     )
 
     assert backlog.shape == (SCENARIOS, NODES)
+
+
+@pytest.mark.gpu
+def test_tridiagonal_graph_replay(guarded_benchmark: GuardedBenchmark) -> None:
+    system = tridiagonal_system(SCENARIOS, NODES, size=GRID, device="cuda")
+    replay = captured(lambda: solve_tridiagonal(*system))
+
+    guarded_benchmark(replay, host_syncs=0)

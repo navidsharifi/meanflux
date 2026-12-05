@@ -74,15 +74,10 @@ def test_midpoint_gives_the_mass_that_the_fokker_planck_step_conserves() -> None
         upward, downward, diffusion, spacing=grid.spacing
     )
     step = 0.5
-    transposed_lower = torch.nn.functional.pad(upper, (1, 0))[..., :-1]
-    transposed_upper = torch.nn.functional.pad(lower, (0, 1))[..., 1:]
     density = random_density(4, size=61)
 
     updated = solve_tridiagonal(
-        -step * transposed_lower,
-        1.0 - step * diagonal,
-        -step * transposed_upper,
-        density,
+        -step * lower, 1.0 - step * diagonal, -step * upper, density, adjoint=True
     )
 
     torch.testing.assert_close(

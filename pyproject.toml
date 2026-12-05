@@ -173,13 +173,15 @@ files = ["meanflux", "tests", "tools"]
 explicit_package_bases = true
 strict = true
 # These PyTorch modules define `broadcast_tensors`, `broadcast_shapes`,
-# `Tensor.backward` and `TorchDispatchMode` (used by the operation counter of
-# the test suite) without annotations. Calls into them are allowed, and
+# `Tensor.backward`, `TorchDispatchMode` (used by the operation counter of
+# the test suite) and the constructor of `torch.cuda.Stream` (used to
+# capture CUDA graphs) without annotations. Calls into them are allowed, and
 # every other untyped call stays an error.
 untyped_calls_exclude = [
   "torch.functional",
   "torch._tensor",
   "torch.utils._python_dispatch",
+  "torch.cuda.streams",
 ]
 warn_unreachable = true
 enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
