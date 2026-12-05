@@ -21,7 +21,6 @@ import math
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 
 from meanflux import Grid
 from meanflux.numerics import solve_tridiagonal, upwind_generator
@@ -87,18 +86,14 @@ def evolve(size: int) -> dict[str, Any]:
     )
     # The Fokker-Planck operator is the transpose of the generator.
     step = _HORIZON / _STEPS
-    matrix = (
-        -step * F.pad(upper, (1, 0))[:-1],
-        1.0 - step * diagonal,
-        -step * F.pad(lower, (0, 1))[1:],
-    )
+    matrix = (-step * lower, 1.0 - step * diagonal, -step * upper)
     density = _gaussian(points, _START_MEAN, _START_VARIANCE)
     density = density / (spacing * density.sum())
     every = _STEPS // _FRAMES
     frames, errors = [density], []
     masses, minima = [spacing * density.sum()], [density.min()]
     for index in range(1, _STEPS + 1):
-        density = solve_tridiagonal(*matrix, density)
+        density = solve_tridiagonal(*matrix, density, adjoint=True)
         masses.append(spacing * density.sum())
         minima.append(density.min())
         if index % every == 0:

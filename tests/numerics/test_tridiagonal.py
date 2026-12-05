@@ -1,6 +1,6 @@
 """Tests for `meanflux.numerics.tridiagonal`."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -18,7 +18,12 @@ from meanflux.numerics.tridiagonal import (
     _TridiagonalSolve,
 )
 from tests.fixture_types import HostSyncCounter, OperationCounter
-from tests.oracles import solve_dense, solve_thomas, tridiagonal_system
+from tests.oracles import (
+    dense_tridiagonal,
+    solve_dense,
+    solve_thomas,
+    tridiagonal_system,
+)
 from tests.tolerances import rounding_tolerance
 
 SIZES = (1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 64, 401)
@@ -793,3 +798,206 @@ def test_gpu_memory_stays_within_two_reduction_buffers(levels: int) -> None:
 
     peak = torch.cuda.max_memory_allocated() - before
     assert peak <= 1.05 * budget + 4096
+
+
+# The adjoint solve, A^T x = d, given the diagonals of A.
+
+
+def solve_dense_adjoint(
+    lower: torch.Tensor, diagonal: torch.Tensor, upper: torch.Tensor, rhs: torch.Tensor
+) -> torch.Tensor:
+    """Solve with the transpose of the dense matrix, by `torch.linalg.solve`."""
+    matrix = dense_tridiagonal(lower, diagonal, upper).mT
+    batch = torch.broadcast_shapes(matrix.shape[:-2], rhs.shape[:-1])
+    solution: torch.Tensor = torch.linalg.solve(
+        matrix.expand(*batch, *matrix.shape[-2:]),
+        rhs.expand(*batch, rhs.shape[-1]).unsqueeze(-1),
+    )
+    return solution.squeeze(-1)
+
+
+@pytest.mark.parametrize("size", [1, 2, 3, 8, 17, 401])
+def test_adjoint_solve_matches_the_dense_transposed_solve(
+    size: int, device: torch.device, dtype: torch.dtype
+) -> None:
+    system = tridiagonal_system(3, size=size, device=device, dtype=dtype)
+
+    solution = solve_tridiagonal(*system, adjoint=True)
+
+    tolerance = rounding_tolerance(dtype)
+    torch.testing.assert_close(
+        solution, solve_dense_adjoint(*system), rtol=tolerance, atol=tolerance
+    )
+
+
+def test_adjoint_solve_differs_from_the_plain_solve() -> None:
+    system = tridiagonal_system(2, size=9)
+
+    assert not torch.allclose(
+        solve_tridiagonal(*system, adjoint=True), solve_tridiagonal(*system)
+    )
+
+
+def test_adjoint_solve_ignores_the_entries_outside_the_matrix() -> None:
+    lower, diagonal, upper, rhs = tridiagonal_system(2, size=7)
+    changed_lower, changed_upper = lower.clone(), upper.clone()
+    changed_lower[..., 0] = 5.0
+    changed_upper[..., -1] = -3.0
+
+    solution = solve_tridiagonal(lower, diagonal, upper, rhs, adjoint=True)
+
+    assert torch.equal(
+        solution,
+        solve_tridiagonal(changed_lower, diagonal, changed_upper, rhs, adjoint=True),
+    )
+
+
+def test_adjoint_solve_broadcasts_one_matrix_over_many_right_hand_sides() -> None:
+    lower, diagonal, upper, _ = tridiagonal_system(size=33)
+    rhs = torch.randn(6, 33, dtype=torch.float64)
+
+    solution = solve_tridiagonal(lower, diagonal, upper, rhs, adjoint=True)
+
+    assert solution.shape == (6, 33)
+    tolerance = rounding_tolerance(torch.float64)
+    torch.testing.assert_close(
+        solution,
+        solve_dense_adjoint(lower, diagonal, upper, rhs),
+        rtol=tolerance,
+        atol=tolerance,
+    )
+
+
+@pytest.mark.parametrize("size", [1, 2, 5, 8])
+def test_adjoint_solve_passes_the_gradient_checks(size: int) -> None:
+    system = tuple(
+        tensor.requires_grad_() for tensor in tridiagonal_system(2, size=size)
+    )
+
+    def adjoint(*tensors: torch.Tensor) -> torch.Tensor:
+        return solve_tridiagonal(*tensors, adjoint=True)
+
+    assert gradcheck(adjoint, system, check_forward_ad=True)
+    assert gradgradcheck(adjoint, system)
+
+
+def test_adjoint_solve_under_vmap_equals_the_batched_solve() -> None:
+    lower, diagonal, upper, _ = tridiagonal_system(size=17)
+    rhs = torch.randn(5, 17, dtype=torch.float64)
+
+    mapped = torch.func.vmap(
+        lambda right: solve_tridiagonal(lower, diagonal, upper, right, adjoint=True)
+    )(rhs)
+
+    assert torch.equal(
+        mapped, solve_tridiagonal(lower, diagonal, upper, rhs, adjoint=True)
+    )
+
+
+def test_adjoint_solve_never_synchronises_and_adds_two_operations(
+    host_sync_counter: HostSyncCounter, operation_counter: OperationCounter
+) -> None:
+    system = tridiagonal_system(5, size=65)
+    with operation_counter() as plain:
+        solve_tridiagonal(*system)
+
+    with host_sync_counter() as syncs, operation_counter() as adjoint:
+        solve_tridiagonal(*system, adjoint=True)
+
+    assert syncs == []
+    # Two paddings move the off-diagonals into place.
+    assert len(adjoint) == len(plain) + 2
+
+
+# Solves captured in a CUDA graph, whose replays launch kernels almost for
+# free, aim at fewer systems per multiprocessor.
+
+
+@pytest.fixture
+def twenty_multiprocessors() -> Iterator[None]:
+    """Make every CUDA device report 20 streaming multiprocessors."""
+    properties = SimpleNamespace(multi_processor_count=20)
+    _target_systems.cache_clear()
+    with patch.object(torch.cuda, "get_device_properties", return_value=properties):
+        yield
+    _target_systems.cache_clear()
+
+
+@pytest.mark.usefixtures("twenty_multiprocessors")
+def test_captured_solves_aim_at_fewer_systems_per_multiprocessor() -> None:
+    assert _target_systems("cuda", 0) == 1024 * 20
+    assert _target_systems("cuda", 0, captured=True) == 128 * 20
+
+
+@pytest.mark.usefixtures("twenty_multiprocessors")
+@pytest.mark.parametrize(("capturing", "levels"), [(False, 7), (True, 4)])
+def test_the_rule_asks_the_stream_whether_it_is_captured(
+    capturing: bool, levels: int
+) -> None:
+    with patch.object(
+        torch.cuda, "is_current_stream_capturing", return_value=capturing
+    ):
+        assert _reduction_levels(401, 192, torch.device("cuda")) == levels
+
+
+def test_a_cpu_solve_never_asks_about_capture() -> None:
+    with patch.object(
+        torch.cuda, "is_current_stream_capturing", side_effect=AssertionError
+    ):
+        solve_tridiagonal(*tridiagonal_system(4, size=9))
+
+
+def capture(
+    call: Callable[[], torch.Tensor],
+) -> tuple[torch.cuda.CUDAGraph, list[torch.Tensor]]:
+    """Capture `call` in a CUDA graph, after warm-up on a side stream."""
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            call()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    outputs: list[torch.Tensor] = []
+    with torch.cuda.graph(graph):
+        outputs.append(call())
+    return graph, outputs
+
+
+@pytest.mark.gpu
+def test_a_captured_solve_replays_with_the_levels_of_captured_solves() -> None:
+    system = tridiagonal_system(64, 3, size=401, device="cuda")
+    graph, (solution,) = capture(lambda: solve_tridiagonal(*system))
+
+    graph.replay()
+    torch.cuda.synchronize()
+
+    levels = _reduction_levels(401, 192, torch.device("cuda"), captured=True)
+    assert torch.equal(solution, _solve(*system, levels=levels))
+    tolerance = rounding_tolerance(torch.float64)
+    torch.testing.assert_close(
+        solution.cpu(),
+        solve_dense(*(tensor.cpu() for tensor in system)),
+        rtol=tolerance,
+        atol=tolerance,
+    )
+
+
+@pytest.mark.gpu
+def test_a_replay_solves_the_systems_copied_into_its_inputs() -> None:
+    system = tridiagonal_system(8, size=65, device="cuda")
+    graph, (solution,) = capture(lambda: solve_tridiagonal(*system))
+    fresh = tridiagonal_system(8, size=65, device="cuda", seed=7)
+
+    for tensor, values in zip(system, fresh, strict=True):
+        tensor.copy_(values)
+    graph.replay()
+    torch.cuda.synchronize()
+
+    tolerance = rounding_tolerance(torch.float64)
+    torch.testing.assert_close(
+        solution.cpu(),
+        solve_dense(*(tensor.cpu() for tensor in fresh)),
+        rtol=tolerance,
+        atol=tolerance,
+    )

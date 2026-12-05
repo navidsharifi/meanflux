@@ -35,13 +35,6 @@ def apply_tridiagonal(
     return lower * padded[..., :-2] + diagonal * values + upper * padded[..., 2:]
 
 
-def transposed(
-    lower: torch.Tensor, diagonal: torch.Tensor, upper: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return the diagonals of the transposed matrix in the same layout."""
-    return F.pad(upper, (1, 0))[..., :-1], diagonal, F.pad(lower, (0, 1))[..., 1:]
-
-
 def observed_order(errors: list[float]) -> list[float]:
     """Return the convergence orders between successive halvings of h."""
     return [math.log2(coarse / fine) for coarse, fine in itertools.pairwise(errors)]
@@ -312,13 +305,14 @@ def test_implicit_fokker_planck_step_conserves_mass_and_positivity(
 ) -> None:
     upward, downward, diffusion = upwind_coefficients(3, size=size, seed=seed)
     generator = upwind_generator(upward, downward, diffusion, spacing=spacing)
-    lower, diagonal, upper = transposed(*generator)
+    lower, diagonal, upper = generator
     density = torch.rand(
         3, size, generator=torch.Generator().manual_seed(seed), dtype=torch.float64
     )
 
+    # The Fokker-Planck operator is the transpose of the generator.
     updated = solve_tridiagonal(
-        -step * lower, 1.0 - step * diagonal, -step * upper, density
+        -step * lower, 1.0 - step * diagonal, -step * upper, density, adjoint=True
     )
 
     assert bool((updated >= 0).all())

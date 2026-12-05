@@ -26,10 +26,15 @@ work in $n$ steps. The hybrid stops reducing once there are enough
 independent systems to occupy the device (Zhang, Cohen and Owens, 2010).
 On a GPU the target is 1024 systems per streaming multiprocessor, and on a
 CPU 256 per thread. Both values were measured on the MeanFlux benchmark
-workload. The number of levels depends only on shapes and on the device,
-so the solve never synchronises the device with the host. Results for
-different batch sizes can differ in the last bits, because the number of
-levels differs.
+workload. A solve captured in a CUDA graph aims at 128 systems per
+multiprocessor instead. A replay of the graph launches its kernels at
+almost no cost, so fewer levels, with less arithmetic, win there. On an
+RTX 3050 the replay of 192 systems of 401 unknowns in float64 takes
+0.92 ms, against 1.6 ms for the eager solve. The number of levels depends
+only on shapes, on the device and on whether the current stream is being
+captured, so the solve never synchronises the device with the host.
+Results for different batch sizes, and for a captured and an eager solve,
+can differ in the last bits, because the number of levels differs.
 
 Every row is first divided by its diagonal entry. Both phases then work on
 three arrays instead of four, in place on buffers of their own, and the
@@ -82,6 +87,7 @@ from meanflux.core.precision import working_dtype
 __all__ = ["solve_tridiagonal"]
 
 _SYSTEMS_PER_MULTIPROCESSOR = 1024
+_CAPTURED_SYSTEMS_PER_MULTIPROCESSOR = 128
 _SYSTEMS_PER_CPU_THREAD = 256
 
 # Positions of the three arrays of a normalised system along dimension 0.
@@ -93,6 +99,8 @@ def solve_tridiagonal(
     diagonal: torch.Tensor,
     upper: torch.Tensor,
     rhs: torch.Tensor,
+    *,
+    adjoint: bool = False,
 ) -> torch.Tensor:
     r"""Solve a batch of tridiagonal linear systems.
 
@@ -115,6 +123,11 @@ def solve_tridiagonal(
         upper: Super-diagonal $c$, shape `(*batch, n)`. Entry `upper[..., i]`
             multiplies `x[..., i + 1]`, and `upper[..., -1]` is ignored.
         rhs: Right-hand side $d$, shape `(*batch, n)`.
+        adjoint: Solve $A^\top x = d$ instead, as the keyword of
+            `torch.linalg.lu_solve` does. The matrix is given as for $A$, so
+            `lower` and `upper` keep their meaning. The implicit
+            Fokker-Planck step of the upwind scheme solves with the transpose
+            of $I - \Delta t \, A$ (see `meanflux.numerics.upwind_generator`).
 
     Returns:
         The solution $x$, with the broadcast batch shape of the inputs and
@@ -139,11 +152,25 @@ def solve_tridiagonal(
         torch.Size([1000, 401])
     """
     _validate(lower, diagonal, upper, rhs)
+    if adjoint:
+        lower, upper = _transposed(lower, upper)
     dtype = working_dtype(diagonal)
     solution = _TridiagonalSolve.apply(
         lower.to(dtype), diagonal.to(dtype), upper.to(dtype), rhs.to(dtype)
     )
     return cast(torch.Tensor, solution).to(diagonal.dtype)
+
+
+def _transposed(
+    lower: torch.Tensor, upper: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the sub- and super-diagonal of the transposed matrix.
+
+    Entry `i` of the new sub-diagonal is `upper[..., i - 1]` and entry `i`
+    of the new super-diagonal is `lower[..., i + 1]`, so the ignored entries
+    stay ignored. It is the one place the shift is written.
+    """
+    return F.pad(upper, (1, 0))[..., :-1], F.pad(lower, (0, 1))[..., 1:]
 
 
 def _validate(*tensors: torch.Tensor) -> None:
@@ -159,18 +186,50 @@ def _validate(*tensors: torch.Tensor) -> None:
 
 
 @cache
-def _target_systems(device_type: str, device_index: int | None) -> int:
-    """Return the number of independent systems that occupies a device."""
+def _target_systems(
+    device_type: str, device_index: int | None, captured: bool = False
+) -> int:
+    """Return the number of independent systems that occupies a device.
+
+    A solve captured in a CUDA graph launches its kernels at almost no cost
+    when the graph is replayed, so its time follows the arithmetic, and it
+    aims at fewer systems per multiprocessor than an eager solve, which
+    pays for every launch.
+    """
     if device_type == "cuda":
         properties = torch.cuda.get_device_properties(device_index)
-        return _SYSTEMS_PER_MULTIPROCESSOR * properties.multi_processor_count
+        per_unit = (
+            _CAPTURED_SYSTEMS_PER_MULTIPROCESSOR
+            if captured
+            else _SYSTEMS_PER_MULTIPROCESSOR
+        )
+        return per_unit * properties.multi_processor_count
     return _SYSTEMS_PER_CPU_THREAD * torch.get_num_threads()
 
 
-def _reduction_levels(size: int, systems: int, device: torch.device) -> int:
-    """Return the number of reduction levels before the Thomas phase."""
+def _reduction_levels(
+    size: int, systems: int, device: torch.device, captured: bool | None = None
+) -> int:
+    """Return the number of reduction levels before the Thomas phase.
+
+    By default a solve on a CUDA device asks the current stream whether it
+    is being captured in a CUDA graph, which is a host-side query and no
+    synchronisation.
+    """
+    if captured is None:
+        captured = device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    target = _target_systems(device.type, device.index, captured)
+    return _levels_for_target(size, systems, target)
+
+
+def _levels_for_target(size: int, systems: int, target: int) -> int:
+    """Return the fewest levels that give `target` independent systems.
+
+    Each level doubles the number of independent systems, and full reduction
+    is the most there can be. `tools/tridiagonal_levels.py` calls this with
+    other targets to test the rule.
+    """
     full = (size - 1).bit_length()
-    target = _target_systems(device.type, device.index)
     needed = (-(-target // max(systems, 1)) - 1).bit_length()
     return min(full, needed)
 
@@ -323,6 +382,31 @@ def _thomas(table: torch.Tensor) -> torch.Tensor:
     return table[_RHS]
 
 
+def _layout(size: int, levels: int) -> tuple[int, int, int]:
+    """Return the position of row 0, the padded size and the rows of a buffer.
+
+    After `levels` reduction levels each system has split into `2**levels`
+    interleaved subsystems. Their rows are consecutive once the system is
+    padded with identity rows to a multiple of that number, and the zero
+    rows after the system are such rows. Full reduction needs no padding.
+    """
+    group = 1 << levels
+    border = group >> 1
+    reduced = levels == (size - 1).bit_length()
+    padded = size if reduced else -(-size // group) * group
+    return border, padded, border + max(size + border, padded)
+
+
+def _working_elements(size: int, levels: int) -> int:
+    """Return the numbers a solve allocates per system, the result included.
+
+    One buffer of three arrays without reduction, two with it, and the
+    result, which doubles as scratch space.
+    """
+    buffers = 2 if levels else 1
+    return 3 * _layout(size, levels)[2] * buffers + size
+
+
 def _solve(
     lower: torch.Tensor,
     diagonal: torch.Tensor,
@@ -344,15 +428,10 @@ def _solve(
         return diagonal.new_empty((*batch, 0))
     if levels is None:
         levels = _reduction_levels(size, math.prod(batch), diagonal.device)
-    # After the reduction each system has split into 2**levels interleaved
-    # subsystems. Their rows are consecutive once the system is padded with
-    # identity rows to a multiple of that number, and the zero rows after
-    # the system are such rows.
     group = 1 << levels
-    border = group >> 1
+    border, padded, extent = _layout(size, levels)
     reduced = levels == (size - 1).bit_length()
-    padded = size if reduced else -(-size // group) * group
-    rows = diagonal.new_zeros((3, border + max(size + border, padded), *batch))
+    rows = diagonal.new_zeros((3, extent, *batch))
     # The memory of the result serves as scratch space until the solution
     # is written to it.
     result = diagonal.new_empty((*batch, size))
@@ -411,8 +490,7 @@ class _TridiagonalSolve(torch.autograd.Function):
         if grad_solution is None:
             return None, None, None, None
         lower, diagonal, upper, solution = ctx.saved_tensors
-        transposed_lower = F.pad(upper, (1, 0))[..., :-1]
-        transposed_upper = F.pad(lower, (0, 1))[..., 1:]
+        transposed_lower, transposed_upper = _transposed(lower, upper)
         adjoint = cast(
             torch.Tensor,
             _TridiagonalSolve.apply(
