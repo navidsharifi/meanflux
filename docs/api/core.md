@@ -43,6 +43,26 @@ averages of the running cost that the schemes use.
       members:
         - Hamiltonian
 
+## Solvers
+
+Every equilibrium solver derives from `Solver` and runs with
+`solver.solve(problem)`. It tracks convergence with `ConvergenceStatus`,
+one flag, iteration count and residual per scenario, held on the device.
+A converged scenario is frozen, so a batched solve returns what each
+scenario would give alone, and the host reads one value every
+`check_interval` iterations. The first solver, and a figure of its
+convergence per scenario, come with the finite-horizon problem.
+
+::: meanflux.core.solver_base
+    options:
+      members:
+        - Solver
+
+::: meanflux.core.convergence
+    options:
+      members:
+        - ConvergenceStatus
+
 ## Precision
 
 ::: meanflux.core.precision

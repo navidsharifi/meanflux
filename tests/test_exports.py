@@ -16,7 +16,9 @@ SUBPACKAGES = [
 ]
 
 # Classes that a subpackage exports and the root deliberately does not.
-NOT_REEXPORTED: frozenset[str] = frozenset()
+# Diagnostics that results carry, read through a result rather than built by
+# users, stay in their subpackage, as Optora keeps its convergence records.
+NOT_REEXPORTED: frozenset[str] = frozenset({"ConvergenceStatus"})
 
 
 def _namespaces() -> list[ModuleType]:
