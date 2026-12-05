@@ -282,7 +282,9 @@ def test_the_fallback_walk_is_used_without_get_interpreter_stack(
 
     from meanflux.core import _transforms
 
-    monkeypatch.delattr(_functorch, "get_interpreter_stack")
+    # Older releases of PyTorch, such as the minimum 2.2 that CI tests, have
+    # no such function and take the walk anyway.
+    monkeypatch.delattr(_functorch, "get_interpreter_stack", raising=False)
     seen: list[bool] = []
 
     def record(value: torch.Tensor) -> torch.Tensor:
