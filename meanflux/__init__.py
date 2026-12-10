@@ -12,10 +12,20 @@ is run with ``solver.solve(problem)``.
 
 from meanflux import core, hamiltonians, numerics
 from meanflux._version import __version__
-from meanflux.core import Grid, Hamiltonian, Solver, SupplyNetwork, TimeGrid
+from meanflux.core import (
+    FiniteHorizonProblem,
+    FiniteHorizonResult,
+    Grid,
+    Hamiltonian,
+    Solver,
+    SupplyNetwork,
+    TimeGrid,
+)
 from meanflux.hamiltonians import LinearQuadraticHamiltonian, OrderRateHamiltonian
 
 __all__ = [
+    "FiniteHorizonProblem",
+    "FiniteHorizonResult",
     "Grid",
     "Hamiltonian",
     "LinearQuadraticHamiltonian",

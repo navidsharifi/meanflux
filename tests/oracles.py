@@ -182,6 +182,28 @@ def gaussian_partial_moment(
     return (threshold - mean) * cdf + deviation * pdf
 
 
+def gaussian_density(
+    points: torch.Tensor, spacing: float, *, mean: float, deviation: float
+) -> torch.Tensor:
+    r"""Return a Gaussian density at grid points, of mass one on the grid.
+
+    The values are computed in float64 and rescaled so that $h \sum_i m_i$,
+    the mass that the upwind Fokker-Planck step conserves, is one.
+
+    Args:
+        points: Uniform grid points, shape `(n,)`.
+        spacing: Their spacing $h$.
+        mean: Mean of the law.
+        deviation: Standard deviation of the law.
+
+    Returns:
+        The density, with the shape, dtype and device of `points`.
+    """
+    centred = (points.to(torch.float64) - mean) / deviation
+    density = torch.exp(-0.5 * centred * centred)
+    return (density / (spacing * density.sum())).to(points.dtype)
+
+
 def tridiagonal_system(
     *batch: int,
     size: int,

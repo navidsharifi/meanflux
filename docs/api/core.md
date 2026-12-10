@@ -43,6 +43,27 @@ averages of the running cost that the schemes use.
       members:
         - Hamiltonian
 
+## Finite-horizon problem
+
+`FiniteHorizonProblem` holds the data of the mean field game of one node:
+the Hamiltonian, the grids, the demand, the volatility, the initial density
+and the terminal cost. It is a `torch.nn.Module`, so `problem.to(device)`
+moves all of it and `problem.parameters()` lists the coefficients passed as
+`nn.Parameter`. A solver returns a `FiniteHorizonResult`, the value
+function, the density and the order rate at every time point.
+
+| Tensor | Shape |
+| --- | --- |
+| Coefficient per node (demand, volatility, costs) | `(*batch, 1)` or a scalar |
+| Function on the grid (initial density, terminal cost) | `(*batch, 1, Nx)` or `(Nx,)` |
+| Trajectory of the result | `(*batch, 1, Nt + 1, Nx)` |
+
+::: meanflux.core.finite_horizon
+    options:
+      members:
+        - FiniteHorizonProblem
+        - FiniteHorizonResult
+
 ## Solvers
 
 Every equilibrium solver derives from `Solver` and runs with
