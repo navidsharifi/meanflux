@@ -24,9 +24,12 @@ reduction ($k = \lceil \log_2 n \rceil$) needs no sequential step but does
 $O(n \log n)$ work, while the Thomas algorithm alone ($k = 0$) does $O(n)$
 work in $n$ steps. The hybrid stops reducing once there are enough
 independent systems to occupy the device (Zhang, Cohen and Owens, 2010).
-On a GPU the target is 1024 systems per streaming multiprocessor, and on a
+On a GPU the target is 512 systems per streaming multiprocessor, and on a
 CPU 256 per thread. Both values were measured on the MeanFlux benchmark
-workload. A solve captured in a CUDA graph aims at 128 systems per
+workloads, the GPU value on an RTX 3050 and a Tesla T4. In float64 the
+rule is at most 3% slower than the best number of levels on the first card
+and 20% on the second, against 13% and 48% with 1024 systems per
+multiprocessor. A solve captured in a CUDA graph aims at 128 systems per
 multiprocessor instead. A replay of the graph launches its kernels at
 almost no cost, so fewer levels, with less arithmetic, win there. On an
 RTX 3050 the replay of 192 systems of 401 unknowns in float64 takes
@@ -86,7 +89,7 @@ from meanflux.core.precision import working_dtype
 
 __all__ = ["solve_tridiagonal"]
 
-_SYSTEMS_PER_MULTIPROCESSOR = 1024
+_SYSTEMS_PER_MULTIPROCESSOR = 512
 _CAPTURED_SYSTEMS_PER_MULTIPROCESSOR = 128
 _SYSTEMS_PER_CPU_THREAD = 256
 
