@@ -1,8 +1,9 @@
 """Measure the tridiagonal solver at every number of reduction levels.
 
 `solve_tridiagonal` chooses its number of reduction levels from the shape of
-the batch and from the device, with two constants that were measured on one
-laptop (`_SYSTEMS_PER_MULTIPROCESSOR` and `_SYSTEMS_PER_CPU_THREAD` in
+the batch and from the device, with constants measured on a laptop and on
+a Tesla T4 (`_SYSTEMS_PER_MULTIPROCESSOR`, `_SYSTEMS_PER_CPU_THREAD` and
+`_CAPTURED_SYSTEMS_PER_MULTIPROCESSOR` in
 `meanflux/numerics/tridiagonal.py`). This tool repeats that measurement on
 the machine it runs on. For each workload it times the solve at every
 number of levels and reports the fastest one, the one the rule picks, and

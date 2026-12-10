@@ -74,7 +74,7 @@ def test_gpu_target_reads_the_multiprocessor_count() -> None:
     _target_systems.cache_clear()
     try:
         with patch.object(torch.cuda, "get_device_properties", return_value=properties):
-            assert _target_systems("cuda", 7) == 1024 * 20
+            assert _target_systems("cuda", 7) == 512 * 20
     finally:
         _target_systems.cache_clear()
 
@@ -83,7 +83,7 @@ def test_gpu_target_reads_the_multiprocessor_count() -> None:
 def test_gpu_target_scales_with_the_multiprocessors() -> None:
     properties = torch.cuda.get_device_properties(0)
 
-    assert _target_systems("cuda", 0) == 1024 * properties.multi_processor_count
+    assert _target_systems("cuda", 0) == 512 * properties.multi_processor_count
 
 
 def test_large_batch_takes_the_hybrid_path_and_stays_accurate(
@@ -925,12 +925,12 @@ def twenty_multiprocessors() -> Iterator[None]:
 
 @pytest.mark.usefixtures("twenty_multiprocessors")
 def test_captured_solves_aim_at_fewer_systems_per_multiprocessor() -> None:
-    assert _target_systems("cuda", 0) == 1024 * 20
+    assert _target_systems("cuda", 0) == 512 * 20
     assert _target_systems("cuda", 0, captured=True) == 128 * 20
 
 
 @pytest.mark.usefixtures("twenty_multiprocessors")
-@pytest.mark.parametrize(("capturing", "levels"), [(False, 7), (True, 4)])
+@pytest.mark.parametrize(("capturing", "levels"), [(False, 6), (True, 4)])
 def test_the_rule_asks_the_stream_whether_it_is_captured(
     capturing: bool, levels: int
 ) -> None:
