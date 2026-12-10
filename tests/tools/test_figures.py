@@ -22,6 +22,7 @@ from tools.figures import (
     operators,
     quadrature,
     render,
+    time_steps,
     tridiagonal,
 )
 from tools.figures.__main__ import main
@@ -260,6 +261,36 @@ def test_netted_drifts_never_exceed_the_rates_of_a_split() -> None:
         assert up + down <= orders + 1.0 + 1e-12
 
 
+def test_newton_residual_falls_quadratically_to_rounding() -> None:
+    data = time_steps.figure()
+
+    assert [run["step_size"] for run in data["runs"]] == [0.01, 0.1, 1.0]
+    for run in data["runs"]:
+        residual = run["residual"]
+        assert residual[0] > 1.0
+        # Quadratic convergence, until the rounding level of the residual.
+        for before, after in itertools.pairwise(residual[1:]):
+            assert after <= max(before**2, 1e-11)
+        assert run["mass_drift"] < 1e-14
+        assert len(run["iterates"]) == len(residual) == 9
+        assert all(len(item) == len(data["points"]) for item in run["iterates"])
+    small_steps = data["runs"][:2]
+    assert all(
+        run["residual"][data["default_iterations"]] < 1e-11 for run in small_steps
+    )
+
+
+def test_newton_residual_vanishes_at_the_solution_of_the_step() -> None:
+    value_next = torch.zeros(1, 401, dtype=torch.float64)
+
+    initial = time_steps.residual(value_next, value_next, 0.1)
+    converged = time_steps.newton_run(0.1)
+
+    assert initial > 1.0
+    assert converged["residual"][-1] < 1e-11
+    assert converged["iterates"][0][0] == pytest.approx(0.05 * 15.0**2)
+
+
 def test_measure_returns_the_median_and_the_best_time() -> None:
     calls: list[int] = []
 
@@ -385,6 +416,7 @@ def test_browser_helpers_format_the_benchmark_axes() -> None:
       figures.logTicks(1e-4, 5e-3),
       [1.234, 0.0412, 3.3e-4, 2.2e-6, 5e-10].map(figures.formatSeconds),
       [1, 10, 100].map(scale),
+      [7.8e-13, 0.57, 12.3].map(figures.formatResidual),
     ]));
     """
 
@@ -392,11 +424,12 @@ def test_browser_helpers_format_the_benchmark_axes() -> None:
         ["node", "-e", check], capture_output=True, encoding="utf-8", check=True
     )
 
-    decades, dense, durations, positions = json.loads(result.stdout)
+    decades, dense, durations, positions, residuals = json.loads(result.stdout)
     assert decades == pytest.approx([1e-4, 1e-3, 1e-2, 1e-1])
     assert dense == pytest.approx([1e-4, 2e-4, 5e-4, 1e-3, 2e-3, 5e-3])
     assert durations == ["1.23 s", "41.2 ms", "330 µs", "2.2 µs", "0.5 ns"]
     assert positions == pytest.approx([0.0, 100.0, 200.0])
+    assert residuals == ["7.8e-13", "5.7e-1", "1.2e+1"]
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")

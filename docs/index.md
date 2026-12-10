@@ -124,6 +124,16 @@ Every figure on this site is drawn in the browser from data that
 
     [:octicons-arrow-right-24: `meanflux.numerics`](api/numerics.md#upwind-operators)
 
+-   :lucide-step-forward:{ .lg .middle } __Time steps__
+
+    ---
+
+    `hjb_step` takes an implicit HJB step by Newton's method, with no host
+    synchronisation, and `fokker_planck_step` moves the density by the
+    adjoint solve, keeping its mass and sign.
+
+    [:octicons-arrow-right-24: `meanflux.numerics`](api/numerics.md#time-steps)
+
 -   :lucide-sigma:{ .lg .middle } __Quadrature__
 
     ---

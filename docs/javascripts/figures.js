@@ -1138,6 +1138,136 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* Time steps: Newton's method inside one implicit HJB step.           */
+  /* ------------------------------------------------------------------ */
+
+  /** Scientific notation with two significant digits, as 7.8e-13. */
+  function formatResidual(value) {
+    return Number(value).toExponential(1);
+  }
+
+  function renderTimeSteps(container, data) {
+    const bar = html("div", { class: "mf-toolbar" }, container);
+    html("span", { class: "mf-toolbar__label" }, bar, "Step Δt");
+    const group = html("div", { class: "mf-segmented", role: "group", "aria-label": "Step size" }, bar);
+    const choices = data.runs.map((run, index) => button(group, String(run.step_size), () => select(index), index === 1));
+    const state = animate(container, advance);
+    const relabel = playButton(bar, state);
+    const legend = html("div", { class: "mf-legend mf-legend--wide" }, container);
+    data.runs.forEach((item, index) => {
+      const key = html("span", { class: "mf-key mf-key--series" }, legend, `Δt = ${item.step_size}`);
+      key.style.setProperty("--mf-series", `var(--mf-series-${index})`);
+    });
+    html("span", { class: "mf-key mf-key--exact" }, legend, "uⁿ⁺¹");
+    const layout = html("div", { class: "mf-split" }, container);
+    const left = html("div", {}, layout);
+    const right = html("div", {}, layout);
+    const facts = html("div", { class: "mf-facts" }, container);
+    const tip = tooltip(container);
+    const count = data.runs[0].residual.length;
+    const floor = data.epsilon;
+    let run = 1;
+    let iteration = 0;
+    let clock = 0;
+
+    function residualChart() {
+      const [width, height] = [340, 250];
+      const [l, r, t, b] = [52, 12, 14, 40];
+      const all = data.runs.flatMap((item) => item.residual).map((value) => Math.max(value, floor));
+      const y = logScale(Math.max(...all) * 3, Math.min(...all) / 3, t, height - b);
+      const x = (k) => l + ((width - l - r) * k) / (count - 1);
+      const chart = svg("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": "Residual of the implicit HJB equation against the Newton iteration, logarithmic axis, one line per step size", class: "mf-svg" });
+      for (const tick of logTicks(Math.min(...all) / 3, Math.max(...all) * 3).filter((tick) => Math.round(Math.log10(tick)) % 3 === 0)) {
+        svg("line", { x1: l, x2: width - r, y1: y(tick), y2: y(tick), class: "mf-grid" }, chart);
+        const label = svg("text", { x: l - 6, y: y(tick), class: "mf-axis-label", "text-anchor": "end", dy: "0.35em" }, chart);
+        label.textContent = `1e${Math.round(Math.log10(tick))}`;
+      }
+      for (let k = 0; k < count; k++) {
+        const label = svg("text", { x: x(k), y: height - b + 16, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+        label.textContent = String(k);
+      }
+      svg("line", { x1: x(data.default_iterations), x2: x(data.default_iterations), y1: t, y2: height - b, class: "mf-line--exact" }, chart);
+      const note = svg("text", { x: x(data.default_iterations) + 4, y: t + 10, class: "mf-axis-label" }, chart);
+      note.textContent = "default";
+      const axis = svg("text", { x: (l + width - r) / 2, y: height - 4, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+      axis.textContent = "Newton iteration k";
+      data.runs.forEach((item, index) => {
+        const colour = `var(--mf-series-${index})`;
+        const opacity = index === run ? 1 : 0.3;
+        const ys = item.residual.map((value) => y(Math.max(value, floor)));
+        svg("path", { d: ys.map((value, k) => `${k ? "L" : "M"}${x(k).toFixed(1)},${value.toFixed(1)}`).join(""), class: "mf-line mf-line--series", style: `stroke: ${colour}; opacity: ${opacity}` }, chart);
+        ys.forEach((value, k) => svg("circle", { cx: x(k), cy: value, r: k === iteration && index === run ? 5 : 2.6, style: `fill: ${colour}; opacity: ${opacity}` }, chart));
+      });
+      chart.addEventListener("pointermove", (event) => {
+        const box = chart.getBoundingClientRect();
+        const k = Math.max(0, Math.min(count - 1, Math.round((((event.clientX - box.left) / box.width) * width - l) / ((width - l - r) / (count - 1)))));
+        tip.show([`k = ${k}`, ...data.runs.map((item) => `Δt = ${item.step_size}: ${formatResidual(item.residual[k])}`)], event.clientX, event.clientY);
+      });
+      chart.addEventListener("pointerleave", () => tip.hide());
+      left.replaceChildren(chart);
+    }
+
+    function iterateChart() {
+      const [width, height] = [340, 250];
+      const [l, r, t, b] = [40, 12, 14, 40];
+      const xs = data.points;
+      const iterates = data.runs[run].iterates;
+      const values = iterates.flat();
+      const [low, high] = [Math.min(...values), Math.max(...values)];
+      const x = (value) => l + ((width - l - r) * (value - xs[0])) / (xs[xs.length - 1] - xs[0]);
+      const y = (value) => height - b - ((height - t - b) * (value - low)) / (high - low || 1);
+      const path = (ys) => xs.map((value, index) => `${index ? "L" : "M"}${x(value).toFixed(1)},${y(ys[index]).toFixed(1)}`).join("");
+      const chart = svg("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": `Newton iterates of the value function at step size ${data.runs[run].step_size}`, class: "mf-svg" });
+      for (let tick = Math.ceil(xs[0] / 5) * 5; tick <= xs[xs.length - 1]; tick += 5) {
+        svg("line", { x1: x(tick), x2: x(tick), y1: t, y2: height - b, class: "mf-grid" }, chart);
+        const label = svg("text", { x: x(tick), y: height - b + 16, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+        label.textContent = String(tick);
+      }
+      const axis = svg("text", { x: (l + width - r) / 2, y: height - 4, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+      axis.textContent = "inventory x";
+      const title = svg("text", { x: l, y: t - 2, class: "mf-axis-label" }, chart);
+      title.textContent = `iterates u_k up to k = ${iteration}`;
+      svg("path", { d: path(iterates[0]), class: "mf-line mf-line--exact" }, chart);
+      for (let k = 1; k <= iteration; k++) {
+        const current = k === iteration;
+        svg("path", { d: path(iterates[k]), class: current ? "mf-line mf-line--scheme" : "mf-line", style: current ? "" : `opacity: ${0.15 + 0.5 * (k / iteration)}` }, chart);
+      }
+      right.replaceChildren(chart);
+    }
+
+    function draw() {
+      residualChart();
+      iterateChart();
+      const item = data.runs[run];
+      const reached = item.residual.findIndex((value, k) => k > 0 && value <= 10 * item.residual[count - 1]);
+      facts.replaceChildren(
+        ...[
+          `Δt = ${item.step_size}, k = ${iteration}: residual ${formatResidual(item.residual[iteration])}`,
+          `rounding level after ${reached} iterations`,
+          `mass change of the Fokker-Planck step: ${formatResidual(item.mass_drift)}`,
+        ].map((text) => html("span", {}, null, text))
+      );
+    }
+
+    function advance(seconds) {
+      clock += seconds;
+      if (clock < 0.9) return;
+      clock = 0;
+      iteration = (iteration + 1) % count;
+      draw();
+    }
+
+    function select(index) {
+      run = index;
+      press(choices, run);
+      draw();
+    }
+
+    relabel();
+    select(1);
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Mounting                                                            */
   /* ------------------------------------------------------------------ */
 
@@ -1152,6 +1282,7 @@
     network: renderNetwork,
     operators: renderOperators,
     quadrature: renderQuadrature,
+    time_steps: renderTimeSteps,
     tridiagonal: renderTridiagonal,
   };
 
@@ -1187,6 +1318,7 @@
       logScale,
       logTicks,
       formatSeconds,
+      formatResidual,
     };
   } else if (typeof document$ !== "undefined") {
     document$.subscribe(mountAll);

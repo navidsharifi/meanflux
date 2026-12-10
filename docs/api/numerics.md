@@ -24,6 +24,24 @@ Hover for values.</p>
         - one_sided_differences
         - upwind_generator
 
+## Time steps
+
+<div class="mf-figure" data-figure="time_steps" data-src="../../assets/figures/time_steps.json"></div>
+<p class="mf-caption">Newton's method inside one implicit HJB step, from
+the quadratic terminal value u<sup>n+1</sup> = 0.05&nbsp;(x &minus; 5)<sup>2</sup>
+on 401 points. The first chart gives the largest residual of the implicit
+equation after k iterations, one line per step size. The number of correct
+digits roughly doubles per iteration until rounding error, and four
+iterations, the default, reach it for &Delta;t up to 0.1. The second chart
+draws the iterates of the chosen step size. The Fokker-Planck step from
+the converged value keeps the mass to rounding. Hover for values.</p>
+
+::: meanflux.numerics.time_steps
+    options:
+      members:
+        - hjb_step
+        - fokker_planck_step
+
 ## Quadrature
 
 <div class="mf-figure" data-figure="quadrature" data-src="../../assets/figures/quadrature.json"></div>
