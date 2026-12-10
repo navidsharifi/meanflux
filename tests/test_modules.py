@@ -35,9 +35,12 @@ from torch import nn
 
 import meanflux
 from meanflux import (
+    FiniteHorizonProblem,
+    Grid,
     LinearQuadraticHamiltonian,
     OrderRateHamiltonian,
     SupplyNetwork,
+    TimeGrid,
 )
 
 
@@ -129,7 +132,49 @@ def module_inputs_linear_quadratic_hamiltonian(
     ]
 
 
+def module_inputs_finite_horizon_problem(device: torch.device) -> list[ModuleInput]:
+    grid = Grid(lower=-2.0, upper=2.0, size=9)
+    density = torch.full((9,), 0.25, device=device)
+
+    def build(hamiltonian: nn.Module, **tensors: object) -> FiniteHorizonProblem:
+        return FiniteHorizonProblem(
+            hamiltonian=hamiltonian,  # type: ignore[arg-type]
+            grid=grid,
+            time_grid=TimeGrid(horizon=1.0, steps=4),
+            initial_density=density.clone(),
+            **tensors,  # type: ignore[arg-type]
+        )
+
+    return [
+        ModuleInput(
+            lambda: build(
+                OrderRateHamiltonian(1.0, 0.1, 1.0, device=device),
+                demand=2.0,
+                volatility=0.5,
+            ),
+            desc="numbers",
+        ),
+        ModuleInput(
+            lambda: build(
+                LinearQuadraticHamiltonian(
+                    nn.Parameter(torch.ones(2, 1, device=device)),
+                    0.5,
+                    0.0,
+                    device=device,
+                ),
+                demand=nn.Parameter(torch.full((2, 1), 2.0, device=device)),
+                volatility=torch.full((1,), 0.5, device=device),
+                terminal_cost=torch.zeros(1, 9, device=device),
+            ),
+            desc="parameters",
+        ),
+    ]
+
+
 module_db: list[ModuleInfo] = [
+    ModuleInfo(
+        FiniteHorizonProblem, module_inputs_func=module_inputs_finite_horizon_problem
+    ),
     ModuleInfo(
         LinearQuadraticHamiltonian,
         module_inputs_func=module_inputs_linear_quadratic_hamiltonian,

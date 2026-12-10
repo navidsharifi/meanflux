@@ -1,6 +1,7 @@
 """Mathematical objects and policies shared by every model and solver."""
 
 from meanflux.core.convergence import ConvergenceStatus
+from meanflux.core.finite_horizon import FiniteHorizonProblem, FiniteHorizonResult
 from meanflux.core.grid import Grid, TimeGrid
 from meanflux.core.hamiltonian_base import Hamiltonian
 from meanflux.core.network import SupplyNetwork
@@ -9,6 +10,8 @@ from meanflux.core.solver_base import Solver
 
 __all__ = [
     "ConvergenceStatus",
+    "FiniteHorizonProblem",
+    "FiniteHorizonResult",
     "Grid",
     "Hamiltonian",
     "Solver",

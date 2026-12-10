@@ -1,0 +1,356 @@
+"""Tests for `meanflux.core.finite_horizon`."""
+
+import dataclasses
+import math
+from collections.abc import Callable
+
+import pytest
+import torch
+from torch import nn
+
+from meanflux import (
+    FiniteHorizonProblem,
+    FiniteHorizonResult,
+    Grid,
+    LinearQuadraticHamiltonian,
+    OrderRateHamiltonian,
+    TimeGrid,
+)
+from meanflux.core import ConvergenceStatus, Hamiltonian
+from tests.fixture_types import HostSyncCounter
+from tests.oracles import gaussian_density
+
+GRID = Grid(lower=-10.0, upper=30.0, size=81)
+TIME_GRID = TimeGrid(horizon=2.0, steps=20)
+
+
+def density(
+    *, dtype: torch.dtype = torch.float64, device: torch.device | str = "cpu"
+) -> torch.Tensor:
+    """Return a Gaussian initial density on `GRID`, of mass one."""
+    points = GRID.points(dtype=dtype, device=device)
+    return gaussian_density(points, GRID.spacing, mean=5.0, deviation=2.0)
+
+
+def hamiltonian(
+    *, dtype: torch.dtype = torch.float64, device: torch.device | str = "cpu"
+) -> Hamiltonian:
+    return OrderRateHamiltonian(1.0, 0.1, 1.0, dtype=dtype, device=device)
+
+
+def problem(**overrides: object) -> FiniteHorizonProblem:
+    """Build a valid problem in float64 on the CPU, with some arguments replaced."""
+    arguments: dict[str, object] = {
+        "hamiltonian": hamiltonian(),
+        "grid": GRID,
+        "time_grid": TIME_GRID,
+        "demand": 2.0,
+        "volatility": 0.5,
+        "initial_density": density(),
+    }
+    arguments.update(overrides)
+    return FiniteHorizonProblem(**arguments)  # type: ignore[arg-type]
+
+
+def test_holds_the_hamiltonian_as_a_submodule_and_the_grids_as_attributes() -> None:
+    built = problem()
+
+    assert dict(built.named_children()) == {"hamiltonian": built.hamiltonian}
+    assert built.grid is GRID
+    assert built.time_grid is TIME_GRID
+    assert "grid=Grid(lower=-10.0, upper=30.0, size=81)" in repr(built)
+    assert "time_grid=TimeGrid(horizon=2.0, steps=20)" in repr(built)
+
+
+def test_python_numbers_take_the_dtype_and_device_of_the_density(
+    device: torch.device, dtype: torch.dtype
+) -> None:
+    built = problem(
+        hamiltonian=hamiltonian(dtype=dtype, device=device),
+        initial_density=density(dtype=dtype, device=device),
+    )
+
+    for name in ("demand", "volatility", "terminal_cost"):
+        tensor = getattr(built, name)
+        assert tensor.dtype == dtype, name
+        assert tensor.device.type == device.type, name
+    assert built.demand.item() == 2.0
+    assert built.volatility.item() == 0.5
+
+
+def test_terminal_cost_defaults_to_zero_on_the_grid() -> None:
+    built = problem()
+
+    assert torch.equal(built.terminal_cost, torch.zeros(GRID.size, dtype=torch.float64))
+
+
+def test_tensors_are_registered_as_given() -> None:
+    volatility = torch.tensor([0.5], dtype=torch.float64)
+    terminal_cost = torch.zeros(1, GRID.size, dtype=torch.float64)
+    initial_density = density()
+    built = problem(
+        volatility=volatility,
+        initial_density=initial_density,
+        terminal_cost=terminal_cost,
+    )
+
+    assert built.volatility is volatility
+    assert built.initial_density is initial_density
+    assert built.terminal_cost is terminal_cost
+
+
+def test_parameters_are_the_set_a_calibration_optimises() -> None:
+    demand = nn.Parameter(torch.tensor([2.0], dtype=torch.float64))
+    backlog_cost = nn.Parameter(torch.tensor(1.0, dtype=torch.float64))
+    built = problem(
+        demand=demand,
+        hamiltonian=OrderRateHamiltonian(1.0, 0.1, backlog_cost, dtype=torch.float64),
+    )
+
+    assert dict(built.named_parameters()) == {
+        "demand": demand,
+        "hamiltonian.backlog_cost": backlog_cost,
+    }
+    assert sorted(name for name, _ in built.named_buffers()) == [
+        "hamiltonian.holding_cost",
+        "hamiltonian.ordering_cost",
+        "initial_density",
+        "terminal_cost",
+        "volatility",
+    ]
+
+
+def test_state_dict_round_trips_every_tensor() -> None:
+    source = problem(volatility=torch.tensor([0.7], dtype=torch.float64))
+    target = problem(volatility=torch.tensor([0.1], dtype=torch.float64))
+
+    target.load_state_dict(source.state_dict())
+
+    assert sorted(source.state_dict()) == [
+        "demand",
+        "hamiltonian.backlog_cost",
+        "hamiltonian.holding_cost",
+        "hamiltonian.ordering_cost",
+        "initial_density",
+        "terminal_cost",
+        "volatility",
+    ]
+    assert target.volatility.item() == 0.7
+
+
+def test_batch_shape_is_empty_for_one_scenario() -> None:
+    assert problem().batch_shape == torch.Size([])
+
+
+def test_batch_shape_broadcasts_every_tensor_with_the_hamiltonian() -> None:
+    built = problem(
+        hamiltonian=OrderRateHamiltonian(
+            torch.ones(2, 1, dtype=torch.float64), 0.1, 1.0, dtype=torch.float64
+        ),
+        volatility=torch.full((1, 1), 0.5, dtype=torch.float64),
+        initial_density=density().expand(3, 1, 1, GRID.size),
+    )
+
+    assert built.batch_shape == torch.Size([3, 2])
+
+
+def test_works_with_the_linear_quadratic_hamiltonian() -> None:
+    built = problem(
+        hamiltonian=LinearQuadraticHamiltonian(1.0, 0.5, 5.0, dtype=torch.float64)
+    )
+
+    assert built.batch_shape == torch.Size([])
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "message"),
+    [
+        ("hamiltonian", nn.Identity(), "hamiltonian to be a Hamiltonian"),
+        ("grid", TIME_GRID, "grid to be a Grid"),
+        ("time_grid", GRID, "time_grid to be a TimeGrid"),
+        ("initial_density", [0.0, 1.0], "initial_density to be a Tensor"),
+        ("terminal_cost", 0.0, "terminal_cost to be a Tensor or None"),
+        ("demand", "2", "demand to be a Python real number"),
+    ],
+)
+def test_rejects_arguments_of_the_wrong_type(
+    name: str, value: object, message: str
+) -> None:
+    with pytest.raises(TypeError, match=message):
+        problem(**{name: value})
+
+
+def test_rejects_a_python_number_that_is_not_finite() -> None:
+    with pytest.raises(ValueError, match="volatility to be finite"):
+        problem(volatility=math.inf)
+
+
+@pytest.mark.parametrize(
+    ("name", "make"),
+    [
+        ("demand", lambda: torch.ones(3, dtype=torch.float64)),
+        ("volatility", lambda: torch.ones(2, 3, dtype=torch.float64)),
+        (
+            "hamiltonian.ordering_cost",
+            lambda: OrderRateHamiltonian(
+                torch.ones(3, dtype=torch.float64), 0.1, 1.0, dtype=torch.float64
+            ),
+        ),
+    ],
+)
+def test_rejects_more_than_one_node(name: str, make: Callable[[], object]) -> None:
+    argument = name.split(".")[0]
+    with pytest.raises(ValueError, match=rf"{name} of shape \(\*batch, 1\)"):
+        problem(**{argument: make()})
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [(), (GRID.size + 1,), (2, GRID.size), (1, GRID.size, 1)],
+    ids=["scalar", "wrong-size", "two-nodes", "grid-not-last"],
+)
+@pytest.mark.parametrize("name", ["initial_density", "terminal_cost"])
+def test_rejects_functions_that_do_not_live_on_the_grid(
+    name: str, shape: tuple[int, ...]
+) -> None:
+    with pytest.raises(ValueError, match=rf"{name} of shape \(\*batch, 1, 81\)"):
+        problem(**{name: torch.ones(shape, dtype=torch.float64)})
+
+
+def test_rejects_batch_shapes_that_do_not_broadcast() -> None:
+    with pytest.raises(ValueError, match="do not broadcast"):
+        problem(
+            volatility=torch.full((2, 1), 0.5, dtype=torch.float64),
+            initial_density=density().expand(3, 1, GRID.size),
+        )
+
+
+def test_rejects_a_hamiltonian_of_another_dtype() -> None:
+    with pytest.raises(TypeError, match="one dtype"):
+        problem(hamiltonian=hamiltonian(dtype=torch.float32))
+
+
+def test_rejects_an_integer_density() -> None:
+    with pytest.raises(TypeError, match="floating-point"):
+        problem(initial_density=torch.ones(GRID.size, dtype=torch.int64))
+
+
+@pytest.mark.gpu
+def test_rejects_tensors_on_two_devices() -> None:
+    with pytest.raises(ValueError, match="one device"):
+        problem(initial_density=density(device="cuda"))
+
+
+def test_checks_no_value_without_validate(host_sync_counter: HostSyncCounter) -> None:
+    initial_density = density()
+    with host_sync_counter() as syncs:
+        problem(
+            initial_density=-initial_density, volatility=torch.tensor([-1.0]).double()
+        )
+
+    assert syncs == []
+
+
+def test_validation_reads_the_device_once_per_check(
+    host_sync_counter: HostSyncCounter,
+) -> None:
+    with host_sync_counter() as syncs:
+        problem(validate=True)
+
+    # Four tensors checked for their range, then the mass of the density.
+    assert syncs == ["__bool__"] * 5
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"demand": -1.0}, "demand to be finite and nonnegative"),
+        ({"volatility": -0.5}, "volatility to be finite and nonnegative"),
+        (
+            {"volatility": torch.tensor([math.nan], dtype=torch.float64)},
+            "volatility to be finite and nonnegative",
+        ),
+        (
+            {"initial_density": density() - 1e-3},
+            "initial_density to be finite and nonnegative",
+        ),
+        (
+            {"initial_density": torch.full((GRID.size,), math.nan).double()},
+            "initial_density to be finite and nonnegative",
+        ),
+        ({"initial_density": 2.0 * density()}, "mass 1"),
+        (
+            {"terminal_cost": torch.full((GRID.size,), math.inf).double()},
+            r"terminal_cost to be finite\.",
+        ),
+    ],
+    ids=[
+        "negative-demand",
+        "negative-volatility",
+        "nan-volatility",
+        "negative-density",
+        "nan-density",
+        "mass-two",
+        "infinite-terminal-cost",
+    ],
+)
+def test_validation_rejects_values_out_of_range(
+    overrides: dict[str, object], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        problem(validate=True, **overrides)
+
+
+def test_validation_accepts_the_extremes_of_every_range() -> None:
+    problem(validate=True, demand=0.0, volatility=0.0)
+
+
+def test_validation_checks_the_mass_of_every_scenario() -> None:
+    scenarios = torch.stack([density(), 1.01 * density()]).unsqueeze(-2)
+
+    with pytest.raises(ValueError, match="mass 1"):
+        problem(validate=True, initial_density=scenarios)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "accepted", "rejected"),
+    [
+        (torch.float64, 1e-9, 1e-7),
+        (torch.float32, 1e-4, 1e-3),
+        (torch.float16, 1e-2, 1e-1),
+    ],
+)
+def test_the_mass_tolerance_follows_the_precision_of_the_density(
+    dtype: torch.dtype, accepted: float, rejected: float
+) -> None:
+    def build(error: float) -> FiniteHorizonProblem:
+        return FiniteHorizonProblem(
+            hamiltonian=hamiltonian(dtype=dtype),
+            grid=GRID,
+            time_grid=TIME_GRID,
+            demand=2.0,
+            volatility=0.5,
+            initial_density=((1.0 + error) * density()).to(dtype),
+            validate=True,
+        )
+
+    build(accepted)
+    with pytest.raises(ValueError, match="mass 1"):
+        build(rejected)
+
+
+def test_result_is_a_frozen_record() -> None:
+    trajectory = torch.zeros(1, TIME_GRID.size, GRID.size)
+    status = ConvergenceStatus.start(torch.tensor(0.0), tol=1e-8)
+    result = FiniteHorizonResult(
+        value=trajectory, density=trajectory, order_rate=trajectory, status=status
+    )
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        result.value = trajectory  # type: ignore[misc]
+    assert [field.name for field in dataclasses.fields(result)] == [
+        "value",
+        "density",
+        "order_rate",
+        "status",
+    ]

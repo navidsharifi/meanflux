@@ -78,8 +78,12 @@ from abc import ABC, abstractmethod
 import torch
 from torch import nn
 
+from meanflux.core._coefficients import (
+    check_dtype_and_device,
+    check_values,
+    register_coefficient,
+)
 from meanflux.core._kinks import positive_part
-from meanflux.core._validation import finite_float
 from meanflux.core.grid import Grid
 from meanflux.core.precision import working_dtype
 
@@ -313,12 +317,7 @@ class Hamiltonian(nn.Module, ABC):
             TypeError: If `value` is neither a tensor nor a real number.
             ValueError: If a Python number is not finite.
         """
-        if isinstance(value, nn.Parameter):
-            self.register_parameter(name, value)
-            return
-        if not isinstance(value, torch.Tensor):
-            value = torch.tensor(finite_float(value, name), dtype=dtype, device=device)
-        self.register_buffer(name, value)
+        register_coefficient(self, name, value, device=device, dtype=dtype)
 
     def _check_coefficients(
         self,
@@ -336,34 +335,18 @@ class Hamiltonian(nn.Module, ABC):
             ValueError: If they are on different devices, their shapes do
                 not broadcast, or, with `validate`, a value is out of range.
         """
-        names = (*positive, *nonnegative, *finite)
-        tensors = [getattr(self, name) for name in names]
-        dtypes = {tensor.dtype for tensor in tensors}
-        if len(dtypes) != 1 or not tensors[0].dtype.is_floating_point:
-            found = sorted(str(dtype) for dtype in dtypes)
-            raise TypeError(
-                f"Expected real floating-point coefficients of one dtype, got {found}."
-            )
-        devices = {tensor.device for tensor in tensors}
-        if len(devices) != 1:
-            found = sorted(str(device) for device in devices)
-            raise ValueError(f"Expected coefficients on one device, got {found}.")
+        tensors = {
+            name: getattr(self, name) for name in (*positive, *nonnegative, *finite)
+        }
+        check_dtype_and_device(tensors)
         try:
-            torch.broadcast_shapes(*(tensor.shape for tensor in tensors))
+            torch.broadcast_shapes(*(tensor.shape for tensor in tensors.values()))
         except RuntimeError as error:
             raise ValueError(f"Coefficient shapes do not broadcast: {error}") from error
-        if not validate:
-            return
-        for name, tensor in zip(names, tensors, strict=True):
-            upper = tensor < torch.inf
-            if name in positive:
-                valid, word = (tensor > 0) & upper, "positive"
-            elif name in nonnegative:
-                valid, word = (tensor >= 0) & upper, "nonnegative"
-            else:
-                valid, word = (tensor > -torch.inf) & upper, "finite"
-            if not bool(valid.all()):
-                raise ValueError(f"Expected {name} to be finite and {word}.")
+        if validate:
+            check_values(
+                tensors, positive=positive, nonnegative=nonnegative, finite=finite
+            )
 
     def _node(self, name: str) -> torch.Tensor:
         """Return the coefficient `name` with a trailing grid dimension."""
