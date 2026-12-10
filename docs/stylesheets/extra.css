@@ -602,6 +602,11 @@
   background: var(--mf-series-1);
 }
 
+.md-typeset .mf-key--series::before {
+  border-radius: 50%;
+  background: var(--mf-series);
+}
+
 .md-typeset .mf-legend--wide {
   flex-wrap: wrap;
   margin: 0.2rem 0 0.1rem;

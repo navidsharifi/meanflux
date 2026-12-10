@@ -6,15 +6,19 @@ tridiagonal systems solved at once. A second workload with 6400 systems
 exercises the hybrid path, where the batch alone occupies the device. The
 upwind operators run on the same shape, once on their own and once as the
 assembly and solve of a whole implicit step, and so do the quadratures of
-the density. All of them run on the GPU when one is available. The replay of
+the density and the two time steps of the MFG scheme (the HJB step with its
+default Newton iterations, and the Fokker-Planck step). All of them run on
+the GPU when one is available. The replay of
 a solve captured in a CUDA graph is timed on a GPU only.
 """
 
 import pytest
 import torch
 
-from meanflux import Grid
+from meanflux import Grid, OrderRateHamiltonian
 from meanflux.numerics import (
+    fokker_planck_step,
+    hjb_step,
     lower_partial_moment,
     midpoint,
     one_sided_differences,
@@ -127,6 +131,75 @@ def test_lower_partial_moment(guarded_benchmark: GuardedBenchmark) -> None:
     )
 
     assert backlog.shape == (SCENARIOS, NODES)
+
+
+def time_step_workload() -> tuple[torch.Tensor, ...]:
+    """Return a value function, a density, the running cost, demand, diffusion."""
+    generator = torch.Generator().manual_seed(0)
+    points = time_step_grid().points(dtype=torch.float64)
+    value = 0.05 * points.square() + 0.1 * torch.randn(
+        SCENARIOS, NODES, GRID, generator=generator, dtype=torch.float64
+    )
+    density = torch.rand(SCENARIOS, NODES, GRID, generator=generator).double()
+    demand = 2.0 * torch.rand(SCENARIOS, NODES, generator=generator).double()
+    diffusion = torch.full((NODES,), 0.5, dtype=torch.float64)
+    cost = time_step_hamiltonian().running_cost(time_step_grid())
+    tensors = (value, density, cost, demand, diffusion)
+    return tuple(tensor.to(DEVICE) for tensor in tensors)
+
+
+def time_step_grid() -> Grid:
+    return Grid(lower=-20.0, upper=60.0, size=GRID)
+
+
+def time_step_hamiltonian() -> OrderRateHamiltonian:
+    return OrderRateHamiltonian(
+        torch.tensor([1.0, 2.0, 0.5], dtype=torch.float64),
+        torch.tensor([0.1, 0.3, 0.2], dtype=torch.float64),
+        torch.tensor([1.0, 2.0, 4.0], dtype=torch.float64),
+    )
+
+
+def test_hjb_step(guarded_benchmark: GuardedBenchmark) -> None:
+    value_next, _, cost, demand, diffusion = time_step_workload()
+    hamiltonian = time_step_hamiltonian().to(DEVICE)
+    spacing = time_step_grid().spacing
+
+    value = guarded_benchmark(
+        lambda: hjb_step(
+            value_next,
+            cost,
+            hamiltonian=hamiltonian,
+            demand=demand,
+            diffusion=diffusion,
+            step_size=0.01,
+            spacing=spacing,
+        ),
+        host_syncs=0,
+    )
+
+    assert value.shape == (SCENARIOS, NODES, GRID)
+
+
+def test_fokker_planck_step(guarded_benchmark: GuardedBenchmark) -> None:
+    value, density, _, demand, diffusion = time_step_workload()
+    hamiltonian = time_step_hamiltonian().to(DEVICE)
+    spacing = time_step_grid().spacing
+
+    density_next = guarded_benchmark(
+        lambda: fokker_planck_step(
+            density,
+            value,
+            hamiltonian=hamiltonian,
+            demand=demand,
+            diffusion=diffusion,
+            step_size=0.01,
+            spacing=spacing,
+        ),
+        host_syncs=0,
+    )
+
+    assert density_next.shape == (SCENARIOS, NODES, GRID)
 
 
 @pytest.mark.gpu

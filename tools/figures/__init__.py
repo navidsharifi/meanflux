@@ -27,6 +27,7 @@ from tools.figures import (
     network,
     operators,
     quadrature,
+    time_steps,
     tridiagonal,
 )
 
@@ -41,6 +42,7 @@ FIGURES: dict[str, Callable[[], dict[str, Any]]] = {
     "network": network.figure,
     "operators": operators.figure,
     "quadrature": quadrature.figure,
+    "time_steps": time_steps.figure,
     "tridiagonal": tridiagonal.figure,
 }
 """Every figure of the site, by name, with the function that computes its data."""
