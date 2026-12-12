@@ -15,7 +15,8 @@ Lasry and Lions (2007)
 
 $$
 \begin{aligned}
--\partial_t u - \nu \, \partial_{xx} u + H(x, \partial_x u) &= 0 ,
+-\partial_t u - \nu \, \partial_{xx} u + H(x, \partial_x u)
+&= f\big(x, m(t)\big) ,
 & u(T, x) &= g(x) , \\
 \partial_t m - \nu \, \partial_{xx} m
 - \partial_x \big( m \, \partial_p H(x, \partial_x u) \big) &= 0 ,
@@ -23,12 +24,13 @@ $$
 \end{aligned}
 $$
 
-with the terminal cost $g$ and the initial density $m^0$. The
-Hamilton-Jacobi-Bellman equation runs backward in time and the
+with the terminal cost $g$, the initial density $m^0$ and the coupling
+cost $f$ of `meanflux.core.CouplingCost`, zero when the problem has none.
+The Hamilton-Jacobi-Bellman equation runs backward in time and the
 Fokker-Planck equation forward, under the optimal drift
-$-\partial_p H$. For one node without a congestion term, $H$ does not
-involve $m$, and the density enters the Hamiltonian through the couplings
-between the tiers of a network.
+$-\partial_p H$. The coupling cost is the only way the density of one node
+enters its own problem. Without it the two equations decouple, and in a
+network the density also acts through the couplings between the tiers.
 
 `FiniteHorizonProblem` holds the data of the system and
 `FiniteHorizonResult` the discrete solution that a solver returns. The
@@ -64,6 +66,7 @@ from meanflux.core._coefficients import (
     register_coefficient,
 )
 from meanflux.core.convergence import ConvergenceStatus
+from meanflux.core.coupling_cost_base import CouplingCost
 from meanflux.core.grid import Grid, TimeGrid
 from meanflux.core.hamiltonian_base import Hamiltonian
 from meanflux.core.precision import working_dtype
@@ -76,14 +79,15 @@ _NUM_NODES = 1
 class FiniteHorizonProblem(nn.Module):
     r"""Mean field game of one node on the time interval $[0, T]$.
 
-    The data of the system in the module description. The Hamiltonian is a
-    submodule and the grids are plain attributes. The demand, the
+    The data of the system in the module description. The Hamiltonian and
+    the coupling cost are submodules and the grids are plain attributes. The demand, the
     volatility, the initial density and the terminal cost are registered as
     given, as a parameter when they are an `nn.Parameter` and as a buffer
     otherwise. A demand or a volatility given as a Python number becomes a
     tensor of the dtype and on the device of `initial_density`. All tensors
     of the problem, those of the Hamiltonian included, must share one
-    floating-point dtype and one device, which are those of a solve.
+    floating-point dtype and one device, which are those of a solve. The
+    coupling cost is included.
 
     The always-on checks read metadata only. With `validate=True` the
     values are checked as well, which synchronises the device with the
@@ -103,6 +107,9 @@ class FiniteHorizonProblem(nn.Module):
             step conserves.
         terminal_cost: Terminal cost $g$ at the grid points, of the shape
             of `initial_density`. Defaults to zero.
+        coupling_cost: Coupling cost $f(x, m)$ of the firm and the density
+            of its peers, with coefficients of shape `(*batch, 1)` or
+            scalars. Defaults to `None`, no coupling.
         validate: Check that the demand and the volatility are finite and
             nonnegative, that the initial density is finite, nonnegative and
             of mass one within the square root of the machine epsilon of its
@@ -146,6 +153,7 @@ class FiniteHorizonProblem(nn.Module):
     volatility: torch.Tensor
     initial_density: torch.Tensor
     terminal_cost: torch.Tensor
+    coupling_cost: CouplingCost | None
 
     def __init__(
         self,
@@ -157,6 +165,7 @@ class FiniteHorizonProblem(nn.Module):
         volatility: torch.Tensor | float,
         initial_density: torch.Tensor,
         terminal_cost: torch.Tensor | None = None,
+        coupling_cost: CouplingCost | None = None,
         validate: bool = False,
     ) -> None:
         """Register the data of the problem and check it."""
@@ -181,7 +190,13 @@ class FiniteHorizonProblem(nn.Module):
                 "Expected terminal_cost to be a Tensor or None, "
                 f"got {type(terminal_cost).__name__}."
             )
+        if coupling_cost is not None and not isinstance(coupling_cost, CouplingCost):
+            raise TypeError(
+                "Expected coupling_cost to be a CouplingCost or None, "
+                f"got {type(coupling_cost).__name__}."
+            )
         self.hamiltonian = hamiltonian
+        self.coupling_cost = coupling_cost
         self.grid = grid
         self.time_grid = time_grid
         for name, coefficient in (
@@ -216,12 +231,13 @@ class FiniteHorizonProblem(nn.Module):
         return f"grid={self.grid!r}, time_grid={self.time_grid!r}"
 
     def _per_node(self) -> dict[str, torch.Tensor]:
-        """Return the coefficients per node, those of the Hamiltonian included."""
+        """Return the coefficients per node, those of the submodules included."""
         tensors = {"demand": self.demand, "volatility": self.volatility}
-        for name, tensor in itertools.chain(
-            self.hamiltonian.named_parameters(), self.hamiltonian.named_buffers()
-        ):
-            tensors[f"hamiltonian.{name}"] = tensor
+        for prefix, module in self.named_children():
+            for name, tensor in itertools.chain(
+                module.named_parameters(), module.named_buffers()
+            ):
+                tensors[f"{prefix}.{name}"] = tensor
         return tensors
 
     def _on_grid(self) -> dict[str, torch.Tensor]:

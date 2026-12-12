@@ -13,6 +13,7 @@ from meanflux import (
     FiniteHorizonResult,
     Grid,
     LinearQuadraticHamiltonian,
+    MeanTargetCouplingCost,
     OrderRateHamiltonian,
     TimeGrid,
 )
@@ -60,6 +61,42 @@ def test_holds_the_hamiltonian_as_a_submodule_and_the_grids_as_attributes() -> N
     assert built.time_grid is TIME_GRID
     assert "grid=Grid(lower=-10.0, upper=30.0, size=81)" in repr(built)
     assert "time_grid=TimeGrid(horizon=2.0, steps=20)" in repr(built)
+
+
+def test_coupling_cost_defaults_to_none() -> None:
+    assert problem().coupling_cost is None
+
+
+def test_holds_the_coupling_cost_as_a_submodule() -> None:
+    coupling_cost = MeanTargetCouplingCost(2.0, 0.5, dtype=torch.float64)
+
+    built = problem(coupling_cost=coupling_cost)
+
+    assert dict(built.named_children()) == {
+        "hamiltonian": built.hamiltonian,
+        "coupling_cost": coupling_cost,
+    }
+    assert sorted(name for name, _ in built.named_buffers()) == [
+        "coupling_cost.deviation_cost",
+        "coupling_cost.mean_weight",
+        "demand",
+        "hamiltonian.backlog_cost",
+        "hamiltonian.holding_cost",
+        "hamiltonian.ordering_cost",
+        "initial_density",
+        "terminal_cost",
+        "volatility",
+    ]
+
+
+def test_to_moves_the_coupling_cost_with_the_problem() -> None:
+    built = problem(
+        coupling_cost=MeanTargetCouplingCost(2.0, 0.5, dtype=torch.float64)
+    ).to(torch.float32)
+
+    assert built.coupling_cost is not None
+    assert built.coupling_cost.deviation_cost.dtype == torch.float32
+    assert built.demand.dtype == torch.float32
 
 
 def test_python_numbers_take_the_dtype_and_device_of_the_density(
@@ -154,6 +191,16 @@ def test_batch_shape_broadcasts_every_tensor_with_the_hamiltonian() -> None:
     assert built.batch_shape == torch.Size([3, 2])
 
 
+def test_batch_shape_includes_the_coupling_cost() -> None:
+    built = problem(
+        coupling_cost=MeanTargetCouplingCost(
+            torch.ones(4, 1, dtype=torch.float64), 0.5, dtype=torch.float64
+        )
+    )
+
+    assert built.batch_shape == torch.Size([4])
+
+
 def test_works_with_the_linear_quadratic_hamiltonian() -> None:
     built = problem(
         hamiltonian=LinearQuadraticHamiltonian(1.0, 0.5, 5.0, dtype=torch.float64)
@@ -170,6 +217,7 @@ def test_works_with_the_linear_quadratic_hamiltonian() -> None:
         ("time_grid", GRID, "time_grid to be a TimeGrid"),
         ("initial_density", [0.0, 1.0], "initial_density to be a Tensor"),
         ("terminal_cost", 0.0, "terminal_cost to be a Tensor or None"),
+        ("coupling_cost", nn.Identity(), "coupling_cost to be a CouplingCost or None"),
         ("demand", "2", "demand to be a Python real number"),
     ],
 )
@@ -194,6 +242,12 @@ def test_rejects_a_python_number_that_is_not_finite() -> None:
             "hamiltonian.ordering_cost",
             lambda: OrderRateHamiltonian(
                 torch.ones(3, dtype=torch.float64), 0.1, 1.0, dtype=torch.float64
+            ),
+        ),
+        (
+            "coupling_cost.mean_weight",
+            lambda: MeanTargetCouplingCost(
+                1.0, torch.ones(2, dtype=torch.float64), dtype=torch.float64
             ),
         ),
     ],
@@ -228,6 +282,11 @@ def test_rejects_batch_shapes_that_do_not_broadcast() -> None:
 def test_rejects_a_hamiltonian_of_another_dtype() -> None:
     with pytest.raises(TypeError, match="one dtype"):
         problem(hamiltonian=hamiltonian(dtype=torch.float32))
+
+
+def test_rejects_a_coupling_cost_of_another_dtype() -> None:
+    with pytest.raises(TypeError, match="one dtype"):
+        problem(coupling_cost=MeanTargetCouplingCost(2.0, 0.5, dtype=torch.float32))
 
 
 def test_rejects_an_integer_density() -> None:

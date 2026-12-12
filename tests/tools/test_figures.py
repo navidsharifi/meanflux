@@ -17,6 +17,7 @@ from tests.oracles import looped_customer_sum, node_levels
 from tools.figures import (
     FIGURES,
     benchmarks,
+    coupling,
     hamiltonians,
     network,
     operators,
@@ -259,6 +260,32 @@ def test_netted_drifts_never_exceed_the_rates_of_a_split() -> None:
     ):
         assert up * down == 0.0
         assert up + down <= orders + 1.0 + 1e-12
+
+
+def test_coupling_figure_holds_one_equilibrium_per_weight() -> None:
+    data = coupling.figure()
+
+    assert [run["mean_weight"] for run in data["runs"]] == [-1.0, 0.0, 0.5, 1.0]
+    assert data["times"][0] == 0.0
+    assert data["times"][-1] == pytest.approx(4.0)
+    for run in data["runs"]:
+        assert len(run["mean"]) == len(run["deviation"]) == len(data["times"])
+        assert run["mean"][0] == data["game"]["initial_mean"]
+        assert run["deviation"][0] == pytest.approx(0.7)
+        assert run["monotone"] == (run["mean_weight"] <= 0.0)
+
+
+def test_coupling_figure_means_rise_with_the_weight_toward_their_limits() -> None:
+    runs = coupling.figure()["runs"]
+
+    middle = [run["mean"][40] for run in runs]
+    assert middle == sorted(middle)
+    stationary = [run["stationary_mean"] for run in runs]
+    assert stationary == pytest.approx([0.4, 2.0 / 3.0, 1.0, 2.0], abs=1e-4)
+    # The mean at t = 2 lies below its limit and above the start.
+    assert all(
+        0.0 < mean < limit for mean, limit in zip(middle, stationary, strict=True)
+    )
 
 
 def test_newton_residual_falls_quadratically_to_rounding() -> None:

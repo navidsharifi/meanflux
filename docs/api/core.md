@@ -43,11 +43,23 @@ averages of the running cost that the schemes use.
       members:
         - Hamiltonian
 
+## Coupling cost
+
+`CouplingCost` is the abstract base of the coupling costs of
+[`meanflux.coupling`](coupling.md). A subclass gives the formula of
+$f(x, m)$ on the cells of the grid, and the base class checks the density
+and handles the dtypes, as `Hamiltonian` does for the running cost.
+
+::: meanflux.core.coupling_cost_base
+    options:
+      members:
+        - CouplingCost
+
 ## Finite-horizon problem
 
 `FiniteHorizonProblem` holds the data of the mean field game of one node:
-the Hamiltonian, the grids, the demand, the volatility, the initial density
-and the terminal cost. It is a `torch.nn.Module`, so `problem.to(device)`
+the Hamiltonian, the grids, the demand, the volatility, the initial density,
+the terminal cost and an optional coupling cost. It is a `torch.nn.Module`, so `problem.to(device)`
 moves all of it and `problem.parameters()` lists the coefficients passed as
 `nn.Parameter`. A solver returns a `FiniteHorizonResult`, the value
 function, the density and the order rate at every time point.

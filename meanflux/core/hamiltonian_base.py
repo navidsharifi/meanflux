@@ -72,20 +72,19 @@ References:
     Computation*, 34(149), 45-75.
 """
 
-import functools
 from abc import ABC, abstractmethod
 
 import torch
 from torch import nn
 
 from meanflux.core._coefficients import (
-    check_dtype_and_device,
-    check_values,
+    check_coefficients,
+    coefficient_device,
+    coefficient_dtypes,
     register_coefficient,
 )
 from meanflux.core._kinks import positive_part
 from meanflux.core.grid import Grid
-from meanflux.core.precision import working_dtype
 
 __all__ = ["Hamiltonian"]
 
@@ -335,43 +334,26 @@ class Hamiltonian(nn.Module, ABC):
             ValueError: If they are on different devices, their shapes do
                 not broadcast, or, with `validate`, a value is out of range.
         """
-        tensors = {
-            name: getattr(self, name) for name in (*positive, *nonnegative, *finite)
-        }
-        check_dtype_and_device(tensors)
-        try:
-            torch.broadcast_shapes(*(tensor.shape for tensor in tensors.values()))
-        except RuntimeError as error:
-            raise ValueError(f"Coefficient shapes do not broadcast: {error}") from error
-        if validate:
-            check_values(
-                tensors, positive=positive, nonnegative=nonnegative, finite=finite
-            )
+        check_coefficients(
+            self,
+            positive=positive,
+            nonnegative=nonnegative,
+            finite=finite,
+            validate=validate,
+        )
 
     def _node(self, name: str) -> torch.Tensor:
         """Return the coefficient `name` with a trailing grid dimension."""
         coefficient: torch.Tensor = getattr(self, name)
         return coefficient.unsqueeze(-1)
 
-    def _coefficients(self) -> list[torch.Tensor]:
-        """Return the parameters and buffers of this module, in order."""
-        return [
-            *self.parameters(recurse=False),
-            *self.buffers(recurse=False),
-        ]
-
     def _device(self) -> torch.device:
         """Return the device of the coefficients."""
-        return self._coefficients()[0].device
+        return coefficient_device(self)
 
     def _dtypes(self, *inputs: torch.Tensor | float) -> tuple[torch.dtype, torch.dtype]:
         """Return the working dtype and the result dtype of a computation."""
-        tensors = [
-            *(value for value in inputs if isinstance(value, torch.Tensor)),
-            *self._coefficients(),
-        ]
-        result = functools.reduce(torch.promote_types, (t.dtype for t in tensors))
-        return working_dtype(*tensors), result
+        return coefficient_dtypes(self, *inputs)
 
     def _node_inputs(
         self, *values: torch.Tensor | float, work: torch.dtype

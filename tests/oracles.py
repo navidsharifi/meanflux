@@ -7,6 +7,7 @@ same quantity.
 
 import math
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from fractions import Fraction
 
 import torch
@@ -202,6 +203,203 @@ def gaussian_density(
     centred = (points.to(torch.float64) - mean) / deviation
     density = torch.exp(-0.5 * centred * centred)
     return (density / (spacing * density.sum())).to(points.dtype)
+
+
+@dataclass(frozen=True)
+class LinearQuadraticEquilibrium:
+    r"""Gaussian equilibrium of the mean-target linear-quadratic game.
+
+    The value function is $u(t, x) = \tfrac12 P(t) x^2 + s(t) x + r(t)$ and
+    the density at time $t$ is the normal law of mean $\bar m(t)$ and
+    variance $\Sigma(t)$. Each attribute holds the values at the time points
+    $t_n = n T / N_t$, shape `(Nt + 1,)`, in float64.
+    """
+
+    curvature: torch.Tensor
+    slope: torch.Tensor
+    offset: torch.Tensor
+    mean: torch.Tensor
+    variance: torch.Tensor
+
+    def value(self, points: torch.Tensor) -> torch.Tensor:
+        """Return $u(t_n, x_i)$, shape `(Nt + 1, n)`."""
+        x = points.to(torch.float64)
+        return (
+            0.5 * self.curvature[:, None] * x * x
+            + self.slope[:, None] * x
+            + self.offset[:, None]
+        )
+
+    def density(self, points: torch.Tensor) -> torch.Tensor:
+        """Return the normal density at $(t_n, x_i)$, shape `(Nt + 1, n)`."""
+        x = points.to(torch.float64)
+        variance = self.variance[:, None]
+        centred = x - self.mean[:, None]
+        return torch.exp(-0.5 * centred * centred / variance) / torch.sqrt(
+            2.0 * math.pi * variance
+        )
+
+
+def linear_quadratic_equilibrium(
+    *,
+    horizon: float,
+    steps: int,
+    ordering_cost: float,
+    deviation_cost: float,
+    target: float,
+    coupling_deviation_cost: float,
+    mean_weight: float,
+    demand: float,
+    volatility: float,
+    initial_mean: float,
+    initial_variance: float,
+    terminal_curvature: float = 0.0,
+    terminal_slope: float = 0.0,
+    substeps: int = 100,
+) -> LinearQuadraticEquilibrium:
+    r"""Solve the mean-target linear-quadratic game on the whole line.
+
+    The firm controls $dX = (q - D) dt + \sigma dW$ and pays
+    $\tfrac{c}{2} q^2 + \tfrac{h}{2} (x - \bar x)^2
+    + \tfrac{\kappa}{2} (x - \theta \bar m)^2$ per unit of time, and
+    $\tfrac{a}{2} x^2 + b x$ at the horizon $T$. The quadratic ansatz turns
+    the HJB equation into
+
+    $$
+    P' = P^2 / c - (h + \kappa) , \qquad
+    s' = D P + P s / c + h \bar x + \kappa \theta \bar m , \qquad
+    r' = -\nu P + D s + \frac{s^2}{2c} - \frac{h \bar x^2}{2}
+        - \frac{\kappa \theta^2 \bar m^2}{2} ,
+    $$
+
+    with $P(T) = a$, $s(T) = b$, $r(T) = 0$ and $\nu = \sigma^2 / 2$. Under
+    the optimal drift $-(P x + s) / c - D$ the mean and the variance of a
+    Gaussian density follow
+
+    $$
+    \bar m' = -(P \bar m + s) / c - D , \qquad
+    \Sigma' = -2 P \Sigma / c + \sigma^2 ,
+    $$
+
+    from $\bar m(0)$ and $\Sigma(0)$. The pair $(\bar m, s)$ solves a linear
+    two-point boundary value problem. Its decoupling field
+    $s = (Q - P) \bar m + \eta$ gives a second Riccati equation
+    $Q' = Q^2 / c - (h + \kappa - \kappa \theta)$ with $Q(T) = a$, and
+    $\eta' = Q \eta / c + D Q + h \bar x$ with $\eta(T) = b$, so that
+    $\bar m' = -(Q \bar m + \eta) / c - D$. $P$ and $Q$ have the closed form
+    of a Riccati equation with constant coefficients. $\eta$ is integrated
+    backward and $\bar m$, $\Sigma$ and $r$ forward, each in its stable
+    direction, by the classical Runge-Kutta method with `substeps` steps
+    per time step, in Python floats. The equilibrium exists and is unique
+    when $h + \kappa (1 - \theta) > 0$.
+
+    Args:
+        horizon: Horizon $T > 0$.
+        steps: Number of time steps $N_t$ of the returned values.
+        ordering_cost: Cost $c > 0$ of ordering.
+        deviation_cost: Cost $h \ge 0$ of the Hamiltonian's deviation.
+        target: Target $\bar x$ of the Hamiltonian.
+        coupling_deviation_cost: Cost $\kappa \ge 0$ of the coupling, with
+            $h + \kappa > 0$.
+        mean_weight: Weight $\theta$ of the mean in the coupling target,
+            with $h + \kappa (1 - \theta) > 0$.
+        demand: Demand rate $D$.
+        volatility: Volatility $\sigma$.
+        initial_mean: Mean $\bar m(0)$.
+        initial_variance: Variance $\Sigma(0) > 0$.
+        terminal_curvature: Curvature $a \ge 0$ of the terminal cost.
+        terminal_slope: Slope $b$ of the terminal cost.
+        substeps: Runge-Kutta steps per time step.
+
+    Returns:
+        The curvature $P$, slope $s$, offset $r$, mean and variance at the
+        time points.
+    """
+    c, h, kappa = ordering_cost, deviation_cost, coupling_deviation_cost
+
+    def riccati(rate: float) -> Callable[[float], float]:
+        r"""Return the solution of $y' = y^2 / c - \alpha$ with $y(T) = a$."""
+        beta = math.sqrt(rate * c)
+
+        def solution(t: float) -> float:
+            tangent = math.tanh(beta * (horizon - t) / c)
+            return (
+                beta
+                * (terminal_curvature + beta * tangent)
+                / (beta + terminal_curvature * tangent)
+            )
+
+        return solution
+
+    curvature = riccati(h + kappa)
+    closed_loop = riccati(h + kappa - kappa * mean_weight)
+    count = steps * substeps
+    dt = horizon / count
+
+    def runge_kutta(
+        rates: Callable[[int, list[float]], list[float]],
+        state: list[float],
+        index: int,
+        step: float,
+        direction: int,
+    ) -> list[float]:
+        """Take one step from the half-step point `index`, two half-steps on."""
+
+        def shifted(slopes: list[float], scale: float) -> list[float]:
+            return [y + scale * k for y, k in zip(state, slopes, strict=True)]
+
+        k1 = rates(index, state)
+        k2 = rates(index + direction, shifted(k1, step / 2))
+        k3 = rates(index + direction, shifted(k2, step / 2))
+        k4 = rates(index + 2 * direction, shifted(k3, step))
+        return [
+            y + step / 6 * (a + 2 * b + 2 * e + f)
+            for y, a, b, e, f in zip(state, k1, k2, k3, k4, strict=True)
+        ]
+
+    # eta at every half step, j * dt / 2 for j = 0 ... 2 count, backward.
+    def offset_rates(index: int, state: list[float]) -> list[float]:
+        q = closed_loop(index * dt / 2)
+        return [q * state[0] / c + demand * q + h * target]
+
+    eta = [0.0] * (2 * count + 1)
+    eta[-1] = terminal_slope
+    for index in range(2 * count, 0, -1):
+        eta[index - 1] = runge_kutta(offset_rates, [eta[index]], index, -dt / 2, -1)[0]
+
+    def slope(index: int, mean: float) -> float:
+        t = index * dt / 2
+        return (closed_loop(t) - curvature(t)) * mean + eta[index]
+
+    def forward_rates(index: int, state: list[float]) -> list[float]:
+        mean, variance, _ = state
+        t = index * dt / 2
+        p, q, s_value = curvature(t), closed_loop(t), slope(index, mean)
+        return [
+            -(q * mean + eta[index]) / c - demand,
+            -2.0 * p * variance / c + volatility * volatility,
+            -0.5 * volatility * volatility * p
+            + demand * s_value
+            + s_value * s_value / (2.0 * c)
+            - 0.5 * h * target * target
+            - 0.5 * kappa * mean_weight * mean_weight * mean * mean,
+        ]
+
+    state = [initial_mean, initial_variance, 0.0]
+    recorded = [[*state, slope(0, initial_mean)]]
+    for step in range(count):
+        state = runge_kutta(forward_rates, state, 2 * step, dt, 1)
+        if (step + 1) % substeps == 0:
+            recorded.append([*state, slope(2 * step + 2, state[0])])
+    values = torch.tensor(recorded, dtype=torch.float64)
+    times = torch.linspace(0.0, horizon, steps + 1, dtype=torch.float64).tolist()
+    return LinearQuadraticEquilibrium(
+        curvature=torch.tensor([curvature(t) for t in times], dtype=torch.float64),
+        slope=values[:, 3],
+        offset=values[:, 2] - values[-1, 2],
+        mean=values[:, 0],
+        variance=values[:, 1],
+    )
 
 
 def tridiagonal_system(
