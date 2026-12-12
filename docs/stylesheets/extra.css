@@ -602,6 +602,11 @@
   background: var(--mf-series-1);
 }
 
+.md-typeset .mf-key--band::before {
+  background: var(--md-primary-fg-color);
+  opacity: 0.25;
+}
+
 .md-typeset .mf-key--series::before {
   border-radius: 50%;
   background: var(--mf-series);

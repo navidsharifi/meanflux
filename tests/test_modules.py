@@ -26,8 +26,8 @@ import inspect
 import itertools
 import pkgutil
 import typing
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 
 import pytest
 import torch
@@ -38,6 +38,7 @@ from meanflux import (
     FiniteHorizonProblem,
     Grid,
     LinearQuadraticHamiltonian,
+    MeanTargetCouplingCost,
     OrderRateHamiltonian,
     SupplyNetwork,
     TimeGrid,
@@ -52,11 +53,13 @@ class ModuleInput:
         constructor: Builds the instance on the device it was created for.
         forward_input: Positional arguments of `forward`, or `None` for a
             module without `forward`.
+        forward_kwargs: Keyword arguments of `forward`.
         desc: Short description, used in the test id.
     """
 
     constructor: Callable[[], nn.Module]
     forward_input: tuple[object, ...] | None = None
+    forward_kwargs: Mapping[str, object] = field(default_factory=dict)
     desc: str = ""
 
 
@@ -132,6 +135,30 @@ def module_inputs_linear_quadratic_hamiltonian(
     ]
 
 
+def module_inputs_mean_target_coupling_cost(
+    device: torch.device,
+) -> list[ModuleInput]:
+    grid = Grid(lower=-2.0, upper=2.0, size=9)
+    density = torch.full((3, 9), 0.25, device=device)
+    return [
+        ModuleInput(
+            lambda: MeanTargetCouplingCost(2.0, 0.5, device=device),
+            forward_input=(density,),
+            forward_kwargs={"grid": grid},
+            desc="scalars",
+        ),
+        ModuleInput(
+            lambda: MeanTargetCouplingCost(
+                nn.Parameter(torch.ones(3, device=device)),
+                nn.Parameter(torch.full((3,), 0.5, device=device)),
+            ),
+            forward_input=(density,),
+            forward_kwargs={"grid": grid},
+            desc="parameters",
+        ),
+    ]
+
+
 def module_inputs_finite_horizon_problem(device: torch.device) -> list[ModuleInput]:
     grid = Grid(lower=-2.0, upper=2.0, size=9)
     density = torch.full((9,), 0.25, device=device)
@@ -168,6 +195,17 @@ def module_inputs_finite_horizon_problem(device: torch.device) -> list[ModuleInp
             ),
             desc="parameters",
         ),
+        ModuleInput(
+            lambda: build(
+                LinearQuadraticHamiltonian(1.0, 0.5, 0.0, device=device),
+                demand=2.0,
+                volatility=0.5,
+                coupling_cost=MeanTargetCouplingCost(
+                    nn.Parameter(torch.ones(1, device=device)), 0.5, device=device
+                ),
+            ),
+            desc="coupling",
+        ),
     ]
 
 
@@ -178,6 +216,10 @@ module_db: list[ModuleInfo] = [
     ModuleInfo(
         LinearQuadraticHamiltonian,
         module_inputs_func=module_inputs_linear_quadratic_hamiltonian,
+    ),
+    ModuleInfo(
+        MeanTargetCouplingCost,
+        module_inputs_func=module_inputs_mean_target_coupling_cost,
     ),
     ModuleInfo(
         OrderRateHamiltonian, module_inputs_func=module_inputs_order_rate_hamiltonian
@@ -288,10 +330,14 @@ def _state(module: nn.Module) -> dict[str, tuple[int, int]]:
     return state
 
 
-def state_changes(module: nn.Module, forward_input: tuple[object, ...]) -> list[str]:
+def state_changes(
+    module: nn.Module,
+    forward_input: tuple[object, ...],
+    forward_kwargs: Mapping[str, object] | None = None,
+) -> list[str]:
     """Call the module and return what its call added, replaced or wrote."""
     before = _state(module)
-    module(*forward_input)
+    module(*forward_input, **(forward_kwargs or {}))
     after = _state(module)
     return sorted(
         key for key in before.keys() | after.keys() if before.get(key) != after.get(key)
@@ -341,7 +387,10 @@ def test_forward_writes_no_state(
     if module_input.forward_input is None:
         assert type(module).forward is nn.Module.forward
         return
-    assert state_changes(module, module_input.forward_input) == []
+    assert (
+        state_changes(module, module_input.forward_input, module_input.forward_kwargs)
+        == []
+    )
 
 
 @pytest.mark.parametrize(("info", "index"), _cases())

@@ -114,6 +114,16 @@ Every figure on this site is drawn in the browser from data that
 
     [:octicons-arrow-right-24: `meanflux.hamiltonians`](api/hamiltonians.md)
 
+-   :lucide-users:{ .lg .middle } __Coupling costs__
+
+    ---
+
+    `MeanTargetCouplingCost` makes each firm track a multiple of the mean
+    inventory of its peers. With `LinearQuadraticHamiltonian` the
+    equilibrium has a Gaussian closed form, the exact test of the solvers.
+
+    [:octicons-arrow-right-24: `meanflux.coupling`](api/coupling.md)
+
 -   :lucide-arrow-left-right:{ .lg .middle } __Upwind operators__
 
     ---

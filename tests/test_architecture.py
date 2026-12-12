@@ -28,7 +28,12 @@ DEEPER_AREAS = {("solvers", "neural")}
 
 # Subpackages of MeanFlux that a subpackage may import. A subpackage that is
 # not listed may import every one of them (D53, D107).
-LAYERS = {"core": set(), "numerics": {"core"}, "hamiltonians": {"core"}}
+LAYERS = {
+    "core": set(),
+    "numerics": {"core"},
+    "hamiltonians": {"core"},
+    "coupling": {"core", "numerics"},
+}
 
 # Imported lazily at the call site, or never imported by the package at all.
 OPTIONAL_MODULES = ("optora", "scipy", "matplotlib", "hypothesis", "pytest")

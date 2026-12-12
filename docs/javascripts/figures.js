@@ -1138,6 +1138,87 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* Coupling: Gaussian equilibrium of the mean-target game.             */
+  /* ------------------------------------------------------------------ */
+
+  function renderCoupling(container, data) {
+    const bar = html("div", { class: "mf-toolbar" }, container);
+    html("span", { class: "mf-toolbar__label" }, bar, "Weight θ");
+    const group = html("div", { class: "mf-segmented", role: "group", "aria-label": "Weight of the mean" }, bar);
+    const choices = data.runs.map((run, index) => button(group, String(run.mean_weight), () => select(index), index === 2));
+    const legend = html("div", { class: "mf-legend mf-legend--wide" }, container);
+    html("span", { class: "mf-key mf-key--scheme" }, legend, "mean of the chosen θ");
+    html("span", { class: "mf-key mf-key--exact" }, legend, "stationary mean");
+    html("span", { class: "mf-key mf-key--band" }, legend, "± 2 standard deviations");
+    const stage = html("div", { class: "mf-stage" }, container);
+    const facts = html("div", { class: "mf-facts" }, container);
+    const tip = tooltip(container);
+    const width = Math.round(Math.max(380, Math.min(680, container.clientWidth)));
+    const height = 300;
+    const [left, right, top, bottom] = [40, 14, 14, 40];
+    const ts = data.times;
+    const values = data.runs.flatMap((run) => run.mean.flatMap((mean, index) => [mean - 2 * run.deviation[index], mean + 2 * run.deviation[index]]));
+    const [low, high] = [Math.min(...values), Math.max(...values)];
+    const x = (t) => left + ((width - left - right) * (t - ts[0])) / (ts[ts.length - 1] - ts[0]);
+    const y = (value) => height - bottom - ((height - top - bottom) * (value - low)) / (high - low);
+    const path = (ys) => ts.map((t, index) => `${index ? "L" : "M"}${x(t).toFixed(1)},${y(ys[index]).toFixed(1)}`).join("");
+    let chosen = 2;
+
+    function draw() {
+      const run = data.runs[chosen];
+      const figure = svg("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": `Mean inventory of the equilibrium over time for weight ${run.mean_weight}, with a band of two standard deviations`, class: "mf-svg" });
+      for (let tick = Math.ceil(low); tick <= high; tick += 1) {
+        svg("line", { x1: left, x2: width - right, y1: y(tick), y2: y(tick), class: "mf-grid" }, figure);
+        const label = svg("text", { x: left - 6, y: y(tick), class: "mf-axis-label", "text-anchor": "end", dy: "0.35em" }, figure);
+        label.textContent = String(tick);
+      }
+      for (let tick = Math.ceil(ts[0]); tick <= ts[ts.length - 1]; tick += 1) {
+        const label = svg("text", { x: x(tick), y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, figure);
+        label.textContent = String(tick);
+      }
+      const axis = svg("text", { x: (left + width - right) / 2, y: height - 4, class: "mf-axis-label", "text-anchor": "middle" }, figure);
+      axis.textContent = "time t";
+      const upper = run.mean.map((mean, index) => mean + 2 * run.deviation[index]);
+      const lower = run.mean.map((mean, index) => mean - 2 * run.deviation[index]);
+      svg("path", { d: `${path(upper)}${[...ts].reverse().map((t, index) => `L${x(t).toFixed(1)},${y(lower[ts.length - 1 - index]).toFixed(1)}`).join("")}Z`, class: "mf-area" }, figure);
+      data.runs.forEach((other, index) => {
+        if (index !== chosen) svg("path", { d: path(other.mean), class: "mf-line", style: "opacity: 0.25" }, figure);
+      });
+      svg("line", { x1: left, x2: width - right, y1: y(run.stationary_mean), y2: y(run.stationary_mean), class: "mf-line mf-line--exact" }, figure);
+      svg("path", { d: path(run.mean), class: "mf-line mf-line--scheme" }, figure);
+      const guide = svg("line", { y1: top, y2: height - bottom, class: "mf-guide", visibility: "hidden" }, figure);
+      figure.addEventListener("pointermove", (event) => {
+        const box = figure.getBoundingClientRect();
+        const t = ts[0] + ((((event.clientX - box.left) / box.width) * width - left) / (width - left - right)) * (ts[ts.length - 1] - ts[0]);
+        const index = nearestIndex(ts[0], ts[ts.length - 1], ts.length, t);
+        guide.setAttribute("x1", x(ts[index]));
+        guide.setAttribute("x2", x(ts[index]));
+        guide.setAttribute("visibility", "visible");
+        tip.show([`t = ${format(ts[index], 2)}`, ...data.runs.map((item) => `θ = ${item.mean_weight}: mean ${format(item.mean[index], 3)}, sd ${format(item.deviation[index], 3)}`)], event.clientX, event.clientY);
+      });
+      figure.addEventListener("pointerleave", () => {
+        guide.setAttribute("visibility", "hidden");
+        tip.hide();
+      });
+      stage.replaceChildren(figure);
+      facts.replaceChildren(
+        ...[
+          `θ = ${run.mean_weight}: stationary mean ${format(run.stationary_mean, 3)}`,
+          run.monotone ? "κθ ≤ 0, monotone coupling" : "κθ > 0, firms herd to the mean",
+        ].map((text) => html("span", {}, null, text))
+      );
+    }
+
+    function select(index) {
+      chosen = index;
+      press(choices, chosen);
+      draw();
+    }
+
+    select(2);
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Time steps: Newton's method inside one implicit HJB step.           */
   /* ------------------------------------------------------------------ */
 
@@ -1278,6 +1359,7 @@
     "benchmarks-summary": renderBenchmarkSummary,
     "benchmarks-systems": (container, data) => scalingChart(container, data, "systems"),
     "benchmarks-tiles": renderBenchmarkTiles,
+    coupling: renderCoupling,
     hamiltonians: renderHamiltonians,
     network: renderNetwork,
     operators: renderOperators,
