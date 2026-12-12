@@ -156,7 +156,7 @@ class OrderRateHamiltonian(Hamiltonian):
         demand, _, curvature, _ = prepared
         # min(p, 0) squared is (p^-)^2, and it saves a negation.
         below = torch.where(momentum < 0, momentum, momentum.new_zeros(()))
-        return demand * momentum + 0.5 * curvature * below * below
+        return torch.addcmul(demand * momentum, curvature * below, below, value=0.5)
 
     def _slope(self, momentum: torch.Tensor, prepared: _Prepared) -> torch.Tensor:
         demand, _, curvature, _ = prepared
@@ -164,9 +164,9 @@ class OrderRateHamiltonian(Hamiltonian):
         return demand + curvature * below
 
     def _decreasing_part(
-        self, momentum: torch.Tensor, prepared: _Prepared
+        self, momentum: torch.Tensor, slope: torch.Tensor, prepared: _Prepared
     ) -> torch.Tensor:
-        return _decreasing_part(self._slope(momentum, prepared), prepared[3])
+        return _decreasing_part(slope, prepared[3])
 
     def _order_rate(self, momentum: torch.Tensor, prepared: _Prepared) -> torch.Tensor:
         fill = prepared[1]
@@ -268,16 +268,18 @@ class LinearQuadraticHamiltonian(Hamiltonian):
         self, momentum: torch.Tensor, prepared: _Prepared
     ) -> torch.Tensor:
         demand, _, curvature, _ = prepared
-        return demand * momentum + 0.5 * curvature * momentum * momentum
+        return torch.addcmul(
+            demand * momentum, curvature * momentum, momentum, value=0.5
+        )
 
     def _slope(self, momentum: torch.Tensor, prepared: _Prepared) -> torch.Tensor:
         demand, _, curvature, _ = prepared
         return demand + curvature * momentum
 
     def _decreasing_part(
-        self, momentum: torch.Tensor, prepared: _Prepared
+        self, momentum: torch.Tensor, slope: torch.Tensor, prepared: _Prepared
     ) -> torch.Tensor:
-        return _decreasing_part(self._slope(momentum, prepared), prepared[3])
+        return _decreasing_part(slope, prepared[3])
 
     def _order_rate(self, momentum: torch.Tensor, prepared: _Prepared) -> torch.Tensor:
         fill = prepared[1]

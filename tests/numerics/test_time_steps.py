@@ -29,7 +29,7 @@ NODES = 3
 
 # Tensor operations of the steps on 3 nodes of 81 points, pinned (see
 # `test_operation_counts_are_fixed_by_the_number_of_iterations`).
-HJB_ITERATION = 150
+HJB_ITERATION = 129
 FOKKER_PLANCK = 109
 
 
@@ -625,8 +625,8 @@ def test_operation_counts_are_fixed_by_the_number_of_iterations(
         fokker_planck_step(density, value_next, **options)  # type: ignore[arg-type]
 
     # Shapes fix the counts. One Newton iteration is the differences, the
-    # numerical Hamiltonian, the drifts, the generator, the right-hand side
-    # and one tridiagonal solve of 3 systems of 81 points.
+    # numerical Hamiltonian and its drifts in one call, the generator, the
+    # right-hand side and one tridiagonal solve of 3 systems of 81 points.
     assert counts == [HJB_ITERATION, 2 * HJB_ITERATION]
     assert len(forward_operations) == FOKKER_PLANCK
 

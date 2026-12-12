@@ -83,10 +83,12 @@ from meanflux.core._coefficients import (
     coefficient_dtypes,
     register_coefficient,
 )
-from meanflux.core._kinks import positive_part
+from meanflux.core._kinks import negative_part, positive_part
 from meanflux.core.grid import Grid
 
 __all__ = ["Hamiltonian"]
+
+_Prepared = tuple[torch.Tensor | float, ...]
 
 
 def _per_node(value: torch.Tensor | float) -> torch.Tensor | float:
@@ -211,16 +213,15 @@ class Hamiltonian(nn.Module, ABC):
         Returns:
             $g(q_1, q_2)$, with the broadcast shape of the inputs.
         """
-        work, result = self._dtypes(
+        forward, backward, prepared, result = self._upwind_inputs(
             forward_difference, backward_difference, demand, fill_factor
         )
-        prepared = self._prepare(*self._node_inputs(demand, fill_factor, work=work))
-        forward = forward_difference.to(work)
-        backward = backward_difference.to(work)
-        value = (
-            self._decreasing_part(forward, prepared)
-            + self._momentum_part(backward, prepared)
-            - self._decreasing_part(backward, prepared)
+        value = self._engquist_osher(
+            forward,
+            backward,
+            self._slope(forward, prepared),
+            self._slope(backward, prepared),
+            prepared,
         )
         return value.to(result)
 
@@ -245,18 +246,106 @@ class Hamiltonian(nn.Module, ABC):
         Returns:
             The pair `(upward_drift, downward_drift)`.
         """
+        forward, backward, prepared, result = self._upwind_inputs(
+            forward_difference, backward_difference, demand, fill_factor
+        )
+        upward = negative_part(self._slope(forward, prepared))
+        downward = positive_part(self._slope(backward, prepared))
+        return upward.to(result), downward.to(result)
+
+    def numerical_hamiltonian_and_drifts(
+        self,
+        forward_difference: torch.Tensor,
+        backward_difference: torch.Tensor,
+        demand: torch.Tensor | float,
+        fill_factor: torch.Tensor | float = 1.0,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        r"""Return $g(q_1, q_2)$ and the drifts $b^\uparrow, b^\downarrow$ in one call.
+
+        A Newton iteration of the HJB step needs the numerical Hamiltonian
+        and its partial derivatives at the same differences. This method
+        prepares the per-node quantities once and evaluates each slope
+        $\partial_p H_0(q_1)$ and $\partial_p H_0(q_2)$ once, so it launches
+        fewer operations than `numerical_hamiltonian` and `upwind_drifts`
+        together, and returns the same values.
+
+        Args:
+            forward_difference: $q_1 = D^+ u$, shape `(*batch, V, n)`.
+            backward_difference: $q_2 = D^- u$, of the same shape.
+            demand: Demand rate $D \ge 0$ per node, shape `(*batch, V)`.
+            fill_factor: Fill factor $\varphi$ per node, shape `(*batch, V)`.
+
+        Returns:
+            The triple `(numerical_hamiltonian, upward_drift, downward_drift)`.
+
+        Example:
+            At equal differences $g$ is $H_0$, and the drift of the
+            orders, $\varphi q^* = 1$, nets against a demand of 2.
+
+            >>> import torch
+            >>> from meanflux import OrderRateHamiltonian
+            >>> hamiltonian = OrderRateHamiltonian(1.0, 0.1, 1.0)
+            >>> momentum = torch.full((1, 3), -1.0)
+            >>> value, upward, downward = hamiltonian.numerical_hamiltonian_and_drifts(
+            ...     momentum, momentum, torch.tensor([2.0])
+            ... )
+            >>> value
+            tensor([[-1.5000, -1.5000, -1.5000]])
+            >>> upward, downward
+            (tensor([[0., 0., 0.]]), tensor([[1., 1., 1.]]))
+        """
+        forward, backward, prepared, result = self._upwind_inputs(
+            forward_difference, backward_difference, demand, fill_factor
+        )
+        slope_forward = self._slope(forward, prepared)
+        slope_backward = self._slope(backward, prepared)
+        value = self._engquist_osher(
+            forward, backward, slope_forward, slope_backward, prepared
+        )
+        return (
+            value.to(result),
+            negative_part(slope_forward).to(result),
+            positive_part(slope_backward).to(result),
+        )
+
+    def _upwind_inputs(
+        self,
+        forward_difference: torch.Tensor,
+        backward_difference: torch.Tensor,
+        demand: torch.Tensor | float,
+        fill_factor: torch.Tensor | float,
+    ) -> tuple[torch.Tensor, torch.Tensor, _Prepared, torch.dtype]:
+        """Cast the differences, prepare the per-node quantities once.
+
+        Returns the differences in the working dtype, the prepared
+        quantities and the dtype of the results.
+        """
         work, result = self._dtypes(
             forward_difference, backward_difference, demand, fill_factor
         )
         prepared = self._prepare(*self._node_inputs(demand, fill_factor, work=work))
-        upward = positive_part(-self._slope(forward_difference.to(work), prepared))
-        downward = positive_part(self._slope(backward_difference.to(work), prepared))
-        return upward.to(result), downward.to(result)
+        forward, backward = forward_difference.to(work), backward_difference.to(work)
+        return forward, backward, prepared, result
+
+    def _engquist_osher(
+        self,
+        forward: torch.Tensor,
+        backward: torch.Tensor,
+        slope_forward: torch.Tensor,
+        slope_backward: torch.Tensor,
+        prepared: _Prepared,
+    ) -> torch.Tensor:
+        """Return the numerical Hamiltonian, given the slopes at both differences."""
+        return (
+            self._decreasing_part(forward, slope_forward, prepared)
+            + self._momentum_part(backward, prepared)
+            - self._decreasing_part(backward, slope_backward, prepared)
+        )
 
     @abstractmethod
     def _prepare(
         self, demand: torch.Tensor | float, fill: torch.Tensor | float
-    ) -> tuple[torch.Tensor | float, ...]:
+    ) -> _Prepared:
         """Return the per-node quantities of one call, from the demand and the fill.
 
         Both arrive in the working dtype with a trailing grid dimension. The
@@ -265,29 +354,30 @@ class Hamiltonian(nn.Module, ABC):
 
     @abstractmethod
     def _momentum_part(
-        self, momentum: torch.Tensor, prepared: tuple[torch.Tensor | float, ...]
+        self, momentum: torch.Tensor, prepared: _Prepared
     ) -> torch.Tensor:
         r"""Return $H_0(p)$ for a momentum already in the working dtype."""
 
     @abstractmethod
-    def _slope(
-        self, momentum: torch.Tensor, prepared: tuple[torch.Tensor | float, ...]
-    ) -> torch.Tensor:
+    def _slope(self, momentum: torch.Tensor, prepared: _Prepared) -> torch.Tensor:
         r"""Return $\partial_p H_0(p)$."""
 
     @abstractmethod
     def _decreasing_part(
-        self, momentum: torch.Tensor, prepared: tuple[torch.Tensor | float, ...]
+        self,
+        momentum: torch.Tensor,
+        slope: torch.Tensor,
+        prepared: _Prepared,
     ) -> torch.Tensor:
         r"""Return an antiderivative of $\min(\partial_p H_0, 0)$ in $p$.
 
-        Any constant may be added, since it cancels in $g$.
+        `slope` is $\partial_p H_0$ at `momentum`, from `_slope`, so that a
+        formula in the slope need not compute it again. Any constant may be
+        added, since it cancels in $g$.
         """
 
     @abstractmethod
-    def _order_rate(
-        self, momentum: torch.Tensor, prepared: tuple[torch.Tensor | float, ...]
-    ) -> torch.Tensor:
+    def _order_rate(self, momentum: torch.Tensor, prepared: _Prepared) -> torch.Tensor:
         r"""Return the maximiser $q^*(p)$."""
 
     @abstractmethod
@@ -357,7 +447,7 @@ class Hamiltonian(nn.Module, ABC):
 
     def _node_inputs(
         self, *values: torch.Tensor | float, work: torch.dtype
-    ) -> tuple[torch.Tensor | float, ...]:
+    ) -> _Prepared:
         """Cast per-node inputs to `work` and give them a grid dimension."""
         return tuple(
             _per_node(value.to(work)) if isinstance(value, torch.Tensor) else value

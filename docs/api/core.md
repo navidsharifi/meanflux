@@ -36,7 +36,11 @@ serves, computed level by level with <code>sum_customers</code>.</p>
 `Hamiltonian` is the abstract base of the Hamiltonians of
 [`meanflux.hamiltonians`](hamiltonians.md). It turns the mathematics of a
 subclass into the numerical Hamiltonian, the upwind drifts and the cell
-averages of the running cost that the schemes use.
+averages of the running cost that the schemes use. A Newton iteration of
+`hjb_step` needs the numerical Hamiltonian and its drifts at the same
+differences, and `numerical_hamiltonian_and_drifts` returns all three from
+one preparation of the coefficients, with about 30% fewer tensor operations
+than the two separate calls.
 
 ::: meanflux.core.hamiltonian_base
     options:

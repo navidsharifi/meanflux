@@ -259,6 +259,32 @@ def test_upwind_drifts_are_the_partial_derivatives_of_g(kind: str) -> None:
     torch.testing.assert_close(downward, backward_slope, rtol=1e-13, atol=1e-13)
 
 
+@pytest.mark.parametrize("fill_kind", ["tensor", "number", "zero"])
+def test_joint_call_equals_the_separate_calls(kind: str, fill_kind: str) -> None:
+    hamiltonian = FACTORIES[kind][0]()
+    generator = torch.Generator().manual_seed(21)
+    forward = torch.randn(4, 3, 11, generator=generator, dtype=torch.float64)
+    backward = torch.randn(4, 3, 11, generator=generator, dtype=torch.float64)
+    demand = torch.rand(4, 3, generator=generator, dtype=torch.float64)
+    fills: dict[str, torch.Tensor | float] = {
+        "tensor": torch.rand(3, generator=generator, dtype=torch.float64),
+        "number": 0.5,
+        "zero": torch.zeros(3, dtype=torch.float64),
+    }
+    fill = fills[fill_kind]
+
+    value, upward, downward = hamiltonian.numerical_hamiltonian_and_drifts(
+        forward, backward, demand, fill
+    )
+
+    assert torch.equal(
+        value, hamiltonian.numerical_hamiltonian(forward, backward, demand, fill)
+    )
+    separate = hamiltonian.upwind_drifts(forward, backward, demand, fill)
+    assert torch.equal(upward, separate[0])
+    assert torch.equal(downward, separate[1])
+
+
 def test_linearised_scheme_is_the_upwind_generator(kind: str) -> None:
     hamiltonian = FACTORIES[kind][0]()
     grid = Grid(lower=-3.0, upper=3.0, size=31)
@@ -342,6 +368,7 @@ def test_methods_preserve_device_and_dtype(
         hamiltonian.running_cost(Grid(lower=-1.0, upper=1.0, size=5)),
         hamiltonian.numerical_hamiltonian(momentum, momentum, demand),
         *hamiltonian.upwind_drifts(momentum, momentum, demand),
+        *hamiltonian.numerical_hamiltonian_and_drifts(momentum, momentum, demand),
     ]
 
     for result in results:
@@ -373,12 +400,20 @@ def test_half_precision_is_computed_in_float32(
     )
     assert value.dtype == half_dtype
     assert torch.equal(value, reference.to(half_dtype))
+    joint = half.numerical_hamiltonian_and_drifts(
+        momentum.to(half_dtype), momentum.flip(-1).to(half_dtype), demand.to(half_dtype)
+    )
+    assert all(result.dtype == half_dtype for result in joint)
+    assert torch.equal(joint[0], value)
 
 
 # Gradients and function transforms.
 
 
-@pytest.mark.parametrize("method", ["numerical_hamiltonian", "upwind_drifts"])
+@pytest.mark.parametrize(
+    "method",
+    ["numerical_hamiltonian", "upwind_drifts", "numerical_hamiltonian_and_drifts"],
+)
 def test_methods_pass_the_gradient_checks(kind: str, method: str) -> None:
     cls = type(FACTORIES[kind][0]())
     forward, demand, fill = node_inputs(seed=14, size=5)
@@ -438,6 +473,24 @@ def test_numerical_hamiltonian_under_vmap_equals_the_batched_call(kind: str) -> 
     )
 
 
+def test_joint_call_under_vmap_equals_the_batched_call(kind: str) -> None:
+    hamiltonian = FACTORIES[kind][0]()
+    momentum = torch.randn(
+        5, 3, 7, generator=torch.Generator().manual_seed(22)
+    ).double()
+    demand = torch.rand(5, 3, generator=torch.Generator().manual_seed(23)).double()
+
+    mapped = torch.func.vmap(
+        lambda q, d: hamiltonian.numerical_hamiltonian_and_drifts(q, q.flip(-1), d)
+    )(momentum, demand)
+
+    batched = hamiltonian.numerical_hamiltonian_and_drifts(
+        momentum, momentum.flip(-1), demand
+    )
+    for result, expected in zip(mapped, batched, strict=True):
+        torch.testing.assert_close(result, expected, rtol=1e-15, atol=1e-15)
+
+
 # Budgets.
 
 
@@ -453,32 +506,59 @@ def test_methods_never_synchronise(
             momentum, momentum.flip(-1), demand, fill
         )
         hamiltonian.upwind_drifts(momentum, momentum.flip(-1), demand, fill)
+        joint = hamiltonian.numerical_hamiltonian_and_drifts(
+            momentum, momentum.flip(-1), demand, fill
+        )
         hamiltonian.running_cost(Grid(lower=-1.0, upper=1.0, size=9))
         hamiltonian.order_rate(momentum, fill)
-        torch.autograd.grad(value.sum(), momentum)
+        torch.autograd.grad(value.sum() + joint[0].sum(), momentum)
 
     assert syncs == []
 
 
-@pytest.mark.parametrize(
-    ("kind_name", "method", "budget"),
-    [
-        ("order_rate", "numerical_hamiltonian", 40),
-        ("order_rate", "upwind_drifts", 27),
-        ("linear_quadratic", "numerical_hamiltonian", 31),
-        ("linear_quadratic", "upwind_drifts", 21),
-    ],
-)
-def test_operation_counts_stay_within_their_budgets(
-    kind_name: str, method: str, budget: int, operation_counter: OperationCounter
-) -> None:
-    hamiltonian = FACTORIES[kind_name][0]()
-    momentum, demand, fill = node_inputs(seed=20, size=401)
+OPERATIONS = {
+    ("order_rate", "numerical_hamiltonian"): 38,
+    ("order_rate", "upwind_drifts"): 27,
+    ("order_rate", "numerical_hamiltonian_and_drifts"): 45,
+    ("linear_quadratic", "numerical_hamiltonian"): 29,
+    ("linear_quadratic", "upwind_drifts"): 21,
+    ("linear_quadratic", "numerical_hamiltonian_and_drifts"): 36,
+}
+"""Tensor operations of one call on 3 nodes of 401 points with a fill tensor."""
 
+
+def count_operations(
+    kind: str, method: str, operation_counter: OperationCounter
+) -> int:
+    hamiltonian = FACTORIES[kind][0]()
+    momentum, demand, fill = node_inputs(seed=20, size=401)
     with operation_counter() as operations:
         getattr(hamiltonian, method)(momentum, momentum.flip(-1), demand, fill)
+    return len(operations)
 
-    assert len(operations) <= budget
+
+@pytest.mark.parametrize(("kind_name", "method"), sorted(OPERATIONS))
+def test_operation_counts_are_fixed(
+    kind_name: str, method: str, operation_counter: OperationCounter
+) -> None:
+    count = count_operations(kind_name, method, operation_counter)
+
+    assert count == OPERATIONS[kind_name, method]
+
+
+def test_joint_call_costs_fewer_operations_than_the_separate_calls(
+    kind: str, operation_counter: OperationCounter
+) -> None:
+    joint = count_operations(
+        kind, "numerical_hamiltonian_and_drifts", operation_counter
+    )
+    separate = count_operations(
+        kind, "numerical_hamiltonian", operation_counter
+    ) + count_operations(kind, "upwind_drifts", operation_counter)
+
+    # One preparation of the per-node quantities and one slope per
+    # difference, instead of two of each.
+    assert joint < 0.75 * separate
 
 
 # Coefficients.

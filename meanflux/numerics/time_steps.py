@@ -161,10 +161,7 @@ def hjb_step(
     value = target
     for _ in range(newton_iterations):
         forward, backward = one_sided_differences(value, spacing=spacing)
-        upward, downward = hamiltonian.upwind_drifts(
-            forward, backward, node[0], node[2]
-        )
-        numerical = hamiltonian.numerical_hamiltonian(
+        numerical, upward, downward = hamiltonian.numerical_hamiltonian_and_drifts(
             forward, backward, node[0], node[2]
         )
         generator = upwind_generator(upward, downward, node[1], spacing=spacing)
