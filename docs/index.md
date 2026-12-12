@@ -124,6 +124,17 @@ Every figure on this site is drawn in the browser from data that
 
     [:octicons-arrow-right-24: `meanflux.coupling`](api/coupling.md)
 
+-   :lucide-repeat:{ .lg .middle } __Fixed-point solver__
+
+    ---
+
+    `FixedPointSolver` computes the equilibrium of a finite-horizon game by
+    a damped fixed-point iteration on the density. It stops on the
+    residual of the discrete system and freezes each scenario once it
+    converges.
+
+    [:octicons-arrow-right-24: `meanflux.solvers`](api/solvers.md)
+
 -   :lucide-arrow-left-right:{ .lg .middle } __Upwind operators__
 
     ---

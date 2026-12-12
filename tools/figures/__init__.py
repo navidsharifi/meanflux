@@ -28,6 +28,7 @@ from tools.figures import (
     network,
     operators,
     quadrature,
+    solvers,
     time_steps,
     tridiagonal,
 )
@@ -44,6 +45,7 @@ FIGURES: dict[str, Callable[[], dict[str, Any]]] = {
     "network": network.figure,
     "operators": operators.figure,
     "quadrature": quadrature.figure,
+    "solvers": solvers.figure,
     "time_steps": time_steps.figure,
     "tridiagonal": tridiagonal.figure,
 }

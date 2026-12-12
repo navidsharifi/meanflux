@@ -158,6 +158,28 @@ interleaved subsystems until there are enough of them to occupy the
 device, and the Thomas algorithm then solves each subsystem in a few
 sequential steps. The [API reference](api/numerics.md) gives the details.
 
+## Fixed-point iteration
+
+The HJB step from $t_{n+1}$ to $t_n$ reads the coupling cost at the density
+of the later time, $f(x_i, m^{n+1})$, and the FP step is the adjoint of the
+HJB step linearised at $u^n$. With this pairing the discrete system keeps
+the duality of the continuous one, and it has at most one solution when
+the coupling is monotone[^3].
+
+An equilibrium is a fixed point of the map $\Phi$ that sends a density
+trajectory $m$ to the density of the firms that respond optimally to it. One
+evaluation of $\Phi$ is a backward sweep of HJB steps followed by a forward
+sweep of FP steps. [`FixedPointSolver`](api/solvers.md) iterates
+
+$$
+m_{k+1} = (1 - \omega) \, m_k + \omega \, \Phi(m_k) ,
+\qquad \omega \in (0, 1] ,
+$$
+
+which is the Picard iteration for $\omega = 1$ and a damped iteration for
+$\omega < 1$[^12]. It stops when the largest residual of the discrete HJB
+and FP equations, at the pair $(u_k, m_k)$, falls below a tolerance.
+
 ## Shortage risk
 
 Risk is measured on the equilibrium density. The stockout probability and
@@ -200,3 +222,4 @@ so the stockout threshold $x = 0$ need not be a grid point.
 [^9]: V. S. Bawa (1975). Optimal rules for ordering uncertain prospects. *Journal of Financial Economics*, 2(1), 95-121.
 [^10]: P. C. Fishburn (1977). Mean-risk analysis with risk associated with below-target returns. *The American Economic Review*, 67(2), 116-126.
 [^11]: B. Engquist and S. Osher (1980). Stable and entropy satisfying approximations for transonic flow calculations. *Mathematics of Computation*, 34(149), 45-75.
+[^12]: Y. Achdou and M. Laurière (2020). Mean field games and applications: numerical aspects. In *Mean Field Games*, Lecture Notes in Mathematics 2281, 249-307. Springer.

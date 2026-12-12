@@ -33,6 +33,7 @@ LAYERS = {
     "numerics": {"core"},
     "hamiltonians": {"core"},
     "coupling": {"core", "numerics"},
+    "solvers": {"core", "numerics", "hamiltonians", "coupling"},
 }
 
 # Imported lazily at the call site, or never imported by the package at all.

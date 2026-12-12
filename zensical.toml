@@ -27,6 +27,7 @@ nav = [
     { "Coupling" = "api/coupling.md" },
     { "Hamiltonians" = "api/hamiltonians.md" },
     { "Numerics" = "api/numerics.md" },
+    { "Solvers" = "api/solvers.md" },
   ] },
 ]
 

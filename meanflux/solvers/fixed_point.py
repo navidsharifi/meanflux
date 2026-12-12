@@ -1,0 +1,359 @@
+r"""Damped fixed-point iteration for the finite-horizon mean field game.
+
+The equilibrium of `meanflux.core.FiniteHorizonProblem` is a fixed point of
+the map $\Phi$ that takes a density trajectory $m$ to the density of the
+firms that respond optimally to it. One evaluation of $\Phi$ is a backward
+sweep of `meanflux.numerics.hjb_step`, which gives the value function $u$
+for the coupling cost $f(x, m)$, followed by a forward sweep of
+`meanflux.numerics.fokker_planck_step` under the drifts of $u$.
+`FixedPointSolver` iterates
+
+$$
+m_{k+1} = (1 - \omega) \, m_k + \omega \, \Phi(m_k) ,
+$$
+
+with the relaxation $\omega \in (0, 1]$. With $\omega = 1$ this is the
+plain Picard iteration. A smaller $\omega$ damps the iteration, which
+helps when $\Phi$ is not a contraction, for example when the coupling cost
+is not monotone and firms herd towards their peers.
+
+The discrete system is that of Achdou and Capuzzo-Dolcetta (2010). The HJB
+step from $t_{n+1}$ to $t_n$ reads the coupling cost at the density of the
+later time,
+
+$$
+\frac{u^n_i - u^{n+1}_i}{\Delta t} - \nu \, (\Delta_h u^n)_i
++ g\big((D^+ u^n)_i, (D^- u^n)_i\big) = \bar\ell_i + f_i(m^{n+1}) ,
+$$
+
+and the FP step is the adjoint of the HJB step linearised at $u^n$,
+$(m^{n+1} - m^n) / \Delta t = A_n^\top m^{n+1}$. With this pairing the
+discrete system keeps the duality of the continuous one, which gives
+uniqueness for a monotone coupling and which the implicit gradients of
+MeanFlux will use.
+
+Each iterate is a pair $(u_k, m_k)$ with $u_k$ the HJB solution for $m_k$.
+The solver stops on the residual of the whole discrete system at that
+pair, the largest absolute value of the two equations above over all grid
+points and time steps, both in units per time. The residual needs no time
+loop, since it only applies operators, so it costs a few dozen tensor
+operations per iteration. Convergence is tracked per scenario with
+`meanflux.core.ConvergenceStatus`, and a converged scenario is frozen, so a
+batched solve returns what each scenario returns alone.
+
+References:
+    Y. Achdou and I. Capuzzo-Dolcetta (2010). Mean field games: numerical
+    methods. *SIAM Journal on Numerical Analysis*, 48(3), 1136-1162.
+
+    Y. Achdou and M. Laurière (2020). Mean field games and applications:
+    numerical aspects. In *Mean Field Games*, Lecture Notes in Mathematics
+    2281, 249-307. Springer.
+"""
+
+from dataclasses import dataclass
+
+import torch
+import torch.nn.functional as F
+
+from meanflux.core._validation import positive_float, validate_count
+from meanflux.core.convergence import ConvergenceStatus
+from meanflux.core.finite_horizon import FiniteHorizonProblem, FiniteHorizonResult
+from meanflux.core.precision import working_dtype
+from meanflux.core.solver_base import Solver
+from meanflux.numerics.operators import one_sided_differences, upwind_generator
+from meanflux.numerics.time_steps import fokker_planck_step, hjb_step
+
+__all__ = ["FixedPointSolver"]
+
+
+class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
+    r"""Damped fixed-point iteration on the density of a finite-horizon game.
+
+    The algorithm of the module description. The solver holds Python
+    options only. One iteration costs a backward and a forward sweep of the
+    time grid, thousands of tensor operations, so by default it reads the
+    convergence flags on the host after every iteration, one
+    synchronisation each.
+
+    The first iterate takes the initial density at every time point. A
+    scenario that has not converged after `max_iter` iterations is returned
+    as it is, with `status.converged` false.
+
+    Args:
+        relaxation: Weight $\omega \in (0, 1]$ of the new density in each
+            update. 1 is the plain Picard iteration.
+        max_iter: Maximum number of iterations, at least 1.
+        tol: Positive tolerance on the residual of the discrete system.
+        check_interval: Number of iterations between two host reads of the
+            convergence flags, at least 1. The result does not depend on it.
+        newton_iterations: Newton iterations of each implicit HJB step, at
+            least 1 (see `meanflux.numerics.hjb_step`).
+
+    Raises:
+        TypeError: If an option is not a Python number of the right kind.
+        ValueError: If an option is out of range.
+
+    Example:
+        A linear-quadratic game in which every firm tracks half the mean
+        inventory of its peers.
+
+        >>> import torch
+        >>> from meanflux import (
+        ...     FiniteHorizonProblem, FixedPointSolver, Grid,
+        ...     LinearQuadraticHamiltonian, MeanTargetCouplingCost, TimeGrid,
+        ... )
+        >>> grid = Grid(lower=-4.0, upper=6.0, size=101)
+        >>> points = grid.points(dtype=torch.float64)
+        >>> density = torch.exp(-2.0 * (points - 1.0) ** 2)
+        >>> density = density / (grid.spacing * density.sum())
+        >>> problem = FiniteHorizonProblem(
+        ...     hamiltonian=LinearQuadraticHamiltonian(
+        ...         1.0, 1.0, 2.0, dtype=torch.float64
+        ...     ),
+        ...     grid=grid,
+        ...     time_grid=TimeGrid(horizon=1.0, steps=20),
+        ...     demand=0.5,
+        ...     volatility=0.5,
+        ...     initial_density=density,
+        ...     coupling_cost=MeanTargetCouplingCost(1.0, 0.5, dtype=torch.float64),
+        ... )
+        >>> result = FixedPointSolver(tol=1e-10).solve(problem)
+        >>> bool(result.status.converged)
+        True
+        >>> result.density.shape
+        torch.Size([1, 21, 101])
+    """
+
+    def __init__(
+        self,
+        *,
+        relaxation: float = 1.0,
+        max_iter: int = 200,
+        tol: float = 1e-8,
+        check_interval: int = 1,
+        newton_iterations: int = 4,
+    ) -> None:
+        """Check and store the options."""
+        super().__init__()
+        relaxation = positive_float(relaxation, "relaxation")
+        if relaxation > 1.0:
+            raise ValueError(f"Expected relaxation in (0, 1], got {relaxation}.")
+        for name, count in (
+            ("max_iter", max_iter),
+            ("check_interval", check_interval),
+            ("newton_iterations", newton_iterations),
+        ):
+            validate_count(count, name, minimum=1)
+        self.relaxation = relaxation
+        self.max_iter = max_iter
+        self.tol = positive_float(tol, "tol")
+        self.check_interval = check_interval
+        self.newton_iterations = newton_iterations
+
+    def extra_repr(self) -> str:
+        """Show the options."""
+        return (
+            f"relaxation={self.relaxation}, max_iter={self.max_iter}, "
+            f"tol={self.tol}, check_interval={self.check_interval}, "
+            f"newton_iterations={self.newton_iterations}"
+        )
+
+    def forward(self, problem: FiniteHorizonProblem) -> FiniteHorizonResult:
+        """Solve the discrete system of `problem`.
+
+        Args:
+            problem: The finite-horizon game to solve.
+
+        Returns:
+            The value function, the density and the order rate at every time
+            point, shape `(*batch, 1, Nt + 1, Nx)` in the dtype of the
+            problem, and the convergence status per scenario.
+
+        Raises:
+            TypeError: If `problem` is not a `FiniteHorizonProblem`.
+        """
+        if not isinstance(problem, FiniteHorizonProblem):
+            raise TypeError(
+                "Expected problem to be a FiniteHorizonProblem, "
+                f"got {type(problem).__name__}."
+            )
+        scheme = _Scheme.of(problem, newton_iterations=self.newton_iterations)
+        density = scheme.initial.unsqueeze(-2).expand(scheme.trajectory_shape)
+        value = scheme.hjb_sweep(scheme.cost(density))
+        status = ConvergenceStatus.start(scheme.residual(value, density), tol=self.tol)
+        for iteration in range(self.max_iter):
+            response = scheme.fokker_planck_sweep(value)
+            update = torch.lerp(density, response, self.relaxation)
+            value = status.freeze(value, scheme.hjb_sweep(scheme.cost(update)))
+            density = status.freeze(density, update)
+            status = status.update(scheme.residual(value, density), tol=self.tol)
+            if status.should_stop(iteration, check_interval=self.check_interval):
+                break
+        dtype = problem.initial_density.dtype
+        return FiniteHorizonResult(
+            value=value.to(dtype),
+            density=density.to(dtype),
+            order_rate=scheme.order_rate(value).to(dtype),
+            status=status,
+        )
+
+
+@dataclass(frozen=True)
+class _Scheme:
+    """Tensors and grids of one solve, in the working dtype.
+
+    Trajectories have shape `(*batch, 1, Nt + 1, Nx)`. Routines that work on
+    one time point take `(*batch, 1, Nx)`, so a computation over all time
+    points at once moves the time dimension in front, where the per-node
+    coefficients broadcast against it.
+    """
+
+    problem: FiniteHorizonProblem
+    initial: torch.Tensor
+    terminal: torch.Tensor
+    demand: torch.Tensor
+    diffusion: torch.Tensor
+    running_cost: torch.Tensor
+    newton_iterations: int
+
+    @classmethod
+    def of(cls, problem: FiniteHorizonProblem, *, newton_iterations: int) -> "_Scheme":
+        """Cast the data of `problem` to its working dtype."""
+        work = working_dtype(problem.initial_density)
+        shape = (*problem.batch_shape, 1, problem.grid.size)
+        volatility = problem.volatility.to(work)
+        return cls(
+            problem=problem,
+            initial=problem.initial_density.to(work).expand(shape),
+            terminal=problem.terminal_cost.to(work).expand(shape),
+            demand=problem.demand.to(work),
+            diffusion=0.5 * volatility * volatility,
+            running_cost=problem.hamiltonian.running_cost(problem.grid).to(work),
+            newton_iterations=newton_iterations,
+        )
+
+    @property
+    def trajectory_shape(self) -> tuple[int, ...]:
+        """Shape `(*batch, 1, Nt + 1, Nx)` of a trajectory."""
+        *batch, nodes, size = self.initial.shape
+        return (*batch, nodes, self.problem.time_grid.size, size)
+
+    @staticmethod
+    def time_first(trajectory: torch.Tensor) -> torch.Tensor:
+        """View a trajectory with the time dimension in front."""
+        return trajectory.movedim(-2, 0)
+
+    @staticmethod
+    def time_last(trajectory: torch.Tensor) -> torch.Tensor:
+        """Undo `time_first`."""
+        return trajectory.movedim(0, -2)
+
+    def cost(self, density: torch.Tensor) -> torch.Tensor:
+        r"""Return $\bar\ell + f(m^{n+1})$ for $n = 0, \dots, N_t - 1$, time first.
+
+        Without a coupling cost the running cost serves every time step,
+        with a time dimension of size one.
+        """
+        coupling = self.problem.coupling_cost
+        if coupling is None:
+            return self.running_cost.unsqueeze(0)
+        later = self.time_first(density)[1:]
+        coupled: torch.Tensor = coupling(later, grid=self.problem.grid)
+        return self.running_cost + coupled
+
+    def hjb_sweep(self, cost: torch.Tensor) -> torch.Tensor:
+        """Return the value function from the terminal cost, backward in time."""
+        steps = self.problem.time_grid.steps
+        values = [self.terminal]
+        for index in range(steps - 1, -1, -1):
+            # Without a coupling cost, `cost` has one time point for all steps.
+            values.append(
+                hjb_step(
+                    values[-1],
+                    cost[min(index, cost.shape[0] - 1)],
+                    hamiltonian=self.problem.hamiltonian,
+                    demand=self.demand,
+                    diffusion=self.diffusion,
+                    step_size=self.problem.time_grid.step_size,
+                    spacing=self.problem.grid.spacing,
+                    newton_iterations=self.newton_iterations,
+                )
+            )
+        return torch.stack(values[::-1], dim=-2)
+
+    def fokker_planck_sweep(self, value: torch.Tensor) -> torch.Tensor:
+        """Return the density from the initial density, forward in time."""
+        densities = [self.initial]
+        for index in range(self.problem.time_grid.steps):
+            densities.append(
+                fokker_planck_step(
+                    densities[-1],
+                    value[..., index, :],
+                    hamiltonian=self.problem.hamiltonian,
+                    demand=self.demand,
+                    diffusion=self.diffusion,
+                    step_size=self.problem.time_grid.step_size,
+                    spacing=self.problem.grid.spacing,
+                )
+            )
+        return torch.stack(densities, dim=-2)
+
+    def residual(self, value: torch.Tensor, density: torch.Tensor) -> torch.Tensor:
+        """Return the residual of the discrete system per scenario.
+
+        The largest absolute value of the HJB and FP equations over the
+        nodes, the time steps and the grid, both divided by the time step.
+        """
+        spacing = self.problem.grid.spacing
+        step_size = self.problem.time_grid.step_size
+        diffusion = self.diffusion.unsqueeze(-1)
+        values = self.time_first(value)
+        densities = self.time_first(density)
+        forward, backward = one_sided_differences(values[:-1], spacing=spacing)
+        numerical, upward, downward = (
+            self.problem.hamiltonian.numerical_hamiltonian_and_drifts(
+                forward, backward, self.demand
+            )
+        )
+        hjb = (
+            (values[:-1] - values[1:]) / step_size
+            - diffusion * (forward - backward) / spacing
+            + numerical
+            - self.cost(density)
+        )
+        lower, diagonal, upper = upwind_generator(
+            upward, downward, diffusion, spacing=spacing
+        )
+        later = densities[1:]
+        fokker_planck = (later - densities[:-1]) / step_size - _transposed_product(
+            lower, diagonal, upper, later
+        )
+        dims = (0, -2, -1)
+        return torch.maximum(
+            hjb.abs().amax(dim=dims), fokker_planck.abs().amax(dim=dims)
+        )
+
+    def order_rate(self, value: torch.Tensor) -> torch.Tensor:
+        """Return the optimal order rate at the central difference of `value`."""
+        forward, backward = one_sided_differences(
+            self.time_first(value), spacing=self.problem.grid.spacing
+        )
+        rate = self.problem.hamiltonian.order_rate(0.5 * (forward + backward))
+        return self.time_last(rate)
+
+
+def _transposed_product(
+    lower: torch.Tensor,
+    diagonal: torch.Tensor,
+    upper: torch.Tensor,
+    vector: torch.Tensor,
+) -> torch.Tensor:
+    r"""Return $A^\top v$ for the tridiagonal $A$ with the given diagonals.
+
+    `upper[..., i]` couples row $i$ to $i + 1$ and `lower[..., i]` row $i$
+    to $i - 1$, as in `meanflux.numerics.upwind_generator`. Entry $j$ of
+    $A^\top v$ gathers what rows $j - 1$ and $j + 1$ send to $j$.
+    """
+    rising = F.pad((upper * vector)[..., :-1], (1, 0))
+    falling = F.pad((lower * vector)[..., 1:], (0, 1))
+    return diagonal * vector + rising + falling

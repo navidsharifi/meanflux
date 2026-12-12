@@ -10,7 +10,7 @@ example ``meanflux.numerics.solve_tridiagonal``, in the way PyTorch keeps
 is run with ``solver.solve(problem)``.
 """
 
-from meanflux import core, coupling, hamiltonians, numerics
+from meanflux import core, coupling, hamiltonians, numerics, solvers
 from meanflux._version import __version__
 from meanflux.core import (
     CouplingCost,
@@ -24,11 +24,13 @@ from meanflux.core import (
 )
 from meanflux.coupling import MeanTargetCouplingCost
 from meanflux.hamiltonians import LinearQuadraticHamiltonian, OrderRateHamiltonian
+from meanflux.solvers import FixedPointSolver
 
 __all__ = [
     "CouplingCost",
     "FiniteHorizonProblem",
     "FiniteHorizonResult",
+    "FixedPointSolver",
     "Grid",
     "Hamiltonian",
     "LinearQuadraticHamiltonian",
@@ -42,4 +44,5 @@ __all__ = [
     "coupling",
     "hamiltonians",
     "numerics",
+    "solvers",
 ]

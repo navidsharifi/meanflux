@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -23,6 +24,7 @@ from tools.figures import (
     operators,
     quadrature,
     render,
+    solvers,
     time_steps,
     tridiagonal,
 )
@@ -288,6 +290,53 @@ def test_coupling_figure_means_rise_with_the_weight_toward_their_limits() -> Non
     )
 
 
+@pytest.fixture(scope="module")
+def solver_figure() -> dict[str, Any]:
+    """Return the solver figure with the plain iteration only, one solve."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(solvers, "_RELAXATIONS", (1.0,))
+        return solvers.figure()
+
+
+def test_solver_figure_holds_one_column_per_relaxation(
+    solver_figure: dict[str, Any],
+) -> None:
+    weights = solver_figure["mean_weights"]
+    (column,) = solver_figure["columns"]
+
+    assert weights == [-2.0, -1.0, 0.0, 0.5, 1.0]
+    assert solver_figure["times"][-1] == pytest.approx(2.0)
+    assert column["relaxation"] == 1.0
+    for key in ("converged", "iterations", "residual", "mean"):
+        assert len(column[key]) == len(weights)
+    for mean, exact in zip(column["mean"], solver_figure["exact_mean"], strict=True):
+        assert len(mean) == len(exact) == len(solver_figure["times"])
+        assert mean[0] == pytest.approx(exact[0], abs=1e-3)
+
+
+def test_plain_iteration_diverges_only_for_the_strongly_monotone_weight(
+    solver_figure: dict[str, Any],
+) -> None:
+    (column,) = solver_figure["columns"]
+    tol = solver_figure["tol"]
+
+    assert column["converged"] == [False, True, True, True, True]
+    assert column["residual"][0] > 1.0
+    # A coupling cost that does not read the density needs one iteration.
+    assert column["iterations"][2] == 1
+    for converged, residual, mean, exact in zip(
+        column["converged"],
+        column["residual"],
+        column["mean"],
+        solver_figure["exact_mean"],
+        strict=True,
+    ):
+        if converged:
+            assert residual < tol
+            # First order in a time step of 0.2.
+            assert max(abs(a - b) for a, b in zip(mean, exact, strict=True)) < 0.2
+
+
 def test_newton_residual_falls_quadratically_to_rounding() -> None:
     data = time_steps.figure()
 
@@ -508,6 +557,28 @@ def test_browser_helpers_lay_out_trees_and_sweeps(tmp_path: Path) -> None:
     assert density == pytest.approx(1.0 / math.sqrt(2.0 * math.pi * 0.25))
     assert nearest == [0, 0, 3, 2, 4]
     assert covered == pytest.approx([0.0, 0.0, 0.15, 0.5, 0.5])
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_browser_helper_picks_the_fastest_converged_relaxation() -> None:
+    columns = [
+        {"converged": [False, True, True], "iterations": [60, 38, 1]},
+        {"converged": [False, True, True], "iterations": [60, 18, 17]},
+        {"converged": [False, False, True], "iterations": [60, 60, 1]},
+    ]
+    check = f"""
+    const figures = require({json.dumps(str(SCRIPT))});
+    const columns = {json.dumps(columns)};
+    const rows = [0, 1, 2].map((row) => figures.fastestColumn(columns, row));
+    console.log(JSON.stringify(rows));
+    """
+
+    result = subprocess.run(
+        ["node", "-e", check], capture_output=True, encoding="utf-8", check=True
+    )
+
+    # No relaxation converged, the second is fastest, and a tie keeps the first.
+    assert json.loads(result.stdout) == [-1, 1, 0]
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")

@@ -561,6 +561,32 @@
   stroke-dasharray: 5 4;
 }
 
+/* Heat table of the solver figure: one cell per scenario and option. */
+.md-typeset .mf-heat {
+  fill: var(--md-primary-fg-color);
+  stroke: var(--mf-edge);
+  stroke-width: 1;
+  cursor: pointer;
+}
+
+.md-typeset .mf-heat--chosen {
+  stroke: var(--md-default-fg-color);
+  stroke-width: 1.8;
+}
+
+.md-typeset .mf-key--heat::before {
+  border-radius: 0.15rem;
+  background: var(--md-primary-fg-color);
+  opacity: 0.6;
+}
+
+.md-typeset .mf-heat__label {
+  fill: var(--md-default-fg-color);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
 .md-typeset .mf-guide {
   stroke: var(--md-default-fg-color--light);
   stroke-dasharray: 2 3;
