@@ -156,6 +156,9 @@ class OrderRateHamiltonian(Hamiltonian):
         demand, _, curvature, _ = prepared
         # min(p, 0) squared is (p^-)^2, and it saves a negation.
         below = torch.where(momentum < 0, momentum, momentum.new_zeros(()))
+        # Separate products and one sum, not `addcmul`. Each is rounded on its
+        # own, so a batched call equals a looped one bit for bit on every
+        # platform, which a fused kernel does not guarantee.
         return demand * momentum + 0.5 * curvature * below * below
 
     def _slope(self, momentum: torch.Tensor, prepared: _Prepared) -> torch.Tensor:
@@ -164,9 +167,9 @@ class OrderRateHamiltonian(Hamiltonian):
         return demand + curvature * below
 
     def _decreasing_part(
-        self, momentum: torch.Tensor, prepared: _Prepared
+        self, momentum: torch.Tensor, slope: torch.Tensor, prepared: _Prepared
     ) -> torch.Tensor:
-        return _decreasing_part(self._slope(momentum, prepared), prepared[3])
+        return _decreasing_part(slope, prepared[3])
 
     def _order_rate(self, momentum: torch.Tensor, prepared: _Prepared) -> torch.Tensor:
         fill = prepared[1]
@@ -275,9 +278,9 @@ class LinearQuadraticHamiltonian(Hamiltonian):
         return demand + curvature * momentum
 
     def _decreasing_part(
-        self, momentum: torch.Tensor, prepared: _Prepared
+        self, momentum: torch.Tensor, slope: torch.Tensor, prepared: _Prepared
     ) -> torch.Tensor:
-        return _decreasing_part(self._slope(momentum, prepared), prepared[3])
+        return _decreasing_part(slope, prepared[3])
 
     def _order_rate(self, momentum: torch.Tensor, prepared: _Prepared) -> torch.Tensor:
         fill = prepared[1]

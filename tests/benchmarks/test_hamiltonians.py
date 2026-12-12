@@ -3,7 +3,8 @@
 The workload is the HJB part of one implicit time step of a network solve:
 64 scenarios, 3 nodes and 401 grid points. The numerical Hamiltonian gives
 the residual and the drifts give the linearised operator, so a Newton step
-calls both. It runs on the GPU when one is available.
+calls both, or the joint method that returns them from one preparation.
+It runs on the GPU when one is available.
 """
 
 import torch
@@ -49,3 +50,13 @@ def test_upwind_drifts(guarded_benchmark: GuardedBenchmark) -> None:
     )
 
     assert upward.shape == downward.shape == (SCENARIOS, NODES, GRID)
+
+
+def test_numerical_hamiltonian_and_drifts(guarded_benchmark: GuardedBenchmark) -> None:
+    hamiltonian, inputs = workload()
+
+    value, upward, downward = guarded_benchmark(
+        lambda: hamiltonian.numerical_hamiltonian_and_drifts(*inputs), host_syncs=0
+    )
+
+    assert value.shape == upward.shape == downward.shape == (SCENARIOS, NODES, GRID)
