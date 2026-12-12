@@ -29,7 +29,7 @@ NODES = 3
 
 # Tensor operations of the steps on 3 nodes of 81 points, pinned (see
 # `test_operation_counts_are_fixed_by_the_number_of_iterations`).
-HJB_ITERATION = 129
+HJB_ITERATION = 131
 FOKKER_PLANCK = 109
 
 

@@ -344,13 +344,18 @@ def test_per_node_inputs_broadcast_over_scenarios_and_the_grid(kind: str) -> Non
     demand = torch.rand(4, 3, generator=generator, dtype=torch.float64)
 
     value = hamiltonian.numerical_hamiltonian(momentum, momentum.flip(-1), demand)
+    joint = hamiltonian.numerical_hamiltonian_and_drifts(
+        momentum, momentum.flip(-1), demand
+    )
 
     assert value.shape == (4, 3, 11)
     for scenario in range(4):
-        looped = hamiltonian.numerical_hamiltonian(
-            momentum[scenario], momentum[scenario].flip(-1), demand[scenario]
-        )
+        inputs = (momentum[scenario], momentum[scenario].flip(-1), demand[scenario])
+        looped = hamiltonian.numerical_hamiltonian(*inputs)
         assert torch.equal(value[scenario], looped)
+        looped_joint = hamiltonian.numerical_hamiltonian_and_drifts(*inputs)
+        for batched, single in zip(joint, looped_joint, strict=True):
+            assert torch.equal(batched[scenario], single)
 
 
 def test_methods_preserve_device_and_dtype(
@@ -517,12 +522,12 @@ def test_methods_never_synchronise(
 
 
 OPERATIONS = {
-    ("order_rate", "numerical_hamiltonian"): 38,
+    ("order_rate", "numerical_hamiltonian"): 40,
     ("order_rate", "upwind_drifts"): 27,
-    ("order_rate", "numerical_hamiltonian_and_drifts"): 45,
-    ("linear_quadratic", "numerical_hamiltonian"): 29,
+    ("order_rate", "numerical_hamiltonian_and_drifts"): 47,
+    ("linear_quadratic", "numerical_hamiltonian"): 31,
     ("linear_quadratic", "upwind_drifts"): 21,
-    ("linear_quadratic", "numerical_hamiltonian_and_drifts"): 36,
+    ("linear_quadratic", "numerical_hamiltonian_and_drifts"): 38,
 }
 """Tensor operations of one call on 3 nodes of 401 points with a fill tensor."""
 
@@ -544,6 +549,28 @@ def test_operation_counts_are_fixed(
     count = count_operations(kind_name, method, operation_counter)
 
     assert count == OPERATIONS[kind_name, method]
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["numerical_hamiltonian", "upwind_drifts", "numerical_hamiltonian_and_drifts"],
+)
+def test_methods_use_no_fused_operation(
+    kind: str, method: str, operation_counter: OperationCounter
+) -> None:
+    hamiltonian = FACTORIES[kind][0]()
+    momentum, demand, fill = node_inputs(seed=24)
+
+    with operation_counter() as operations:
+        getattr(hamiltonian, method)(momentum, momentum.flip(-1), demand, fill)
+
+    # The vector and the scalar path of a fused kernel may round differently,
+    # and which elements take which path depends on the length of the tensor.
+    # On Apple silicon that broke the bit equality of batched and looped
+    # calls, which `test_per_node_inputs_broadcast_over_scenarios_and_the_grid`
+    # asserts.
+    fused = [name for name in operations if "addcmul" in name or "addcdiv" in name]
+    assert fused == []
 
 
 def test_joint_call_costs_fewer_operations_than_the_separate_calls(
