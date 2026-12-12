@@ -1349,6 +1349,137 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* Solvers: damped fixed-point iteration on the mean-target game.      */
+  /* ------------------------------------------------------------------ */
+
+  /** Index of the relaxation that converged in the fewest iterations, or -1. */
+  function fastestColumn(columns, row) {
+    let best = -1;
+    columns.forEach((column, index) => {
+      if (column.converged[row] && (best < 0 || column.iterations[row] < columns[best].iterations[row])) best = index;
+    });
+    return best;
+  }
+
+  function renderSolvers(container, data) {
+    const columns = data.columns;
+    const bar = html("div", { class: "mf-toolbar" }, container);
+    html("span", { class: "mf-toolbar__label" }, bar, "Weight θ");
+    const group = html("div", { class: "mf-segmented", role: "group", "aria-label": "Weight of the mean" }, bar);
+    const choices = data.mean_weights.map((weight, index) => button(group, String(weight), () => select(index), index === 0));
+    const legend = html("div", { class: "mf-legend mf-legend--wide" }, container);
+    html("span", { class: "mf-key mf-key--heat" }, legend, "fewer iterations");
+    html("span", { class: "mf-key mf-key--scheme" }, legend, "solved mean");
+    html("span", { class: "mf-key mf-key--exact" }, legend, "closed form");
+    const layout = html("div", { class: "mf-split" }, container);
+    const left = html("div", {}, layout);
+    const right = html("div", {}, layout);
+    const facts = html("div", { class: "mf-facts" }, container);
+    const tip = tooltip(container);
+    let chosen = 0;
+
+    function heatTable() {
+      const [width, height] = [340, 250];
+      const [l, r, t, b] = [52, 8, 30, 40];
+      const cellWidth = (width - l - r) / columns.length;
+      const cellHeight = (height - t - b) / data.mean_weights.length;
+      const chart = svg("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": "Number of fixed-point iterations for each weight of the mean and each relaxation, a cross where the solve did not converge", class: "mf-svg" });
+      const title = svg("text", { x: l, y: t - 16, class: "mf-axis-label" }, chart);
+      title.textContent = `iterations to residual ${formatResidual(data.tol)}`;
+      columns.forEach((column, j) => {
+        const label = svg("text", { x: l + (j + 0.5) * cellWidth, y: height - b + 16, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+        label.textContent = String(column.relaxation);
+      });
+      const axis = svg("text", { x: (l + width - r) / 2, y: height - 4, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+      axis.textContent = "relaxation ω";
+      data.mean_weights.forEach((weight, i) => {
+        const y = t + i * cellHeight;
+        const label = svg("text", { x: l - 8, y: y + cellHeight / 2, class: "mf-axis-label", "text-anchor": "end", dy: "0.35em" }, chart);
+        label.textContent = `θ = ${weight}`;
+        columns.forEach((column, j) => {
+          const x = l + j * cellWidth;
+          const converged = column.converged[i];
+          const share = converged ? 0.1 + 0.5 * (1 - column.iterations[i] / data.max_iter) : 0;
+          const cell = svg("rect", { x: x + 1.5, y: y + 1.5, width: cellWidth - 3, height: cellHeight - 3, rx: 4, class: i === chosen ? "mf-heat mf-heat--chosen" : "mf-heat", style: `fill-opacity: ${share.toFixed(2)}` }, chart);
+          const text = svg("text", { x: x + cellWidth / 2, y: y + cellHeight / 2, class: "mf-heat__label", "text-anchor": "middle", dy: "0.35em" }, chart);
+          text.textContent = converged ? String(column.iterations[i]) : "×";
+          for (const element of [cell, text]) {
+            element.addEventListener("click", () => select(i));
+            element.addEventListener("pointermove", (event) =>
+              tip.show([`θ = ${weight}, ω = ${column.relaxation}`, converged ? `converged in ${column.iterations[i]} iterations` : `not converged in ${data.max_iter}`, `residual ${formatResidual(column.residual[i])}`], event.clientX, event.clientY)
+            );
+            element.addEventListener("pointerleave", () => tip.hide());
+          }
+        });
+      });
+      left.replaceChildren(chart);
+    }
+
+    function meanChart() {
+      const [width, height] = [340, 250];
+      const [l, r, t, b] = [40, 12, 30, 40];
+      const ts = data.times;
+      const exact = data.exact_mean[chosen];
+      // Every converged relaxation reaches the same fixed point, so one line shows it.
+      const best = fastestColumn(columns, chosen);
+      const solved = best < 0 ? null : columns[best].mean[chosen];
+      const values = solved ? [...exact, ...solved] : exact;
+      const [low, high] = [Math.min(...values), Math.max(...values)];
+      const pad = 0.08 * (high - low || 1);
+      const x = (time) => l + ((width - l - r) * (time - ts[0])) / (ts[ts.length - 1] - ts[0]);
+      const y = (value) => height - b - ((height - t - b) * (value - low + pad)) / (high - low + 2 * pad);
+      const path = (ys) => ts.map((time, index) => `${index ? "L" : "M"}${x(time).toFixed(1)},${y(ys[index]).toFixed(1)}`).join("");
+      const chart = svg("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": `Mean inventory of the solved equilibrium and of the closed form for weight ${data.mean_weights[chosen]}`, class: "mf-svg" });
+      const title = svg("text", { x: l, y: t - 16, class: "mf-axis-label" }, chart);
+      title.textContent = `mean inventory, θ = ${data.mean_weights[chosen]}`;
+      const step = high - low > 1.5 ? 0.5 : high - low > 0.6 ? 0.2 : 0.1;
+      for (let tick = Math.ceil((low - pad) / step) * step; tick <= high + pad; tick += step) {
+        svg("line", { x1: l, x2: width - r, y1: y(tick), y2: y(tick), class: "mf-grid" }, chart);
+        const label = svg("text", { x: l - 6, y: y(tick), class: "mf-axis-label", "text-anchor": "end", dy: "0.35em" }, chart);
+        label.textContent = format(Math.abs(tick) < 1e-9 ? 0 : tick, 1);
+      }
+      for (let tick = Math.ceil(ts[0] / 0.5) * 0.5; tick <= ts[ts.length - 1] + 1e-9; tick += 0.5) {
+        const label = svg("text", { x: x(tick), y: height - b + 16, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+        label.textContent = String(tick);
+      }
+      const axis = svg("text", { x: (l + width - r) / 2, y: height - 4, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+      axis.textContent = "time t";
+      svg("path", { d: path(exact), class: "mf-line mf-line--exact" }, chart);
+      if (solved) svg("path", { d: path(solved), class: "mf-line mf-line--scheme" }, chart);
+      chart.addEventListener("pointermove", (event) => {
+        const box = chart.getBoundingClientRect();
+        const time = ts[0] + ((((event.clientX - box.left) / box.width) * width - l) / (width - l - r)) * (ts[ts.length - 1] - ts[0]);
+        const k = nearestIndex(ts[0], ts[ts.length - 1], ts.length, time);
+        tip.show([`t = ${format(ts[k], 2)}`, `closed form ${format(exact[k], 3)}`, solved ? `solved ${format(solved[k], 3)}` : "not converged"], event.clientX, event.clientY);
+      });
+      chart.addEventListener("pointerleave", () => tip.hide());
+      right.replaceChildren(chart);
+    }
+
+    function draw() {
+      heatTable();
+      meanChart();
+      const best = fastestColumn(columns, chosen);
+      const exact = data.exact_mean[chosen];
+      const lines = [`θ = ${data.mean_weights[chosen]}`];
+      if (best < 0) lines.push(`no relaxation converged in ${data.max_iter} iterations`);
+      else {
+        const gap = Math.max(...columns[best].mean[chosen].map((value, k) => Math.abs(value - exact[k])));
+        lines.push(`fastest: ω = ${columns[best].relaxation} in ${columns[best].iterations[chosen]} iterations`, `largest gap to the closed form ${format(gap, 3)}`);
+      }
+      facts.replaceChildren(...lines.map((text) => html("span", {}, null, text)));
+    }
+
+    function select(index) {
+      chosen = index;
+      press(choices, chosen);
+      draw();
+    }
+
+    select(0);
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Mounting                                                            */
   /* ------------------------------------------------------------------ */
 
@@ -1364,6 +1495,7 @@
     network: renderNetwork,
     operators: renderOperators,
     quadrature: renderQuadrature,
+    solvers: renderSolvers,
     time_steps: renderTimeSteps,
     tridiagonal: renderTridiagonal,
   };
@@ -1401,6 +1533,7 @@
       logTicks,
       formatSeconds,
       formatResidual,
+      fastestColumn,
     };
   } else if (typeof document$ !== "undefined") {
     document$.subscribe(mountAll);

@@ -36,6 +36,7 @@ from torch import nn
 import meanflux
 from meanflux import (
     FiniteHorizonProblem,
+    FixedPointSolver,
     Grid,
     LinearQuadraticHamiltonian,
     MeanTargetCouplingCost,
@@ -209,10 +210,27 @@ def module_inputs_finite_horizon_problem(device: torch.device) -> list[ModuleInp
     ]
 
 
+def module_inputs_fixed_point_solver(device: torch.device) -> list[ModuleInput]:
+    problems = module_inputs_finite_horizon_problem(device)
+    return [
+        ModuleInput(
+            lambda: FixedPointSolver(max_iter=2),
+            forward_input=(problems[2].constructor(),),
+            desc="coupled",
+        ),
+        ModuleInput(
+            lambda: FixedPointSolver(relaxation=0.5, max_iter=1),
+            forward_input=(problems[1].constructor(),),
+            desc="parameters",
+        ),
+    ]
+
+
 module_db: list[ModuleInfo] = [
     ModuleInfo(
         FiniteHorizonProblem, module_inputs_func=module_inputs_finite_horizon_problem
     ),
+    ModuleInfo(FixedPointSolver, module_inputs_func=module_inputs_fixed_point_solver),
     ModuleInfo(
         LinearQuadraticHamiltonian,
         module_inputs_func=module_inputs_linear_quadratic_hamiltonian,

@@ -87,8 +87,8 @@ Every equilibrium solver derives from `Solver` and runs with
 one flag, iteration count and residual per scenario, held on the device.
 A converged scenario is frozen, so a batched solve returns what each
 scenario would give alone, and the host reads one value every
-`check_interval` iterations. The first solver, and a figure of its
-convergence per scenario, come with the finite-horizon problem.
+`check_interval` iterations. The solvers themselves, with a figure of
+their convergence per scenario, are in [`meanflux.solvers`](solvers.md).
 
 ::: meanflux.core.solver_base
     options:
