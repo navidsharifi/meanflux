@@ -88,10 +88,11 @@ iteration of <code>FixedPointSolver</code>, on the workload of the solver
 benchmark, measured with MeanFlux on the CPU of the docs build. The memory
 of the tensors a solve allocates depends on the shapes only, and on a GPU
 <code>torch.cuda.max_memory_allocated</code> reports the same peak up to
-the rounding of the allocator. The dashed line marks the outputs. Each
-halving of the chunk doubles the operations, so on a GPU, where a small
-solve is bound by kernel launches, the largest chunk that fits in memory
-is the fastest. Choose a chunk size, and hover for values.</p>
+the rounding of the allocator. The dashed line marks the outputs. The
+operations grow with the number of chunks, since each chunk runs the sweeps
+of a whole solve. On a GPU, where a small solve is bound by kernel
+launches, the largest chunk that fits in memory is therefore the fastest.
+Choose a chunk size, and hover for values.</p>
 
 ```python
 solver = FixedPointSolver(tol=1e-10, chunk_size=256)

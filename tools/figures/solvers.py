@@ -16,8 +16,10 @@ with one launch. The counts depend on the shapes and the device type only.
 
 A third figure solves the same workload in chunks of scenarios, and
 records the peak memory of the tensors a solve allocates, in trajectories
-of one scenario, next to its tensor operations. Both depend on the shapes
-only, so the CPU of the docs build measures what a GPU would hold.
+of one scenario, next to its tensor operations. The peak depends on the
+shapes only, so the CPU of the docs build measures what a GPU would hold.
+The operations also depend on the reduction levels that the tridiagonal
+solver picks from the number of CPU threads.
 """
 
 from dataclasses import replace

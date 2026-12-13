@@ -68,7 +68,10 @@ checked by the linter or by `tests/test_architecture.py`.
 - A GPU solve of a few hundred systems is bound by the number of kernels
   it launches, so count the tensor operations of a routine and pin them
   in a test. `tests/conftest.py` provides `operation_counter` for this.
-  The count depends on shapes only, which a wall-clock time does not.
+  The count is fixed by the shapes, which a wall-clock time is not. The
+  one exception is the tridiagonal solver, which picks its reduction levels
+  from the number of systems and of CPU threads, so compare counts between
+  equal shapes only, and never as a ratio between two batch sizes.
 - When the fastest algorithm depends on the batch size or the device,
   choose it from shapes and device properties, never from tensor values.
 - Inheritance follows PyTorch. A class that holds a tensor or defines a

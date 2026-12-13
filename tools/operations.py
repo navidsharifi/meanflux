@@ -3,12 +3,15 @@
 A GPU solve of a few hundred systems is bound by the number of kernels it
 launches, and every operation that computes something launches at least
 one. A conversion of a tensor to a Python value makes the host wait for the
-device. Both counts depend on shapes only, so they are the same on every
-machine, which a wall-clock time is not. The test suite pins them
+device. Both counts are fixed by the shapes and by the algorithm that a
+routine picks for the device, which a wall-clock time is not. The one
+routine that picks is `meanflux.numerics.solve_tridiagonal`, whose number
+of reduction levels follows the number of systems and of CPU threads or
+GPU multiprocessors. The test suite pins the counts
 (`operation_counter` and `host_sync_counter` in `tests/conftest.py`), and
-`tools.figures` reports them on the site. The peak memory of the tensors
-that a block allocates depends on shapes only as well, and
-`MemoryRecorder` measures it on any device, the CPU runners of CI included.
+`tools.figures` reports them on the site. `MemoryRecorder` measures the
+peak memory of the tensors that a block allocates on any device, the CPU
+runners of CI included.
 """
 
 import weakref

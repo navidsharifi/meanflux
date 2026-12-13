@@ -380,9 +380,12 @@ def test_chunks_trade_memory_for_operations(solver_figure: dict[str, Any]) -> No
     assert 11.0 * 64 < whole["peak"] <= 12.5 * 64
     # The outputs of every scenario and the peak of a solve of one chunk.
     assert outputs < halves["peak"] <= outputs + 13 * 32
-    # A chunk costs the operations of a solve, three copies and the
-    # concatenation of the statuses.
-    assert 1.9 * whole["operations"] < halves["operations"] < 2 * whole["operations"]
+    # Each chunk costs a solve of its size and three copies, and the
+    # outputs and statuses six operations more. The tridiagonal solver picks
+    # its reduction levels from the number of systems and of CPU threads, so
+    # a solve of half the batch costs at most the operations of the whole
+    # one, and how much less depends on the machine.
+    assert whole["operations"] < halves["operations"] <= 2 * whole["operations"] + 12
 
 
 def test_newton_residual_falls_quadratically_to_rounding() -> None:
