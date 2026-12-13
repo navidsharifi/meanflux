@@ -71,6 +71,44 @@ number of reduction levels, which is tuned for replays. A replay therefore
 differs from the eager solve by rounding only. The benchmarks of the
 repository time the eager solve and its replay side by side.
 
+## Large scenario sets
+
+At its peak a solve holds about 12.5 trajectories of shape
+`(B, 1, Nt + 1, Nx)`, most of them in the residual of the discrete system.
+With `chunk_size` $c$ the solver flattens the batch, solves $c$ scenarios
+at a time and writes each chunk into the value, density and order rate it
+returns. The peak then falls to about $3B + 12.5c$ trajectories of one
+scenario, and the three outputs are its floor. Each chunk stops on its own
+convergence flags, and the result equals the solve of the whole batch to
+rounding.
+
+<div class="mf-figure" data-figure="solver-chunks" data-src="../../assets/figures/solvers.json"></div>
+<p class="mf-caption">Peak memory and tensor operations of a solve with one
+iteration of <code>FixedPointSolver</code>, on the workload of the solver
+benchmark, measured with MeanFlux on the CPU of the docs build. The memory
+of the tensors a solve allocates depends on the shapes only, and on a GPU
+<code>torch.cuda.max_memory_allocated</code> reports the same peak up to
+the rounding of the allocator. The dashed line marks the outputs. The
+operations grow with the number of chunks, since each chunk runs the sweeps
+of a whole solve. On a GPU, where a small solve is bound by kernel
+launches, the largest chunk that fits in memory is therefore the fastest.
+Choose a chunk size, and hover for values.</p>
+
+```python
+solver = FixedPointSolver(tol=1e-10, chunk_size=256)
+result = solver.solve(problem)  # problem.batch_shape == (4096,)
+```
+
+With a budget of $M$ bytes and $s$ bytes per trajectory of one scenario,
+$s = 8 (N_t + 1) N_x$ in `float64`, the chunk size
+
+$$
+c \le \frac{M / s - 3B}{13}
+$$
+
+stays within the budget. The test suite pins this bound on the CPU of
+every CI runner.
+
 ## Fixed-point iteration
 
 ::: meanflux.solvers.fixed_point

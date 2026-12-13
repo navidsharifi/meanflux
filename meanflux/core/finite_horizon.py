@@ -217,14 +217,43 @@ class FiniteHorizonProblem(nn.Module):
     @property
     def batch_shape(self) -> torch.Size:
         """Broadcast batch shape of the tensors, the batch shape of a solve."""
-        return torch.Size(torch.broadcast_shapes(*self._batch_shapes()))
+        return torch.Size(torch.broadcast_shapes(*self._batch_shapes().values()))
 
-    def _batch_shapes(self) -> list[torch.Size]:
-        """Return the batch shape of every tensor, without the node and grid."""
-        return [
-            *(tensor.shape[:-1] for tensor in self._per_node().values()),
-            *(tensor.shape[:-2] for tensor in self._on_grid().values()),
-        ]
+    def _batch_shapes(self) -> dict[str, torch.Size]:
+        """Return the batch shape of every tensor, without the node and grid.
+
+        The keys are the names of `named_parameters` and `named_buffers`.
+        """
+        return {
+            **{name: tensor.shape[:-1] for name, tensor in self._per_node().items()},
+            **{name: tensor.shape[:-2] for name, tensor in self._on_grid().items()},
+        }
+
+    def _scenario_tensors(self) -> dict[str, torch.Tensor]:
+        """Return every batched tensor with its batch flattened to one dimension.
+
+        Each tensor with a batch shape is broadcast to `batch_shape`, which
+        is flattened to a leading dimension of `batch_shape.numel()`
+        scenarios, so that a slice of that dimension selects scenarios. The
+        keys are those of `named_parameters` and `named_buffers`, the form
+        that `torch.func.functional_call` takes. Tensors without a batch
+        shape broadcast against any selection and are left out. A tensor
+        that broadcasts over part of the batch is copied, which costs at
+        most one function on the grid per scenario.
+        """
+        batch_shape = self.batch_shape
+        tensors = self._per_node() | self._on_grid()
+        flattened = {}
+        for name, shape in self._batch_shapes().items():
+            if not shape:
+                continue
+            event = tensors[name].shape[len(shape) :]
+            flattened[name] = (
+                tensors[name]
+                .expand(*batch_shape, *event)
+                .reshape(batch_shape.numel(), *event)
+            )
+        return flattened
 
     def extra_repr(self) -> str:
         """Show the grids, which are plain attributes."""
@@ -270,7 +299,7 @@ class FiniteHorizonProblem(nn.Module):
                     f"({size},), got {tuple(shape)}."
                 )
         try:
-            torch.broadcast_shapes(*self._batch_shapes())
+            torch.broadcast_shapes(*self._batch_shapes().values())
         except RuntimeError as error:
             raise ValueError(f"Batch shapes do not broadcast: {error}") from error
         if not validate:

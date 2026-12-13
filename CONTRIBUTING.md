@@ -58,14 +58,20 @@ checked by the linter or by `tests/test_architecture.py`.
   default.
 - No Python loop over nodes or scenarios. A loop over time steps or over
   the levels of an algorithm is fine when its length follows from tensor
-  shapes and each iteration works on the whole batch at once.
+  shapes and each iteration works on the whole batch at once. The one
+  exception is the loop over chunks of a solver, which the caller turns
+  on with `chunk_size` to bound memory, and in which each iteration solves
+  a whole chunk.
 - No `.item()`, `.cpu()`, or Python `if` on a tensor value inside a solver
   iteration, because each of them forces the device to synchronise with
   the host. `tests/conftest.py` provides `host_sync_counter` to check this.
 - A GPU solve of a few hundred systems is bound by the number of kernels
   it launches, so count the tensor operations of a routine and pin them
   in a test. `tests/conftest.py` provides `operation_counter` for this.
-  The count depends on shapes only, which a wall-clock time does not.
+  The count is fixed by the shapes, which a wall-clock time is not. The
+  one exception is the tridiagonal solver, which picks its reduction levels
+  from the number of systems and of CPU threads, so compare counts between
+  equal shapes only, and never as a ratio between two batch sizes.
 - When the fastest algorithm depends on the batch size or the device,
   choose it from shapes and device properties, never from tensor values.
 - Inheritance follows PyTorch. A class that holds a tensor or defines a
@@ -100,8 +106,12 @@ checked by the linter or by `tests/test_architecture.py`.
   values, so a solve with a fixed number of iterations can be captured in
   a CUDA graph. A GPU test captures it with `tools.cuda_graphs.capture`,
   changes the data in place, and compares the replay with the eager solve
-  run under `as_if_captured`, which must agree bit for bit. Another GPU
-  test pins its peak memory in trajectories.
+  run under `as_if_captured`, which must agree bit for bit.
+- The peak memory of a solver is pinned in trajectories with
+  `tools.operations.MemoryRecorder`, which counts the storage of the
+  tensors a block allocates on any device, so the budget holds on the CPU
+  runners of CI. A GPU test checks that it agrees with
+  `torch.cuda.max_memory_allocated`.
 
 ## Naming
 

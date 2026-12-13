@@ -111,6 +111,16 @@
     return ticks;
   }
 
+  /** Ticks from zero at a step of 1, 2 or 5 times a power of ten, the last at or above `high`. */
+  function linearTicks(high, count = 4) {
+    const rough = high / count;
+    const power = Math.floor(Math.log10(rough));
+    const step = [1, 2, 5, 10].map((factor) => Number(`${factor}e${power}`)).find((value) => value >= rough);
+    const ticks = [];
+    for (let index = 0; index * step < high + step; index++) ticks.push(Number((index * step).toPrecision(12)));
+    return ticks;
+  }
+
   /** A duration in seconds with the unit that keeps it between 1 and 1000. */
   function formatSeconds(seconds) {
     const units = [[1, "s"], [1e-3, "ms"], [1e-6, "µs"], [1e-9, "ns"]];
@@ -1526,6 +1536,88 @@
     ].forEach((text) => html("span", {}, facts, text));
   }
 
+  /** Peak memory in percent of one chunk, and operations as a multiple of it. */
+  function chunkTradeOff(rows, index) {
+    const [whole, row] = [rows[0], rows[index]];
+    return {
+      memory: Math.round((1000 * row.peak) / whole.peak) / 10,
+      operations: Math.round((10 * row.operations) / whole.operations) / 10,
+    };
+  }
+
+  function renderSolverChunks(container, data) {
+    const chunks = data.chunks;
+    const rows = chunks.rows;
+    const outputs = 3 * chunks.scenarios;
+    const bar = html("div", { class: "mf-toolbar" }, container);
+    html("span", { class: "mf-toolbar__label" }, bar, "Chunk size");
+    const group = html("div", { class: "mf-segmented", role: "group", "aria-label": "Chunk size" }, bar);
+    const choices = rows.map((row, index) => button(group, String(row.chunk_size), () => select(index), index === 0));
+    const legend = html("div", { class: "mf-legend mf-legend--wide" }, container);
+    html("span", { class: "mf-key mf-key--exact" }, legend, `outputs of all ${chunks.scenarios} scenarios`);
+    const layout = html("div", { class: "mf-split" }, container);
+    const facts = html("div", { class: "mf-facts" }, container);
+    const tip = tooltip(container);
+    const megabytes = (row) => (row.peak * chunks.trajectory_bytes) / 1e6;
+    const describe = (row) => [
+      `chunk size ${row.chunk_size}, ${row.chunks} ${row.chunks === 1 ? "chunk" : "chunks"}`,
+      `peak ${format(row.peak, 1)} trajectories (${format(megabytes(row), 1)} MB)`,
+      `${format(row.operations, 0)} tensor operations`,
+    ];
+    const panels = [
+      { key: "peak", title: "peak memory, trajectories of one scenario", floor: outputs },
+      { key: "operations", title: "tensor operations per solve", floor: null },
+    ];
+    const bars = panels.map((panel, series) => {
+      const [width, height] = [340, 240];
+      const [left, right, top, bottom] = [52, 8, 26, 40];
+      const ticks = linearTicks(Math.max(...rows.map((row) => row[panel.key])));
+      const high = ticks[ticks.length - 1];
+      const y = (value) => height - bottom - ((height - top - bottom) * value) / high;
+      const band = (width - left - right) / rows.length;
+      const chart = svg("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": `${panel.title} against the chunk size`, class: "mf-svg" }, html("div", {}, layout));
+      const title = svg("text", { x: left, y: top - 12, class: "mf-axis-label" }, chart);
+      title.textContent = panel.title;
+      ticks.forEach((value) => {
+        svg("line", { x1: left, x2: width - right, y1: y(value), y2: y(value), class: "mf-grid" }, chart);
+        const label = svg("text", { x: left - 6, y: y(value), class: "mf-axis-label", "text-anchor": "end", dy: "0.35em" }, chart);
+        label.textContent = value >= 1e4 ? `${format(value / 1e3, 0)}k` : format(value, 0);
+      });
+      const axis = svg("text", { x: (left + width - right) / 2, y: height - 4, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+      axis.textContent = "chunk size";
+      const drawn = rows.map((row, index) => {
+        const x = left + index * band + band * 0.18;
+        const rect = svg("rect", { x, y: y(row[panel.key]), width: band * 0.64, height: y(0) - y(row[panel.key]), rx: 3, class: "mf-bar", style: `fill: var(--mf-series-${series})` }, chart);
+        const label = svg("text", { x: x + band * 0.32, y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+        label.textContent = String(row.chunk_size);
+        rect.addEventListener("pointermove", (event) => tip.show(describe(row), event.clientX, event.clientY));
+        rect.addEventListener("pointerleave", () => tip.hide());
+        rect.addEventListener("click", () => select(index));
+        return rect;
+      });
+      if (panel.floor !== null) {
+        svg("line", { x1: left, x2: width - right, y1: y(panel.floor), y2: y(panel.floor), class: "mf-line mf-line--exact" }, chart);
+      }
+      return drawn;
+    });
+
+    function select(index) {
+      press(choices, index);
+      bars.forEach((drawn) => drawn.forEach((rect, point) => rect.classList.toggle("mf-bar--active", point === index)));
+      const change = chunkTradeOff(rows, index);
+      const row = rows[index];
+      facts.replaceChildren();
+      [
+        `${row.chunks} ${row.chunks === 1 ? "chunk" : "chunks"} of ${row.chunk_size} scenarios`,
+        `peak ${format(change.memory, 1)}% of one chunk`,
+        `operations ×${format(change.operations, 1)}`,
+        `${chunks.scenarios} scenarios, ${chunks.size} points, ${chunks.steps} steps`,
+      ].forEach((text) => html("span", {}, facts, text));
+    }
+
+    select(0);
+  }
+
   /* ------------------------------------------------------------------ */
   /* Mounting                                                            */
   /* ------------------------------------------------------------------ */
@@ -1543,6 +1635,7 @@
     operators: renderOperators,
     quadrature: renderQuadrature,
     solvers: renderSolvers,
+    "solver-chunks": renderSolverChunks,
     "solver-launches": renderSolverLaunches,
     time_steps: renderTimeSteps,
     tridiagonal: renderTridiagonal,
@@ -1579,10 +1672,12 @@
       coveredWidth,
       logScale,
       logTicks,
+      linearTicks,
       formatSeconds,
       formatResidual,
       fastestColumn,
       shares,
+      chunkTradeOff,
     };
   } else if (typeof document$ !== "undefined") {
     document$.subscribe(mountAll);

@@ -53,7 +53,12 @@ def small_benchmarks(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.usefixtures("small_benchmarks")
-def test_every_figure_writes_one_json_file(tmp_path: Path) -> None:
+def test_every_figure_writes_one_json_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The sweep over chunk sizes is checked by its own test.
+    monkeypatch.setattr(solvers, "_CHUNK_SIZES", (64,))
+
     paths = render(tmp_path)
 
     assert sorted(path.name for path in paths) == sorted(
@@ -292,9 +297,13 @@ def test_coupling_figure_means_rise_with_the_weight_toward_their_limits() -> Non
 
 @pytest.fixture(scope="module")
 def solver_figure() -> dict[str, Any]:
-    """Return the solver figure with the plain iteration only, one solve."""
+    """Return the solver figure with the plain iteration only, one solve.
+
+    The chunked solves run in one and in two chunks only.
+    """
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(solvers, "_RELAXATIONS", (1.0,))
+        patch.setattr(solvers, "_CHUNK_SIZES", (64, 32))
         return solvers.figure()
 
 
@@ -356,6 +365,27 @@ def test_launch_parts_add_up_to_one_iteration_of_the_solver(
     # The tridiagonal solves of the Newton iterations are the largest part.
     assert max(counts, key=counts.__getitem__) == "tridiagonal"
     assert counts["tridiagonal"] % (data["steps"] * data["newton_iterations"]) == 0
+
+
+def test_chunks_trade_memory_for_operations(solver_figure: dict[str, Any]) -> None:
+    data = solver_figure["chunks"]
+    whole, halves = data["rows"]
+    outputs = 3 * data["scenarios"]
+
+    assert (data["scenarios"], data["size"], data["steps"]) == (64, 201, 10)
+    assert data["trajectory_bytes"] == 8 * (data["steps"] + 1) * data["size"]
+    assert (whole["chunk_size"], whole["chunks"]) == (64, 1)
+    assert (halves["chunk_size"], halves["chunks"]) == (32, 2)
+    # The peak of a whole solve, within the budget of 12.5 trajectories.
+    assert 11.0 * 64 < whole["peak"] <= 12.5 * 64
+    # The outputs of every scenario and the peak of a solve of one chunk.
+    assert outputs < halves["peak"] <= outputs + 13 * 32
+    # Each chunk costs a solve of its size and three copies, and the
+    # outputs and statuses six operations more. The tridiagonal solver picks
+    # its reduction levels from the number of systems and of CPU threads, so
+    # a solve of half the batch costs at most the operations of the whole
+    # one, and how much less depends on the machine.
+    assert whole["operations"] < halves["operations"] <= 2 * whole["operations"] + 12
 
 
 def test_newton_residual_falls_quadratically_to_rounding() -> None:
@@ -620,3 +650,50 @@ def test_browser_helper_gives_the_share_of_each_part_in_percent() -> None:
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
 def test_browser_script_is_valid_javascript() -> None:
     subprocess.run(["node", "--check", str(SCRIPT)], check=True)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_browser_helper_compares_a_chunk_size_with_one_chunk() -> None:
+    rows = [
+        {"peak": 700.0, "operations": 12000},
+        {"peak": 350.0, "operations": 23000},
+        {"peak": 280.0, "operations": 94000},
+    ]
+    check = f"""
+    const figures = require({json.dumps(str(SCRIPT))});
+    const rows = {json.dumps(rows)};
+    console.log(JSON.stringify([0, 1, 2].map((i) => figures.chunkTradeOff(rows, i))));
+    """
+
+    result = subprocess.run(
+        ["node", "-e", check], capture_output=True, encoding="utf-8", check=True
+    )
+
+    assert json.loads(result.stdout) == [
+        {"memory": 100, "operations": 1},
+        {"memory": 50, "operations": 1.9},
+        {"memory": 40, "operations": 7.8},
+    ]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_browser_helper_gives_round_linear_ticks_from_zero() -> None:
+    check = f"""
+    const figures = require({json.dumps(str(SCRIPT))});
+    const highs = [715.8, 93902, 1, 0.3, 8];
+    console.log(JSON.stringify(highs.map((high) => figures.linearTicks(high))));
+    """
+
+    result = subprocess.run(
+        ["node", "-e", check], capture_output=True, encoding="utf-8", check=True
+    )
+
+    # Steps of 1, 2 or 5 times a power of ten, and the last tick covers the
+    # largest value.
+    assert json.loads(result.stdout) == [
+        [0, 200, 400, 600, 800],
+        [0, 50000, 100000],
+        [0, 0.5, 1],
+        [0, 0.1, 0.2, 0.3],
+        [0, 2, 4, 6, 8],
+    ]

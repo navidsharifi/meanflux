@@ -13,6 +13,13 @@ workload of the solver benchmark, 64 scenarios on 201 points and 10 steps,
 split by where they are spent. On a GPU every operation is at least one
 kernel launch, and a solve captured in a CUDA graph replays all of them
 with one launch. The counts depend on the shapes and the device type only.
+
+A third figure solves the same workload in chunks of scenarios, and
+records the peak memory of the tensors a solve allocates, in trajectories
+of one scenario, next to its tensor operations. The peak depends on the
+shapes only, so the CPU of the docs build measures what a GPU would hold.
+The operations also depend on the reduction levels that the tridiagonal
+solver picks from the number of CPU threads.
 """
 
 from dataclasses import replace
@@ -30,9 +37,9 @@ from meanflux.numerics import (
 )
 from tests.instances import MEAN_TARGET, MEAN_TARGET_GAME, batched_problem
 from tests.oracles import linear_quadratic_equilibrium
-from tools.operations import OperationRecorder
+from tools.operations import MemoryRecorder, OperationRecorder
 
-__all__ = ["column", "figure", "launches"]
+__all__ = ["chunks", "column", "figure", "launches"]
 
 _MEAN_WEIGHTS = (-2.0, -1.0, 0.0, 0.5, 1.0)
 _GAME = replace(MEAN_TARGET, horizon=2.0, steps=10, size=57)
@@ -43,6 +50,7 @@ _NEWTON_ITERATIONS = 8
 _DIGITS = 4
 _LAUNCH_SCENARIOS = 64
 _LAUNCH_GAME = replace(MEAN_TARGET, size=201, steps=10)
+_CHUNK_SIZES = (64, 32, 16, 8)
 
 
 def _problem() -> FiniteHorizonProblem:
@@ -90,6 +98,15 @@ def _operations(call: Any) -> int:
     return len(recorder.names)
 
 
+def _launch_problem() -> FiniteHorizonProblem:
+    """Return the workload of the solver benchmark, one scenario per weight."""
+    deviation_cost = MEAN_TARGET_GAME["coupling_deviation_cost"]
+    weights = torch.linspace(-1.0, 1.0, _LAUNCH_SCENARIOS).tolist()
+    return batched_problem(
+        [replace(_LAUNCH_GAME, coupling=(deviation_cost, w)) for w in weights]
+    )
+
+
 def launches() -> dict[str, Any]:
     """Count the tensor operations of one iteration of the solver, by part.
 
@@ -100,11 +117,7 @@ def launches() -> dict[str, Any]:
         iterations of the HJB steps, the Fokker-Planck steps, and the
         coupling cost, the update and the residual.
     """
-    deviation_cost = MEAN_TARGET_GAME["coupling_deviation_cost"]
-    weights = torch.linspace(-1.0, 1.0, _LAUNCH_SCENARIOS).tolist()
-    problem = batched_problem(
-        [replace(_LAUNCH_GAME, coupling=(deviation_cost, w)) for w in weights]
-    )
+    problem = _launch_problem()
     solver = FixedPointSolver(max_iter=1, tol=1e-300, check_interval=2)
     newton = solver.newton_iterations
     steps = _LAUNCH_GAME.steps
@@ -167,13 +180,54 @@ def launches() -> dict[str, Any]:
     }
 
 
+def chunks() -> dict[str, Any]:
+    """Measure the peak memory and the operations of a solve in chunks.
+
+    Each solve runs the first sweeps and one iteration, which reaches the
+    peak of every later iteration.
+
+    Returns:
+        The shape of the workload, the bytes of one trajectory of one
+        scenario, and per chunk size the number of chunks, the peak memory
+        in trajectories of one scenario and the tensor operations.
+    """
+    problem = _launch_problem()
+    grid = problem.grid
+    trajectory = (
+        problem.initial_density.element_size() * problem.time_grid.size * grid.size
+    )
+    rows = []
+    for chunk_size in _CHUNK_SIZES:
+        solver = FixedPointSolver(
+            max_iter=1, tol=1e-300, check_interval=2, chunk_size=chunk_size
+        )
+        with MemoryRecorder() as memory, OperationRecorder() as operations:
+            solver.solve(problem)
+        rows.append(
+            {
+                "chunk_size": chunk_size,
+                "chunks": -(-_LAUNCH_SCENARIOS // chunk_size),
+                "peak": round(memory.max_memory_allocated / trajectory, 1),
+                "operations": len(operations.names),
+            }
+        )
+    return {
+        "scenarios": _LAUNCH_SCENARIOS,
+        "size": grid.size,
+        "steps": _LAUNCH_GAME.steps,
+        "trajectory_bytes": trajectory,
+        "rows": rows,
+    }
+
+
 def figure() -> dict[str, Any]:
     """Return the data of the solver figure.
 
     Returns:
         The time points, the weights of the mean, the options of the solver,
-        one column per relaxation, the exact mean per weight, and the
-        operations of one iteration by part (`launches`).
+        one column per relaxation, the exact mean per weight, the
+        operations of one iteration by part (`launches`), and the memory and
+        operations of a solve in chunks (`chunks`).
     """
     exact = [
         linear_quadratic_equilibrium(
@@ -194,4 +248,5 @@ def figure() -> dict[str, Any]:
         "columns": [column(relaxation) for relaxation in _RELAXATIONS],
         "exact_mean": [[round(value, _DIGITS) for value in row] for row in exact],
         "launches": launches(),
+        "chunks": chunks(),
     }

@@ -260,6 +260,12 @@ def module_inputs_fixed_point_solver(device: torch.device) -> list[ModuleInput]:
             desc="parameters",
         ),
         ModuleInput(
+            # Two chunks of one scenario, each solved with swapped tensors.
+            lambda: FixedPointSolver(relaxation=0.5, max_iter=1, chunk_size=1),
+            forward_input=(problems[1].constructor(),),
+            desc="chunks",
+        ),
+        ModuleInput(
             lambda: FixedPointSolver(relaxation=0.5, max_iter=2),
             forward_input=(problems[3].constructor(),),
             desc="every-coefficient-a-parameter",
