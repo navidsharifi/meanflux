@@ -85,7 +85,10 @@ checked by the linter or by `tests/test_architecture.py`.
   against it, and a new numerical routine is tested against a closed-form
   solution or a dense linear-algebra reference in `tests/oracles.py`.
 - Mass conservation, non-negativity of the density and monotonicity of the
-  scheme are tested as invariants, not assumed.
+  scheme are tested as invariants, not assumed. The properties of the
+  solvers in `tests/solvers/test_properties.py` are Hypothesis tests that
+  also replay the named games of `tests/instances.py`. A new solver joins
+  `SOLVERS` there, and a game that breaks a solver joins `INSTANCES`.
 
 ## Naming
 

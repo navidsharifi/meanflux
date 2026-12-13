@@ -14,20 +14,12 @@ the horizon.
 import math
 from typing import Any
 
+from tests.instances import MEAN_TARGET_GAME
 from tests.oracles import linear_quadratic_equilibrium
 
 __all__ = ["figure", "run"]
 
-_GAME: dict[str, Any] = {
-    "ordering_cost": 1.0,
-    "deviation_cost": 1.0,
-    "target": 2.0,
-    "coupling_deviation_cost": 2.0,
-    "demand": 0.5,
-    "volatility": 0.6,
-    "initial_mean": 0.0,
-    "initial_variance": 0.49,
-}
+_GAME = {key: value for key, value in MEAN_TARGET_GAME.items() if key != "mean_weight"}
 _HORIZON = 4.0
 _STEPS = 80
 _MEAN_WEIGHTS = (-1.0, 0.0, 0.5, 1.0)

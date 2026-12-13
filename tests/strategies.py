@@ -1,0 +1,92 @@
+"""Hypothesis strategies of finite-horizon games, and replay of named ones.
+
+The strategies draw small games, from both Hamiltonians and with or without
+a coupling, whose solves take a fraction of a second. `replay` adds the
+named instances of `tests/instances.py` as explicit examples, so a property
+is checked on every known hard regime on every run (lesson L30).
+"""
+
+from collections.abc import Callable, Iterable
+from typing import TypeVar
+
+from hypothesis import example, settings
+from hypothesis import strategies as st
+
+from tests.instances import HamiltonianKind, Instance
+
+__all__ = ["EXAMPLES", "batches", "instances", "replay"]
+
+# Each example solves a game, so the properties draw a tenth of the examples
+# of the active profile (10 by default, 200 with `thorough`).
+EXAMPLES = max(1, settings().max_examples // 10)
+
+_TestT = TypeVar("_TestT", bound=Callable[..., None])
+
+
+def replay(
+    name: str, values: Iterable[object], **fixed: object
+) -> Callable[[_TestT], _TestT]:
+    """Add one explicit Hypothesis example per value of the argument `name`."""
+
+    def decorate(test: _TestT) -> _TestT:
+        for value in values:
+            test = example(**{name: value}, **fixed)(test)
+        return test
+
+    return decorate
+
+
+_POSITIVE = st.floats(0.1, 2.0)
+
+
+@st.composite
+def instances(
+    draw: st.DrawFn,
+    like: Instance | None = None,
+    hamiltonian: HamiltonianKind | None = None,
+) -> Instance:
+    """Draw a small game.
+
+    Args:
+        draw: Hypothesis draw function.
+        like: Instance whose batch key the drawn game takes, if given.
+        hamiltonian: Kind of Hamiltonian, drawn if not given.
+    """
+    kinds: tuple[HamiltonianKind, ...] = ("linear_quadratic", "order_rate")
+    kind = draw(st.sampled_from(kinds)) if hamiltonian is None else hamiltonian
+    size = draw(st.integers(11, 31))
+    horizon = draw(st.floats(0.1, 1.0))
+    steps = draw(st.integers(2, 4))
+    coupled = draw(st.booleans())
+    if like is not None:
+        kind, size, horizon, steps = (
+            like.hamiltonian,
+            like.size,
+            like.horizon,
+            like.steps,
+        )
+        coupled = like.coupling is not None
+    last = st.floats(-2.0, 4.0) if kind == "linear_quadratic" else st.floats(0.5, 5.0)
+    return Instance(
+        name="drawn",
+        hamiltonian=kind,
+        costs=(draw(st.floats(0.5, 2.0)), draw(_POSITIVE), draw(last)),
+        demand=draw(st.floats(0.0, 1.5)),
+        volatility=draw(st.floats(0.1, 1.0)),
+        initial_mean=draw(st.floats(-3.0, 6.0)),
+        initial_variance=draw(st.just(0.0) | st.floats(0.05, 1.0)),
+        coupling=(
+            (draw(st.floats(0.0, 3.0)), draw(st.floats(-2.0, 1.0))) if coupled else None
+        ),
+        horizon=horizon,
+        steps=steps,
+        size=size,
+    )
+
+
+@st.composite
+def batches(draw: st.DrawFn) -> tuple[Instance, ...]:
+    """Draw two or three games that can be solved as one batch."""
+    first = draw(instances())
+    others = [draw(instances(like=first)) for _ in range(draw(st.integers(1, 2)))]
+    return (first, *others)
