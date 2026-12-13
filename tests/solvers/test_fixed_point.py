@@ -29,6 +29,7 @@ from tests.instances import INSTANCES, MEAN_TARGET_GAME, Instance
 from tests.oracles import linear_quadratic_equilibrium
 from tests.strategies import EXAMPLES, instances, replay
 from tests.tolerances import rounding_tolerance
+from tools.cuda_graphs import as_if_captured, capture
 
 GAME = MEAN_TARGET_GAME
 
@@ -440,6 +441,57 @@ def test_solve_has_no_synchronising_operator_on_a_gpu() -> None:
         solver.solve(problem)
     finally:
         torch.cuda.set_sync_debug_mode(previous)
+
+
+# A solve with a fixed number of iterations: the flags are never read.
+UNROLLED: dict[str, Any] = {"max_iter": 2, "tol": 1e-300, "check_interval": 5}
+
+
+@pytest.mark.gpu
+def test_a_captured_solve_replays_the_eager_solve_on_new_data() -> None:
+    problem = game_problem(device="cuda")
+    solver = FixedPointSolver(**UNROLLED)
+    graph, captured = capture(lambda: solver.solve(problem))
+    coupling = problem.coupling_cost
+    assert isinstance(coupling, MeanTargetCouplingCost)
+
+    coupling.mean_weight.fill_(-1.0)
+    graph.replay()
+    torch.cuda.synchronize()
+
+    with as_if_captured():
+        expected = solver.solve(problem)
+    for name in ("value", "density", "order_rate"):
+        assert torch.equal(getattr(captured, name), getattr(expected, name))
+    assert torch.equal(captured.status.residual, expected.status.residual)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(("scenarios", "steps"), [(64, 10), (16, 40)])
+def test_peak_gpu_memory_of_a_solve_stays_within_twelve_trajectories(
+    scenarios: int, steps: int
+) -> None:
+    # Measured 11.1 and 12.1 trajectories in total. The state of a solve is
+    # two trajectories, and the residual over all time points adds the rest.
+    grid = Grid(lower=-6.0, upper=8.0, size=201)
+    problem = game_problem(
+        grid=grid,
+        time_grid=TimeGrid(horizon=1.0, steps=steps),
+        device="cuda",
+        mean_weight=torch.linspace(-1.0, 1.0, scenarios, device="cuda")[
+            :, None
+        ].double(),
+    )
+    solver = FixedPointSolver(**UNROLLED)
+    solver.solve(problem)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_allocated()
+
+    solver.solve(problem)
+
+    trajectory = 8 * scenarios * (steps + 1) * grid.size
+    assert torch.cuda.max_memory_allocated() - before <= 12.5 * trajectory
 
 
 def test_operation_count_per_iteration_is_fixed(

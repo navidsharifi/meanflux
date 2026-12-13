@@ -337,6 +337,27 @@ def test_plain_iteration_diverges_only_for_the_strongly_monotone_weight(
             assert max(abs(a - b) for a, b in zip(mean, exact, strict=True)) < 0.2
 
 
+def test_launch_parts_add_up_to_one_iteration_of_the_solver(
+    solver_figure: dict[str, Any],
+) -> None:
+    data = solver_figure["launches"]
+    counts = {part["key"]: part["operations"] for part in data["parts"]}
+
+    assert (data["scenarios"], data["size"], data["steps"]) == (64, 201, 10)
+    assert list(counts) == [
+        "tridiagonal",
+        "hamiltonian",
+        "newton",
+        "fokker_planck",
+        "rest",
+    ]
+    assert all(count > 0 for count in counts.values())
+    assert sum(counts.values()) == data["per_iteration"]
+    # The tridiagonal solves of the Newton iterations are the largest part.
+    assert max(counts, key=counts.__getitem__) == "tridiagonal"
+    assert counts["tridiagonal"] % (data["steps"] * data["newton_iterations"]) == 0
+
+
 def test_newton_residual_falls_quadratically_to_rounding() -> None:
     data = time_steps.figure()
 
@@ -579,6 +600,21 @@ def test_browser_helper_picks_the_fastest_converged_relaxation() -> None:
 
     # No relaxation converged, the second is fastest, and a tie keeps the first.
     assert json.loads(result.stdout) == [-1, 1, 0]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_browser_helper_gives_the_share_of_each_part_in_percent() -> None:
+    parts = [{"operations": 1}, {"operations": 2}, {"operations": 5}]
+    check = f"""
+    const figures = require({json.dumps(str(SCRIPT))});
+    console.log(JSON.stringify(figures.shares({json.dumps(parts)})));
+    """
+
+    result = subprocess.run(
+        ["node", "-e", check], capture_output=True, encoding="utf-8", check=True
+    )
+
+    assert json.loads(result.stdout) == [12.5, 25, 62.5]
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")

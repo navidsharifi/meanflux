@@ -25,6 +25,7 @@ from tests.oracles import (
     tridiagonal_system,
 )
 from tests.tolerances import rounding_tolerance
+from tools.cuda_graphs import capture
 
 SIZES = (1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 64, 401)
 
@@ -947,27 +948,10 @@ def test_a_cpu_solve_never_asks_about_capture() -> None:
         solve_tridiagonal(*tridiagonal_system(4, size=9))
 
 
-def capture(
-    call: Callable[[], torch.Tensor],
-) -> tuple[torch.cuda.CUDAGraph, list[torch.Tensor]]:
-    """Capture `call` in a CUDA graph, after warm-up on a side stream."""
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        for _ in range(3):
-            call()
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    outputs: list[torch.Tensor] = []
-    with torch.cuda.graph(graph):
-        outputs.append(call())
-    return graph, outputs
-
-
 @pytest.mark.gpu
 def test_a_captured_solve_replays_with_the_levels_of_captured_solves() -> None:
     system = tridiagonal_system(64, 3, size=401, device="cuda")
-    graph, (solution,) = capture(lambda: solve_tridiagonal(*system))
+    graph, solution = capture(lambda: solve_tridiagonal(*system))
 
     graph.replay()
     torch.cuda.synchronize()
@@ -986,7 +970,7 @@ def test_a_captured_solve_replays_with_the_levels_of_captured_solves() -> None:
 @pytest.mark.gpu
 def test_a_replay_solves_the_systems_copied_into_its_inputs() -> None:
     system = tridiagonal_system(8, size=65, device="cuda")
-    graph, (solution,) = capture(lambda: solve_tridiagonal(*system))
+    graph, solution = capture(lambda: solve_tridiagonal(*system))
     fresh = tridiagonal_system(8, size=65, device="cuda", seed=7)
 
     for tensor, values in zip(system, fresh, strict=True):

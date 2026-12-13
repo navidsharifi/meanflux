@@ -44,7 +44,7 @@ import argparse
 import json
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -60,6 +60,7 @@ from meanflux.numerics.tridiagonal import (
     _solve,
     _working_elements,
 )
+from tools.cuda_graphs import capture
 
 # Systems and unknowns of the workloads: one system, the benchmark shape of
 # a network solve, a fine grid, and two large batches.
@@ -159,31 +160,6 @@ def required_bytes(systems: int, size: int, *, dtype: torch.dtype) -> int:
     return itemsize * systems * (4 * size + working)
 
 
-def captured(call: Callable[[], object]) -> Callable[[], None]:
-    """Capture `call` in a CUDA graph and return the replay.
-
-    The call runs three times on a side stream first, as PyTorch asks
-    before a capture, so that lazy initialisation happens outside the
-    graph.
-
-    Args:
-        call: Work on the current CUDA device, with fixed inputs.
-
-    Returns:
-        A function that replays the captured work.
-    """
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        for _ in range(3):
-            call()
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        call()
-    return graph.replay
-
-
 def time_levels(
     systems: int,
     size: int,
@@ -225,7 +201,7 @@ def time_levels(
             def solve(levels: int = levels) -> object:
                 return _solve(*system, levels=levels)
 
-            run = captured(solve) if graph else solve
+            run = capture(solve)[0].replay if graph else solve
             run()
             for _ in range(rounds):
                 start = time.perf_counter()

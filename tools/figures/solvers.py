@@ -7,6 +7,12 @@ records how many iterations each scenario needed to bring the residual of
 the discrete system below $10^{-10}$, or that it did not within the budget.
 For each $\theta$ it also records the mean inventory of the solved density
 next to the mean of the closed form of `tests.oracles`.
+
+A second figure counts the tensor operations of one iteration on the
+workload of the solver benchmark, 64 scenarios on 201 points and 10 steps,
+split by where they are spent. On a GPU every operation is at least one
+kernel launch, and a solve captured in a CUDA graph replays all of them
+with one launch. The counts depend on the shapes and the device type only.
 """
 
 from dataclasses import replace
@@ -15,11 +21,18 @@ from typing import Any
 import torch
 
 from meanflux import FiniteHorizonProblem, FixedPointSolver
-from meanflux.numerics import midpoint
+from meanflux.numerics import (
+    fokker_planck_step,
+    hjb_step,
+    midpoint,
+    one_sided_differences,
+    solve_tridiagonal,
+)
 from tests.instances import MEAN_TARGET, MEAN_TARGET_GAME, batched_problem
 from tests.oracles import linear_quadratic_equilibrium
+from tools.operations import OperationRecorder
 
-__all__ = ["column", "figure"]
+__all__ = ["column", "figure", "launches"]
 
 _MEAN_WEIGHTS = (-2.0, -1.0, 0.0, 0.5, 1.0)
 _GAME = replace(MEAN_TARGET, horizon=2.0, steps=10, size=57)
@@ -28,6 +41,8 @@ _MAX_ITER = 60
 _TOL = 1e-10
 _NEWTON_ITERATIONS = 8
 _DIGITS = 4
+_LAUNCH_SCENARIOS = 64
+_LAUNCH_GAME = replace(MEAN_TARGET, size=201, steps=10)
 
 
 def _problem() -> FiniteHorizonProblem:
@@ -68,12 +83,97 @@ def column(relaxation: float) -> dict[str, Any]:
     }
 
 
+def _operations(call: Any) -> int:
+    """Return the number of tensor operations of `call()`."""
+    with OperationRecorder() as recorder:
+        call()
+    return len(recorder.names)
+
+
+def launches() -> dict[str, Any]:
+    """Count the tensor operations of one iteration of the solver, by part.
+
+    Returns:
+        The shape of the workload, the Newton iterations of an HJB step, the
+        operations of one iteration in total, and one part per stage: the
+        tridiagonal solves, the Hamiltonian and the rest of the Newton
+        iterations of the HJB steps, the Fokker-Planck steps, and the
+        coupling cost, the update and the residual.
+    """
+    deviation_cost = MEAN_TARGET_GAME["coupling_deviation_cost"]
+    weights = torch.linspace(-1.0, 1.0, _LAUNCH_SCENARIOS).tolist()
+    problem = batched_problem(
+        [replace(_LAUNCH_GAME, coupling=(deviation_cost, w)) for w in weights]
+    )
+    solver = FixedPointSolver(max_iter=1, tol=1e-300, check_interval=2)
+    newton = solver.newton_iterations
+    steps = _LAUNCH_GAME.steps
+    per_iteration = _operations(
+        lambda: FixedPointSolver(max_iter=2, tol=1e-300, check_interval=3).solve(
+            problem
+        )
+    ) - _operations(lambda: solver.solve(problem))
+    grid = problem.grid
+    shape = (_LAUNCH_SCENARIOS, 1, grid.size)
+    value = (0.1 * grid.points(dtype=torch.float64) ** 2).expand(shape)
+    density = torch.ones(shape, dtype=torch.float64)
+    options: dict[str, Any] = {
+        "hamiltonian": problem.hamiltonian,
+        "demand": problem.demand,
+        "diffusion": 0.5 * problem.volatility**2,
+        "step_size": problem.time_grid.step_size,
+        "spacing": grid.spacing,
+    }
+    cost = problem.hamiltonian.running_cost(grid).expand(shape)
+    hjb = _operations(
+        lambda: hjb_step(value, cost, newton_iterations=newton, **options)
+    )
+    fokker_planck = _operations(lambda: fokker_planck_step(density, value, **options))
+    off = torch.full(shape, -0.1, dtype=torch.float64)
+    diagonal = torch.full(shape, 1.2, dtype=torch.float64)
+    tridiagonal = _operations(lambda: solve_tridiagonal(off, diagonal, off, density))
+    forward, backward = one_sided_differences(value, spacing=grid.spacing)
+    hamiltonian = _operations(
+        lambda: problem.hamiltonian.numerical_hamiltonian_and_drifts(
+            forward, backward, problem.demand
+        )
+    )
+    newton_parts = steps * newton
+    parts = [
+        ("tridiagonal", "HJB steps, tridiagonal solves", newton_parts * tridiagonal),
+        ("hamiltonian", "HJB steps, numerical Hamiltonian", newton_parts * hamiltonian),
+        (
+            "newton",
+            "HJB steps, rest of Newton",
+            steps * hjb - newton_parts * (tridiagonal + hamiltonian),
+        ),
+        ("fokker_planck", "Fokker-Planck steps", steps * fokker_planck),
+        (
+            "rest",
+            "coupling, update, residual",
+            per_iteration - steps * (hjb + fokker_planck),
+        ),
+    ]
+    return {
+        "scenarios": _LAUNCH_SCENARIOS,
+        "size": grid.size,
+        "steps": steps,
+        "newton_iterations": newton,
+        "per_iteration": per_iteration,
+        "parts": [
+            {"key": key, "label": label, "operations": count}
+            for key, label, count in parts
+        ],
+    }
+
+
 def figure() -> dict[str, Any]:
     """Return the data of the solver figure.
 
     Returns:
         The time points, the weights of the mean, the options of the solver,
-        one column per relaxation, and the exact mean per weight.
+        one column per relaxation, the exact mean per weight, and the
+        operations of one iteration by part (`launches`).
     """
     exact = [
         linear_quadratic_equilibrium(
@@ -93,4 +193,5 @@ def figure() -> dict[str, Any]:
         "max_iter": _MAX_ITER,
         "columns": [column(relaxation) for relaxation in _RELAXATIONS],
         "exact_mean": [[round(value, _DIGITS) for value in row] for row in exact],
+        "launches": launches(),
     }
