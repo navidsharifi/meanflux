@@ -11,7 +11,6 @@ order along its densities.
 import itertools
 import math
 from fractions import Fraction
-from typing import Any
 
 import pytest
 import torch
@@ -27,6 +26,7 @@ from meanflux import (
 )
 from meanflux.numerics import fokker_planck_step, hjb_step, midpoint
 from tests.fixture_types import HostSyncCounter, OperationCounter
+from tests.instances import MEAN_TARGET_GAME
 from tests.oracles import (
     LinearQuadraticEquilibrium,
     cell_average,
@@ -41,17 +41,7 @@ GRID = Grid(lower=-2.0, upper=4.0, size=13)
 OPERATIONS = 10
 
 # The game of the convergence tests, and its exact equilibrium.
-GAME: dict[str, Any] = {
-    "ordering_cost": 1.0,
-    "deviation_cost": 1.0,
-    "target": 2.0,
-    "coupling_deviation_cost": 2.0,
-    "mean_weight": 0.5,
-    "demand": 0.5,
-    "volatility": 0.6,
-    "initial_mean": 0.0,
-    "initial_variance": 0.49,
-}
+GAME = MEAN_TARGET_GAME
 
 
 def random_density(*batch: int, generator_seed: int = 0) -> torch.Tensor:

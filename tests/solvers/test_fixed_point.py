@@ -5,10 +5,12 @@ linear-quadratic game in `tests/oracles.py`. Most tests use a coarse grid
 and few time steps, since every iteration is a sweep of the time grid.
 """
 
+from dataclasses import replace
 from typing import Any
 
 import pytest
 import torch
+from hypothesis import given, settings
 from torch import nn
 from torch.autograd import gradcheck, gradgradcheck
 
@@ -18,26 +20,16 @@ from meanflux import (
     Grid,
     LinearQuadraticHamiltonian,
     MeanTargetCouplingCost,
-    OrderRateHamiltonian,
     TimeGrid,
 )
 from meanflux.numerics import fokker_planck_step, hjb_step, midpoint
 from tests.fixture_types import HostSyncCounter, OperationCounter
+from tests.instances import INSTANCES, MEAN_TARGET_GAME, Instance
 from tests.oracles import linear_quadratic_equilibrium
+from tests.strategies import EXAMPLES, instances, replay
 from tests.tolerances import rounding_tolerance
 
-GAME: dict[str, Any] = {
-    "ordering_cost": 1.0,
-    "deviation_cost": 1.0,
-    "target": 2.0,
-    "coupling_deviation_cost": 2.0,
-    "mean_weight": 0.5,
-    "demand": 0.5,
-    "volatility": 0.6,
-    "initial_mean": 0.0,
-    "initial_variance": 0.49,
-}
-"""The mean-target game of `tests/coupling/test_mean_target.py`."""
+GAME = MEAN_TARGET_GAME
 
 GRID = Grid(lower=-6.0, upper=8.0, size=57)
 TIME_GRID = TimeGrid(horizon=1.0, steps=10)
@@ -170,8 +162,17 @@ def test_returned_pair_solves_the_discrete_system() -> None:
         )
 
 
-def test_uncoupled_problem_converges_after_one_iteration() -> None:
-    status = FixedPointSolver(tol=1e-11).solve(uncoupled_problem()).status
+@given(instance=instances())
+@settings(max_examples=EXAMPLES)
+@replay("instance", INSTANCES)
+def test_a_game_without_coupling_is_solved_by_the_first_iteration(
+    instance: Instance,
+) -> None:
+    # The HJB equation does not read the density, so the first backward and
+    # forward sweeps solve the discrete system.
+    problem = replace(instance, coupling=None).problem()
+
+    status = FixedPointSolver(tol=1e-9, newton_iterations=8).solve(problem).status
 
     assert bool(status.converged)
     assert int(status.num_iterations) == 1
@@ -333,27 +334,6 @@ def test_half_precision_is_solved_in_float32(half_dtype: torch.dtype) -> None:
             rtol=2 * torch.finfo(half_dtype).eps,
             atol=2 * torch.finfo(half_dtype).eps,
         )
-
-
-def test_order_rate_hamiltonian_without_coupling_is_solved() -> None:
-    grid = Grid(lower=-10.0, upper=30.0, size=81)
-    points = grid.points(dtype=torch.float64)
-    density = torch.exp(-0.5 * (points - 5.0) ** 2)
-    density = density / midpoint(density, spacing=grid.spacing)
-    problem = FiniteHorizonProblem(
-        hamiltonian=OrderRateHamiltonian(1.0, 0.1, 1.0, dtype=torch.float64),
-        grid=grid,
-        time_grid=TimeGrid(horizon=1.0, steps=5),
-        demand=2.0,
-        volatility=0.5,
-        initial_density=density,
-    )
-
-    result = FixedPointSolver(tol=1e-10).solve(problem)
-
-    assert int(result.status.num_iterations) == 1
-    # Orders are nonnegative in this model.
-    assert bool((result.order_rate >= 0).all())
 
 
 # Gradients.

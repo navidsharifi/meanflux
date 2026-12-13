@@ -1,0 +1,285 @@
+"""Named instances of the finite-horizon game, shared by the tests and figures.
+
+Each instance is a regime that has broken a solver of mean field games
+before, or that sits on a structural boundary of the scheme: the coupled
+reference game, a strongly monotone coupling that the plain fixed-point
+iteration does not solve, a herding coupling that is not monotone, an
+uncoupled control problem, a start in backlog where the kinks of the
+order-rate Hamiltonian are active, a point mass, mass at a reflecting end,
+and transport that dominates diffusion. `tests/solvers/test_properties.py`
+replays them as explicit Hypothesis examples, so a regression in one of
+these regimes fails on every run rather than only when a random draw finds
+it. A new regime that breaks a solver is added here.
+"""
+
+import itertools
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from typing import Any, Literal
+
+import torch
+
+from meanflux import (
+    FiniteHorizonProblem,
+    Grid,
+    Hamiltonian,
+    LinearQuadraticHamiltonian,
+    MeanTargetCouplingCost,
+    OrderRateHamiltonian,
+    TimeGrid,
+)
+from meanflux.numerics import midpoint
+
+MEAN_TARGET_GAME: dict[str, Any] = {
+    "ordering_cost": 1.0,
+    "deviation_cost": 1.0,
+    "target": 2.0,
+    "coupling_deviation_cost": 2.0,
+    "mean_weight": 0.5,
+    "demand": 0.5,
+    "volatility": 0.6,
+    "initial_mean": 0.0,
+    "initial_variance": 0.49,
+}
+"""The mean-target game, in the keywords of `linear_quadratic_equilibrium`."""
+
+LOWER = -6.0
+"""Lower end of the inventory grid of every instance."""
+
+UPPER = 8.0
+"""Upper end of the inventory grid of every instance."""
+
+HamiltonianKind = Literal["linear_quadratic", "order_rate"]
+
+_HAMILTONIANS: dict[str, type[Hamiltonian]] = {
+    "linear_quadratic": LinearQuadraticHamiltonian,
+    "order_rate": OrderRateHamiltonian,
+}
+
+
+@dataclass(frozen=True)
+class Instance:
+    """A finite-horizon game of one node, given by Python numbers.
+
+    Attributes:
+        name: Identifier, used as the pytest parameter id.
+        hamiltonian: `"linear_quadratic"` or `"order_rate"`.
+        costs: Positional coefficients of the Hamiltonian, `(ordering_cost,
+            deviation_cost, target)` or `(ordering_cost, holding_cost,
+            backlog_cost)`.
+        demand: Demand rate.
+        volatility: Volatility of the demand.
+        initial_mean: Mean of the normal initial inventory.
+        initial_variance: Variance of the normal initial inventory. Zero puts
+            all the mass in the cell nearest to `initial_mean`.
+        coupling: `(deviation_cost, mean_weight)` of a
+            `MeanTargetCouplingCost`, or `None` for a control problem.
+        horizon: Time horizon.
+        steps: Number of time steps.
+        size: Number of grid points on `[LOWER, UPPER]`.
+    """
+
+    name: str
+    hamiltonian: HamiltonianKind
+    costs: tuple[float, float, float]
+    demand: float
+    volatility: float
+    initial_mean: float
+    initial_variance: float
+    coupling: tuple[float, float] | None = None
+    horizon: float = 1.0
+    steps: int = 8
+    size: int = 41
+
+    @property
+    def grid(self) -> Grid:
+        """Return the inventory grid."""
+        return Grid(lower=LOWER, upper=UPPER, size=self.size)
+
+    @property
+    def time_grid(self) -> TimeGrid:
+        """Return the time grid."""
+        return TimeGrid(horizon=self.horizon, steps=self.steps)
+
+    def initial_density(
+        self, *, dtype: torch.dtype = torch.float64, device: str = "cpu"
+    ) -> torch.Tensor:
+        """Return the initial density, of mass one on the grid."""
+        grid = self.grid
+        points = grid.points(dtype=torch.float64)
+        if self.initial_variance == 0.0:
+            density = torch.zeros_like(points)
+            density[(points - self.initial_mean).abs().argmin()] = 1.0
+        else:
+            density = torch.exp(
+                -0.5 * (points - self.initial_mean) ** 2 / self.initial_variance
+            )
+        density = density / midpoint(density, spacing=grid.spacing)
+        return density.to(dtype=dtype, device=device)
+
+    def problem(
+        self,
+        *,
+        dtype: torch.dtype = torch.float64,
+        device: str = "cpu",
+        terminal_cost: torch.Tensor | None = None,
+    ) -> FiniteHorizonProblem:
+        """Return the problem, with Python numbers as coefficients."""
+        options: dict[str, Any] = {"dtype": dtype, "device": device}
+        return FiniteHorizonProblem(
+            hamiltonian=_HAMILTONIANS[self.hamiltonian](*self.costs, **options),
+            grid=self.grid,
+            time_grid=self.time_grid,
+            demand=self.demand,
+            volatility=self.volatility,
+            initial_density=self.initial_density(dtype=dtype, device=device),
+            terminal_cost=terminal_cost,
+            coupling_cost=(
+                None
+                if self.coupling is None
+                else MeanTargetCouplingCost(*self.coupling, **options)
+            ),
+        )
+
+
+def batch_key(instance: Instance) -> tuple[object, ...]:
+    """Return what instances must share to be solved as one batch."""
+    return (
+        instance.hamiltonian,
+        instance.size,
+        instance.horizon,
+        instance.steps,
+        instance.coupling is None,
+    )
+
+
+def batched_problem(
+    instances: Sequence[Instance],
+    *,
+    dtype: torch.dtype = torch.float64,
+    device: str = "cpu",
+) -> FiniteHorizonProblem:
+    """Return one problem with a scenario per instance, batch shape `(B,)`.
+
+    Args:
+        instances: Instances with one `batch_key`.
+        dtype: Floating-point dtype of the tensors.
+        device: Device of the tensors.
+
+    Raises:
+        ValueError: If the instances do not share a `batch_key`.
+    """
+    first = instances[0]
+    if any(batch_key(item) != batch_key(first) for item in instances):
+        raise ValueError("Instances of one batch must share their batch key.")
+    options: dict[str, Any] = {"dtype": dtype, "device": device}
+
+    def column(values: Sequence[float]) -> torch.Tensor:
+        return torch.tensor(values, **options).unsqueeze(-1)
+
+    costs = [
+        column(values)
+        for values in zip(*(item.costs for item in instances), strict=True)
+    ]
+    coupling = None
+    if first.coupling is not None:
+        pairs = [item.coupling for item in instances if item.coupling is not None]
+        coupling = MeanTargetCouplingCost(
+            *(column(values) for values in zip(*pairs, strict=True))
+        )
+    return FiniteHorizonProblem(
+        hamiltonian=_HAMILTONIANS[first.hamiltonian](*costs),
+        grid=first.grid,
+        time_grid=first.time_grid,
+        demand=column([item.demand for item in instances]),
+        volatility=column([item.volatility for item in instances]),
+        initial_density=torch.stack(
+            [item.initial_density(**options) for item in instances]
+        ).unsqueeze(-2),
+        coupling_cost=coupling,
+    )
+
+
+MEAN_TARGET = Instance(
+    name="mean_target",
+    hamiltonian="linear_quadratic",
+    costs=(
+        MEAN_TARGET_GAME["ordering_cost"],
+        MEAN_TARGET_GAME["deviation_cost"],
+        MEAN_TARGET_GAME["target"],
+    ),
+    demand=MEAN_TARGET_GAME["demand"],
+    volatility=MEAN_TARGET_GAME["volatility"],
+    initial_mean=MEAN_TARGET_GAME["initial_mean"],
+    initial_variance=MEAN_TARGET_GAME["initial_variance"],
+    coupling=(
+        MEAN_TARGET_GAME["coupling_deviation_cost"],
+        MEAN_TARGET_GAME["mean_weight"],
+    ),
+)
+"""The mean-target game, whose equilibrium has a closed form."""
+
+INSTANCES = (
+    MEAN_TARGET,
+    # kappa * theta = -4: monotone, but the plain fixed-point iteration
+    # diverges over the horizon 2 and needs damping (D148).
+    replace(
+        MEAN_TARGET,
+        name="anti_herding",
+        coupling=(2.0, -2.0),
+        horizon=2.0,
+        steps=10,
+    ),
+    # kappa * theta = 2 > 0: the firms herd and the coupling is not monotone.
+    replace(MEAN_TARGET, name="herding", coupling=(2.0, 1.0)),
+    replace(MEAN_TARGET, name="uncoupled", coupling=None),
+    # Most of the mass starts below zero, where the backlog cost and the
+    # kink of the order rate at zero momentum are active.
+    Instance(
+        name="backlog_start",
+        hamiltonian="order_rate",
+        costs=(1.0, 0.5, 4.0),
+        demand=0.8,
+        volatility=0.5,
+        initial_mean=-1.5,
+        initial_variance=0.25,
+    ),
+    replace(MEAN_TARGET, name="point_mass", initial_variance=0.0),
+    # Without demand and with a target near the upper end, the mass stays
+    # at the reflecting end of the grid.
+    Instance(
+        name="upper_end",
+        hamiltonian="linear_quadratic",
+        costs=(1.0, 0.2, 7.5),
+        demand=0.0,
+        volatility=0.4,
+        initial_mean=7.0,
+        initial_variance=0.1,
+        coupling=(1.0, 0.5),
+    ),
+    # Grid Peclet number |b| h / (2 nu) = 35 |b| for a drift b, so the
+    # upwind part of the scheme carries the transport.
+    Instance(
+        name="transport_dominated",
+        hamiltonian="order_rate",
+        costs=(0.5, 1.0, 3.0),
+        demand=1.5,
+        volatility=0.1,
+        initial_mean=2.0,
+        initial_variance=0.3,
+    ),
+)
+"""Hand-picked regimes, replayed by every property of the solvers."""
+
+BATCHES = tuple(
+    group
+    for group in (
+        tuple(items)
+        for _, items in itertools.groupby(
+            sorted(INSTANCES, key=lambda item: repr(batch_key(item))),
+            key=lambda item: repr(batch_key(item)),
+        )
+    )
+    if len(group) > 1
+)
+"""Groups of named instances that share a batch key, with two or more each."""
