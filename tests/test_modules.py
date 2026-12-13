@@ -13,9 +13,13 @@ The rules are those of `CONTRIBUTING.md`:
   leaves two copies behind;
 - every buffer and parameter has a class-level annotation, which mypy
   needs because it cannot read a type from `register_buffer`;
-- `forward` writes no buffer, parameter or attribute;
+- `forward` writes no buffer, parameter or attribute, neither of its own
+  module nor of a module or tensor it is given (a solve leaves the
+  problem as it was);
 - `.to()` moves every tensor, and changes the dtype of floating-point
-  tensors only.
+  tensors only, and `forward` then runs on the new device and dtype;
+- the gradient of the output reaches every `nn.Parameter`, of the module
+  and of the modules it is given.
 
 Each check is also run on small modules that break its rule, so that a
 check which can never fail is caught.
@@ -27,7 +31,7 @@ import itertools
 import pkgutil
 import typing
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
 
 import pytest
 import torch
@@ -140,7 +144,8 @@ def module_inputs_mean_target_coupling_cost(
     device: torch.device,
 ) -> list[ModuleInput]:
     grid = Grid(lower=-2.0, upper=2.0, size=9)
-    density = torch.full((3, 9), 0.25, device=device)
+    # Mass 1 with mean 5/6, so that the mean weight has an effect.
+    density = torch.linspace(0.0, 2.0, 9, device=device).expand(3, 9) / 4.5
     return [
         ModuleInput(
             lambda: MeanTargetCouplingCost(2.0, 0.5, device=device),
@@ -207,7 +212,38 @@ def module_inputs_finite_horizon_problem(device: torch.device) -> list[ModuleInp
             ),
             desc="coupling",
         ),
+        ModuleInput(
+            lambda: build(
+                LinearQuadraticHamiltonian(
+                    *(parameter(value, device) for value in (1.0, 0.5, 0.5))
+                ),
+                demand=parameter(2.0, device),
+                volatility=parameter(0.5, device),
+                terminal_cost=nn.Parameter(
+                    torch.linspace(0.0, 1.0, 9, device=device).unsqueeze(0)
+                ),
+                coupling_cost=MeanTargetCouplingCost(
+                    parameter(1.0, device), parameter(0.5, device)
+                ),
+            ),
+            desc="every-coefficient-a-parameter",
+        ),
+        ModuleInput(
+            lambda: build(
+                OrderRateHamiltonian(
+                    *(parameter(value, device) for value in (1.0, 0.1, 1.0))
+                ),
+                demand=parameter(2.0, device),
+                volatility=parameter(0.5, device),
+            ),
+            desc="order-rate-parameters",
+        ),
     ]
+
+
+def parameter(value: float, device: torch.device) -> nn.Parameter:
+    """Return a coefficient of one node as a parameter of shape `(1,)`."""
+    return nn.Parameter(torch.full((1,), value, device=device))
 
 
 def module_inputs_fixed_point_solver(device: torch.device) -> list[ModuleInput]:
@@ -222,6 +258,16 @@ def module_inputs_fixed_point_solver(device: torch.device) -> list[ModuleInput]:
             lambda: FixedPointSolver(relaxation=0.5, max_iter=1),
             forward_input=(problems[1].constructor(),),
             desc="parameters",
+        ),
+        ModuleInput(
+            lambda: FixedPointSolver(relaxation=0.5, max_iter=2),
+            forward_input=(problems[3].constructor(),),
+            desc="every-coefficient-a-parameter",
+        ),
+        ModuleInput(
+            lambda: FixedPointSolver(max_iter=2),
+            forward_input=(problems[4].constructor(),),
+            desc="order-rate-parameters",
         ),
     ]
 
@@ -246,15 +292,85 @@ module_db: list[ModuleInfo] = [
 ]
 
 
-def _cases() -> list[object]:
-    """Return one pytest parameter per module input, named after the input."""
+def _cases(
+    predicate: Callable[[ModuleInput], bool] = lambda module_input: True,
+) -> list[object]:
+    """Return one pytest parameter per module input, named after the input.
+
+    Args:
+        predicate: Keeps the inputs, built on the CPU, for which it is true.
+    """
     return [
         pytest.param(info, index, id=f"{info.module_cls.__name__}-{module_input.desc}")
         for info in module_db
         for index, module_input in enumerate(
             info.module_inputs_func(torch.device("cpu"))
         )
+        if predicate(module_input)
     ]
+
+
+def _computes(module_input: ModuleInput) -> bool:
+    return module_input.forward_input is not None
+
+
+def _arguments(module_input: ModuleInput) -> list[object]:
+    """Return the positional and keyword arguments of `forward` in one list."""
+    return [*(module_input.forward_input or ()), *module_input.forward_kwargs.values()]
+
+
+def _parameters(
+    module: nn.Module, arguments: list[object]
+) -> list[tuple[str, nn.Parameter]]:
+    """Return the parameters of the module and of every module argument."""
+    modules = [("", module)] + [
+        (f"input {index}.", value)
+        for index, value in enumerate(arguments)
+        if isinstance(value, nn.Module)
+    ]
+    return [
+        (f"{prefix}{name}", value)
+        for prefix, owner in modules
+        for name, value in owner.named_parameters()
+    ]
+
+
+def _has_parameters(module_input: ModuleInput) -> bool:
+    return _computes(module_input) and bool(
+        _parameters(module_input.constructor(), _arguments(module_input))
+    )
+
+
+def output_tensors(output: object) -> list[torch.Tensor]:
+    """Return the tensors of an output: a tensor, a sequence or a dataclass."""
+    if isinstance(output, torch.Tensor):
+        return [output]
+    if isinstance(output, tuple | list):
+        return [tensor for item in output for tensor in output_tensors(item)]
+    if is_dataclass(output) and not isinstance(output, type):
+        return [
+            tensor
+            for item in fields(output)
+            for tensor in output_tensors(getattr(output, item.name))
+        ]
+    return []
+
+
+def uneven_weights(tensor: torch.Tensor) -> torch.Tensor:
+    """Return weights from 1 to 2 over the elements of a tensor, in order."""
+    weights = torch.linspace(1.0, 2.0, tensor.numel(), dtype=tensor.dtype)
+    return weights.to(tensor.device).reshape(tensor.shape)
+
+
+def _moved(value: object, device: torch.device, dtype: torch.dtype) -> object:
+    """Move a module or tensor argument, casting floating-point tensors only."""
+    if isinstance(value, nn.Module):
+        return value.to(device=device, dtype=dtype)
+    if isinstance(value, torch.Tensor):
+        return value.to(
+            device=device, dtype=dtype if value.is_floating_point() else None
+        )
+    return value
 
 
 def _module_input(info: ModuleInfo, index: int, device: torch.device) -> ModuleInput:
@@ -348,15 +464,34 @@ def _state(module: nn.Module) -> dict[str, tuple[int, int]]:
     return state
 
 
+def _input_state(arguments: list[object]) -> dict[str, tuple[int, int]]:
+    """Record the state of every module and tensor argument of a call."""
+    state = {}
+    for index, value in enumerate(arguments):
+        if isinstance(value, nn.Module):
+            for key, entry in _state(value).items():
+                state[f"input {index} {key}"] = entry
+        elif isinstance(value, torch.Tensor):
+            state[f"input {index}"] = (id(value), value._version)
+    return state
+
+
 def state_changes(
     module: nn.Module,
     forward_input: tuple[object, ...],
     forward_kwargs: Mapping[str, object] | None = None,
 ) -> list[str]:
-    """Call the module and return what its call added, replaced or wrote."""
-    before = _state(module)
-    module(*forward_input, **(forward_kwargs or {}))
-    after = _state(module)
+    """Call the module and return what its call added, replaced or wrote.
+
+    The check covers the module itself and every module or tensor it is
+    given, so a solver that wrote into its problem, or a routine that wrote
+    into an input in place, is caught.
+    """
+    kwargs = dict(forward_kwargs or {})
+    arguments = [*forward_input, *kwargs.values()]
+    before = {**_state(module), **_input_state(arguments)}
+    module(*forward_input, **kwargs)
+    after = {**_state(module), **_input_state(arguments)}
     return sorted(
         key for key in before.keys() | after.keys() if before.get(key) != after.get(key)
     )
@@ -425,6 +560,54 @@ def test_to_moves_every_tensor_and_casts_floating_point_only(
         expected = torch.float64 if dtypes[name].is_floating_point else dtypes[name]
         assert tensor.dtype == expected, name
     assert shared_storages(module) == []
+
+
+@pytest.mark.parametrize(("info", "index"), _cases(_computes))
+def test_forward_runs_after_to_on_the_new_device_and_dtype(
+    info: ModuleInfo, index: int, device: torch.device
+) -> None:
+    module_input = _module_input(info, index, torch.device("cpu"))
+    module = module_input.constructor().to(device=device, dtype=torch.float64)
+    forward_input = [
+        _moved(value, device, torch.float64)
+        for value in module_input.forward_input or ()
+    ]
+    forward_kwargs = {
+        key: _moved(value, device, torch.float64)
+        for key, value in module_input.forward_kwargs.items()
+    }
+
+    tensors = output_tensors(module(*forward_input, **forward_kwargs))
+
+    assert tensors
+    for tensor in tensors:
+        assert tensor.device.type == device.type
+        if tensor.is_floating_point():
+            assert tensor.dtype == torch.float64
+
+
+@pytest.mark.parametrize(("info", "index"), _cases(_has_parameters))
+def test_gradient_reaches_every_parameter(
+    info: ModuleInfo, index: int, device: torch.device
+) -> None:
+    module_input = _module_input(info, index, device)
+    module = module_input.constructor()
+    parameters = _parameters(module, _arguments(module_input))
+
+    output = module(*(module_input.forward_input or ()), **module_input.forward_kwargs)
+    # Uneven weights, so that no gradient cancels on the symmetric test grids.
+    loss = sum(
+        (tensor * uneven_weights(tensor)).sum()
+        for tensor in output_tensors(output)
+        if tensor.requires_grad
+    )
+    assert isinstance(loss, torch.Tensor)
+    loss.backward()
+
+    for name, value in parameters:
+        assert value.grad is not None, f"no gradient reaches {name}"
+        assert bool(torch.isfinite(value.grad).all()), name
+        assert bool((value.grad != 0).any()), f"the gradient of {name} is zero"
 
 
 class _Affine(nn.Module):
@@ -532,6 +715,22 @@ class _AddsSubmodule(nn.Module):
         return x
 
 
+class _WritesItsInput(nn.Module):
+    """Breaks the rule: it scales its input in place."""
+
+    def forward(self, values: torch.Tensor) -> torch.Tensor:
+        return values.mul_(2.0)
+
+
+class _WritesTheModuleItIsGiven(nn.Module):
+    """Breaks the rule: it writes a buffer of the module it is given."""
+
+    def forward(self, values: torch.Tensor, owner: nn.Module) -> torch.Tensor:
+        assert isinstance(owner, _CountsCalls)
+        owner.calls.add_(1)
+        return values
+
+
 def test_storage_check_accepts_separate_and_empty_tensors() -> None:
     assert shared_storages(_Affine()) == []
     assert shared_storages(_Owner()) == []
@@ -578,3 +777,29 @@ def test_state_check_accepts_a_forward_that_only_reads() -> None:
 )
 def test_state_check_finds_every_kind_of_write(module: nn.Module, change: str) -> None:
     assert change in state_changes(module, (torch.ones(3),))
+
+
+def test_state_check_finds_writes_to_the_arguments() -> None:
+    assert state_changes(_WritesItsInput(), (torch.ones(3),)) == ["input 0"]
+    assert state_changes(
+        _WritesTheModuleItIsGiven(), (torch.ones(3),), {"owner": _CountsCalls()}
+    ) == ["input 1 tensor calls"]
+
+
+def test_output_tensors_are_collected_from_sequences_and_dataclasses() -> None:
+    first, second = torch.zeros(1), torch.ones(2)
+
+    @dataclass(frozen=True)
+    class _Record:
+        value: torch.Tensor
+        pair: tuple[torch.Tensor, int]
+
+    collected = output_tensors(_Record(first, (second, 3)))
+
+    assert [
+        tensor is item for tensor, item in zip(collected, (first, second), strict=True)
+    ] == [
+        True,
+        True,
+    ]
+    assert output_tensors("text") == []

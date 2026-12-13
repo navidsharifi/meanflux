@@ -20,6 +20,7 @@ from meanflux import (
     Grid,
     LinearQuadraticHamiltonian,
     MeanTargetCouplingCost,
+    OrderRateHamiltonian,
     TimeGrid,
 )
 from meanflux.numerics import fokker_planck_step, hjb_step, midpoint
@@ -339,35 +340,58 @@ def test_half_precision_is_solved_in_float32(half_dtype: torch.dtype) -> None:
 # Gradients.
 
 
-def test_gradients_of_an_unrolled_solve_are_correct() -> None:
-    grid = Grid(lower=-2.0, upper=3.0, size=6)
-    density = torch.full((6,), 0.2, dtype=torch.float64)
+# Costs of the gradient checks. The grid has no point at zero inventory and the
+# terminal cost is not symmetric, so no difference of the value is zero: both
+# are kinks of the order-rate Hamiltonian, where a finite difference cannot
+# match the derivative.
+GRADIENT_COSTS = {"linear_quadratic": (1.0, 1.0, 2.0), "order_rate": (1.0, 0.5, 2.0)}
+
+
+@pytest.mark.parametrize("kind", ["linear_quadratic", "order_rate"])
+def test_gradients_of_an_unrolled_solve_are_correct(kind: str) -> None:
+    grid = Grid(lower=-2.5, upper=2.5, size=6)
+    points = grid.points(dtype=torch.float64)
+    density = torch.exp(-0.5 * (points - 0.4) ** 2)
+    hamiltonians = {
+        "linear_quadratic": LinearQuadraticHamiltonian,
+        "order_rate": OrderRateHamiltonian,
+    }
     inputs = tuple(
         torch.tensor(value, dtype=torch.float64).requires_grad_()
-        for value in ([0.5], [0.6], [2.0], [0.5])
+        for value in (
+            *([cost] for cost in GRADIENT_COSTS[kind]),
+            [0.5],
+            [0.6],
+            [2.0],
+            [0.5],
+            (density / midpoint(density, spacing=grid.spacing)).tolist(),
+            (0.1 * (points - 0.3) ** 2).tolist(),
+        )
     )
 
-    def solve(
-        demand: torch.Tensor,
-        volatility: torch.Tensor,
-        deviation_cost: torch.Tensor,
-        mean_weight: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def solve(*tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        *costs, demand, volatility, deviation_cost, mean_weight, initial, terminal = (
+            tensors
+        )
         problem = FiniteHorizonProblem(
-            hamiltonian=LinearQuadraticHamiltonian(1.0, 1.0, 2.0, dtype=torch.float64),
+            hamiltonian=hamiltonians[kind](*costs),
             grid=grid,
             time_grid=TimeGrid(horizon=0.5, steps=2),
             demand=demand,
             volatility=volatility,
-            initial_density=density,
+            initial_density=initial,
+            terminal_cost=terminal,
             coupling_cost=MeanTargetCouplingCost(deviation_cost, mean_weight),
         )
         # A tolerance no residual reaches unrolls a fixed number of iterations.
         result = FixedPointSolver(max_iter=2, tol=1e-300, newton_iterations=2).solve(
             problem
         )
-        return result.value, result.density
+        return result.value, result.density, result.order_rate
 
+    # Every tensor input of the problem: the costs of the Hamiltonian, the
+    # demand, the volatility, the coupling, the initial density and the
+    # terminal cost.
     assert gradcheck(solve, inputs)
     assert gradgradcheck(solve, inputs)
 
