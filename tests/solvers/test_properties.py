@@ -25,13 +25,19 @@ from tests.instances import BATCHES, INSTANCES, Instance, batch_key, batched_pro
 from tests.strategies import EXAMPLES, batches, instances, replay
 from tests.tolerances import rounding_tolerance
 
-SOLVERS: tuple[Solver[Any, FiniteHorizonResult], ...] = (
-    FixedPointSolver(relaxation=0.5, max_iter=2, tol=1e-300, newton_iterations=8),
-)
-"""Every finite-horizon solver, with a fixed number of iterations."""
+SOLVERS: dict[str, Solver[Any, FiniteHorizonResult]] = {
+    "FixedPointSolver": FixedPointSolver(
+        relaxation=0.5, max_iter=2, tol=1e-300, newton_iterations=8
+    ),
+    # Chunks of two scenarios, so a batch of three ends in a partial chunk.
+    "FixedPointSolver-chunks": FixedPointSolver(
+        relaxation=0.5, max_iter=2, tol=1e-300, newton_iterations=8, chunk_size=2
+    ),
+}
+"""Every finite-horizon solver, with a fixed number of iterations, by name."""
 
 with_every_solver = pytest.mark.parametrize(
-    "solver", SOLVERS, ids=lambda solver: type(solver).__name__
+    "solver", SOLVERS.values(), ids=SOLVERS.keys()
 )
 
 

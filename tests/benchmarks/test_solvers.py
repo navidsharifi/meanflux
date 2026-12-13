@@ -4,7 +4,8 @@ The workload is two iterations of `FixedPointSolver` on the mean-target
 game with 64 scenarios of one node, 201 grid points and 10 time steps. The
 tolerance is never reached and the flags are never read, so every run does
 the same work without a host read. It runs on the GPU when one is
-available, where the same solve captured in a CUDA graph is timed too.
+available, where the same solve captured in a CUDA graph is timed too. The
+same solve in chunks of 16 scenarios measures the cost of chunking.
 """
 
 import pytest
@@ -45,12 +46,24 @@ def mean_target_problem(device: str) -> FiniteHorizonProblem:
 
 
 SOLVER = FixedPointSolver(max_iter=2, tol=1e-300, check_interval=5)
+CHUNK_SIZE = 16
 
 
 def test_fixed_point_solver(guarded_benchmark: GuardedBenchmark) -> None:
     problem = mean_target_problem(DEVICE)
 
     result = guarded_benchmark(lambda: SOLVER.solve(problem), host_syncs=0)
+
+    assert result.density.shape == (SCENARIOS, 1, STEPS + 1, GRID)
+
+
+def test_fixed_point_solver_in_chunks(guarded_benchmark: GuardedBenchmark) -> None:
+    problem = mean_target_problem(DEVICE)
+    solver = FixedPointSolver(
+        max_iter=2, tol=1e-300, check_interval=5, chunk_size=CHUNK_SIZE
+    )
+
+    result = guarded_benchmark(lambda: solver.solve(problem), host_syncs=0)
 
     assert result.density.shape == (SCENARIOS, 1, STEPS + 1, GRID)
 

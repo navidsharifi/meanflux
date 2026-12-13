@@ -41,6 +41,14 @@ operations per iteration. Convergence is tracked per scenario with
 `meanflux.core.ConvergenceStatus`, and a converged scenario is frozen, so a
 batched solve returns what each scenario returns alone.
 
+A solve of $B$ scenarios holds at its peak about 12.5 trajectories of
+shape `(B, 1, Nt + 1, Nx)`. With `chunk_size` $c$ the solver flattens the
+batch and solves $c$ scenarios at a time, writing each chunk into the
+three output trajectories. The peak then falls to about $3 B + 12.5 c$
+trajectories of one scenario, and each chunk stops on its own flags. The
+number of tensor operations grows with the number of chunks, so on a GPU
+the largest chunk that fits in memory is the fastest.
+
 References:
     Y. Achdou and I. Capuzzo-Dolcetta (2010). Mean field games: numerical
     methods. *SIAM Journal on Numerical Analysis*, 48(3), 1136-1162.
@@ -50,10 +58,12 @@ References:
     2281, 249-307. Springer.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
+from torch import nn
 
 from meanflux.core._validation import positive_float, validate_count
 from meanflux.core.convergence import ConvergenceStatus
@@ -92,6 +102,10 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
             convergence flags, at least 1. The result does not depend on it.
         newton_iterations: Newton iterations of each implicit HJB step, at
             least 1 (see `meanflux.numerics.hjb_step`).
+        chunk_size: Number of scenarios solved at a time, at least 1, or
+            `None` to solve the whole batch at once. The result does not
+            depend on it beyond rounding, and the convergence flags are read
+            once per checkpoint of each chunk.
 
     Raises:
         TypeError: If an option is not a Python number of the right kind.
@@ -136,6 +150,7 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
         tol: float = 1e-8,
         check_interval: int = 1,
         newton_iterations: int = 4,
+        chunk_size: int | None = None,
     ) -> None:
         """Check and store the options."""
         super().__init__()
@@ -148,18 +163,22 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
             ("newton_iterations", newton_iterations),
         ):
             validate_count(count, name, minimum=1)
+        if chunk_size is not None:
+            validate_count(chunk_size, "chunk_size", minimum=1)
         self.relaxation = relaxation
         self.max_iter = max_iter
         self.tol = positive_float(tol, "tol")
         self.check_interval = check_interval
         self.newton_iterations = newton_iterations
+        self.chunk_size = chunk_size
 
     def extra_repr(self) -> str:
         """Show the options."""
         return (
             f"relaxation={self.relaxation}, max_iter={self.max_iter}, "
             f"tol={self.tol}, check_interval={self.check_interval}, "
-            f"newton_iterations={self.newton_iterations}"
+            f"newton_iterations={self.newton_iterations}, "
+            f"chunk_size={self.chunk_size}"
         )
 
     def forward(self, problem: FiniteHorizonProblem) -> FiniteHorizonResult:
@@ -181,6 +200,63 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
                 "Expected problem to be a FiniteHorizonProblem, "
                 f"got {type(problem).__name__}."
             )
+        scenarios = problem.batch_shape.numel()
+        if self.chunk_size is None or scenarios <= self.chunk_size:
+            return self._solve(problem)
+        return self._solve_in_chunks(problem, self.chunk_size)
+
+    def _solve_in_chunks(
+        self, problem: FiniteHorizonProblem, chunk_size: int
+    ) -> FiniteHorizonResult:
+        """Solve `chunk_size` scenarios of the flattened batch at a time.
+
+        Each chunk is solved under `torch.func.functional_call` with the
+        slices of the batched tensors of the problem, those of its
+        Hamiltonian and coupling cost included, and is written into its
+        slice of the outputs. The outputs are allocated from the first
+        chunk, so they are batched as the chunks are under `torch.func.vmap`.
+        """
+        batch_shape = problem.batch_shape
+        scenarios = batch_shape.numel()
+        tensors = problem._scenario_tensors()
+        adapter = _ProblemAdapter(problem)
+        outputs: list[torch.Tensor] = []
+        statuses: list[ConvergenceStatus] = []
+        for start in range(0, scenarios, chunk_size):
+            chunk: FiniteHorizonResult = torch.func.functional_call(
+                adapter,
+                {
+                    f"problem.{name}": tensor[start : start + chunk_size]
+                    for name, tensor in tensors.items()
+                },
+                (self._solve,),
+            )
+            fields = (chunk.value, chunk.density, chunk.order_rate)
+            if not outputs:
+                outputs = [
+                    field.new_empty((scenarios, *field.shape[1:])) for field in fields
+                ]
+            for output, field in zip(outputs, fields, strict=True):
+                output[start : start + chunk_size] = field
+            statuses.append(chunk.status)
+            # Freed before the next chunk is solved, not after.
+            del chunk, fields
+        value, density, order_rate = (
+            output.reshape(*batch_shape, *output.shape[1:]) for output in outputs
+        )
+        return FiniteHorizonResult(
+            value=value,
+            density=density,
+            order_rate=order_rate,
+            status=ConvergenceStatus(
+                converged=_concatenate(statuses, "converged", batch_shape),
+                num_iterations=_concatenate(statuses, "num_iterations", batch_shape),
+                residual=_concatenate(statuses, "residual", batch_shape),
+            ),
+        )
+
+    def _solve(self, problem: FiniteHorizonProblem) -> FiniteHorizonResult:
+        """Solve every scenario of `problem` at once."""
         scheme = _Scheme.of(problem, newton_iterations=self.newton_iterations)
         density = scheme.initial.unsqueeze(-2).expand(scheme.trajectory_shape)
         value = scheme.hjb_sweep(scheme.cost(density))
@@ -384,6 +460,35 @@ class _Scheme:
         )
         rate = self.problem.hamiltonian.order_rate(0.5 * (forward + backward))
         return self.time_last(rate)
+
+
+class _ProblemAdapter(nn.Module):
+    """Module that applies a function to the problem it holds.
+
+    `torch.func.functional_call` swaps the tensors of a module for the
+    duration of its `forward` and restores them after. The problem has no
+    `forward`, so this adapter gives it one that runs a solve.
+    """
+
+    def __init__(self, problem: FiniteHorizonProblem) -> None:
+        """Hold `problem` as a submodule."""
+        super().__init__()
+        self.problem = problem
+
+    def forward(
+        self, function: Callable[[FiniteHorizonProblem], FiniteHorizonResult]
+    ) -> FiniteHorizonResult:
+        """Return `function(problem)`."""
+        return function(self.problem)
+
+
+def _concatenate(
+    statuses: list[ConvergenceStatus], name: str, batch_shape: torch.Size
+) -> torch.Tensor:
+    """Concatenate one field of the statuses of the chunks into the batch shape."""
+    return torch.cat([getattr(status, name) for status in statuses]).reshape(
+        batch_shape
+    )
 
 
 def _transposed_product(

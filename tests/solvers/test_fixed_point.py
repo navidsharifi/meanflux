@@ -30,6 +30,7 @@ from tests.oracles import linear_quadratic_equilibrium
 from tests.strategies import EXAMPLES, instances, replay
 from tests.tolerances import rounding_tolerance
 from tools.cuda_graphs import as_if_captured, capture
+from tools.operations import MemoryRecorder
 
 GAME = MEAN_TARGET_GAME
 
@@ -39,6 +40,9 @@ TIME_GRID = TimeGrid(horizon=1.0, steps=10)
 # Tensor operations of one iteration on the uncoupled problem of
 # `uncoupled_problem`, pinned (see `test_operation_count_per_iteration_is_fixed`).
 OPERATIONS_PER_ITERATION = 1734
+
+# A solve with a fixed number of iterations: the flags are never read.
+UNROLLED: dict[str, Any] = {"max_iter": 2, "tol": 1e-300, "check_interval": 5}
 
 
 def initial_density(
@@ -292,6 +296,100 @@ def test_result_does_not_depend_on_check_interval() -> None:
     assert torch.equal(every.status.num_iterations, rarely.status.num_iterations)
 
 
+# Chunks of the batch.
+
+
+def mixed_batch_problem() -> FiniteHorizonProblem:
+    """Return the game with a batch (2, 3) broadcast from three modules.
+
+    The demand has the batch shape (2, 1), the target of the Hamiltonian
+    (3,) and the mean weight of the coupling cost (2, 3), and the initial
+    density is shared.
+    """
+    return game_problem(
+        mean_weight=torch.linspace(-1.0, 1.0, 6, dtype=torch.float64).reshape(2, 3, 1),
+        target=torch.tensor([[1.5], [2.0], [2.5]], dtype=torch.float64),
+        demand=torch.tensor([[[0.4]], [[0.6]]], dtype=torch.float64),
+    )
+
+
+@pytest.mark.parametrize("chunk_size", [1, 4, 5])
+def test_chunked_solve_equals_the_solve_of_the_whole_batch(chunk_size: int) -> None:
+    problem = mixed_batch_problem()
+
+    whole = FixedPointSolver(tol=1e-10).solve(problem)
+    chunked = FixedPointSolver(tol=1e-10, chunk_size=chunk_size).solve(problem)
+
+    # The tridiagonal solver picks its reduction levels from the number of
+    # systems, so the two agree to rounding.
+    for name in ("value", "density", "order_rate"):
+        expected = getattr(whole, name)
+        assert getattr(chunked, name).shape == expected.shape == (2, 3, 1, 11, 57)
+        torch.testing.assert_close(
+            getattr(chunked, name),
+            expected,
+            rtol=0.0,
+            atol=rounding_tolerance(torch.float64)
+            * (1.0 + float(expected.abs().max())),
+        )
+    assert torch.equal(chunked.status.converged, whole.status.converged)
+    assert torch.equal(chunked.status.num_iterations, whole.status.num_iterations)
+    assert len(set(whole.status.num_iterations.flatten().tolist())) > 1
+    torch.testing.assert_close(
+        chunked.status.residual, whole.status.residual, rtol=0.0, atol=1e-12
+    )
+
+
+@pytest.mark.parametrize("chunk_size", [6, 100])
+def test_one_chunk_of_the_whole_batch_is_the_solve_of_the_whole_batch(
+    chunk_size: int,
+) -> None:
+    for problem in (mixed_batch_problem(), game_problem()):
+        whole = FixedPointSolver(tol=1e-10).solve(problem)
+        chunked = FixedPointSolver(tol=1e-10, chunk_size=chunk_size).solve(problem)
+
+        for name in ("value", "density", "order_rate"):
+            assert torch.equal(getattr(chunked, name), getattr(whole, name))
+        assert torch.equal(chunked.status.residual, whole.status.residual)
+
+
+def test_a_chunked_solve_leaves_the_problem_unchanged() -> None:
+    problem = mixed_batch_problem()
+    before = problem.state_dict(keep_vars=True)
+
+    FixedPointSolver(max_iter=2, chunk_size=4).solve(problem)
+
+    after = problem.state_dict(keep_vars=True)
+    assert after.keys() == before.keys()
+    for name, tensor in before.items():
+        assert after[name] is tensor
+    assert problem.batch_shape == (2, 3)
+
+
+def test_vmap_of_a_chunked_solve_equals_the_batched_solve() -> None:
+    demands = torch.tensor([[0.3], [0.4], [0.5], [0.6]], dtype=torch.float64)
+    weights = torch.tensor([[-1.0], [1.0]], dtype=torch.float64)
+
+    def solve(weight: torch.Tensor) -> torch.Tensor:
+        problem = game_problem(mean_weight=weight, demand=demands)
+        density: torch.Tensor = (
+            FixedPointSolver(**UNROLLED, chunk_size=3).solve(problem).density
+        )
+        return density
+
+    mapped = torch.func.vmap(solve)(weights)
+    expected = (
+        FixedPointSolver(**UNROLLED)
+        .solve(game_problem(mean_weight=weights[:, None], demand=demands))
+        .density
+    )
+
+    assert mapped.shape == expected.shape == (2, 4, 1, 11, 57)
+    torch.testing.assert_close(
+        mapped, expected, rtol=0.0, atol=rounding_tolerance(torch.float64)
+    )
+
+
 def test_an_unconverged_solve_is_reported_and_returned() -> None:
     result = FixedPointSolver(max_iter=2, tol=1e-10).solve(game_problem())
 
@@ -397,6 +495,46 @@ def test_gradients_of_an_unrolled_solve_are_correct(kind: str) -> None:
     assert gradgradcheck(solve, inputs)
 
 
+def test_gradients_of_a_chunked_solve_are_correct() -> None:
+    # Two scenarios in chunks of one, batched in a coefficient of the
+    # problem, one of its Hamiltonian and a function on the grid.
+    grid = Grid(lower=-2.5, upper=2.5, size=6)
+    points = grid.points(dtype=torch.float64)
+    density = torch.exp(-0.5 * (points - 0.4) ** 2)
+    density = density / midpoint(density, spacing=grid.spacing)
+    terminal = 0.1 * (points - 0.3) ** 2 * torch.tensor([[1.0], [2.0]])
+    inputs = tuple(
+        tensor.to(torch.float64).requires_grad_()
+        for tensor in (
+            torch.tensor([[1.0], [1.5]]),
+            torch.tensor([[0.4], [0.6]]),
+            terminal[:, None],
+        )
+    )
+
+    def solve(*tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        deviation_cost, demand, terminal_cost = tensors
+        problem = FiniteHorizonProblem(
+            hamiltonian=LinearQuadraticHamiltonian(
+                1.0, deviation_cost, 2.0, dtype=torch.float64
+            ),
+            grid=grid,
+            time_grid=TimeGrid(horizon=0.5, steps=2),
+            demand=demand,
+            volatility=0.6,
+            initial_density=density,
+            terminal_cost=terminal_cost,
+            coupling_cost=MeanTargetCouplingCost(2.0, 0.5, dtype=torch.float64),
+        )
+        result = FixedPointSolver(
+            max_iter=2, tol=1e-300, newton_iterations=2, chunk_size=1
+        ).solve(problem)
+        return result.value, result.density, result.order_rate
+
+    assert gradcheck(solve, inputs)
+    assert gradgradcheck(solve, inputs)
+
+
 def test_gradient_reaches_a_coefficient_given_as_a_parameter() -> None:
     demand = nn.Parameter(torch.tensor([0.5], dtype=torch.float64))
     problem = game_problem(demand=demand)
@@ -427,6 +565,25 @@ def test_host_syncs_are_one_per_checkpoint(host_sync_counter: HostSyncCounter) -
     assert never == []
 
 
+def test_host_syncs_are_one_per_checkpoint_of_each_chunk(
+    host_sync_counter: HostSyncCounter,
+) -> None:
+    demand = torch.tensor([[0.3], [0.4], [0.5], [0.6], [0.7]], dtype=torch.float64)
+    problem = game_problem(
+        time_grid=TimeGrid(horizon=0.5, steps=3), coupled=False, demand=demand
+    )
+
+    with host_sync_counter() as checked:
+        result = FixedPointSolver(tol=1e-11, chunk_size=2).solve(problem)
+    with host_sync_counter() as never:
+        FixedPointSolver(max_iter=2, check_interval=5, chunk_size=2).solve(problem)
+
+    # Three chunks, each converged at its first checkpoint.
+    assert checked == ["__bool__"] * 3
+    assert result.status.num_iterations.tolist() == [1] * 5
+    assert never == []
+
+
 @pytest.mark.gpu
 @pytest.mark.filterwarnings("ignore:Synchronization debug mode is a prototype")
 def test_solve_has_no_synchronising_operator_on_a_gpu() -> None:
@@ -441,10 +598,6 @@ def test_solve_has_no_synchronising_operator_on_a_gpu() -> None:
         solver.solve(problem)
     finally:
         torch.cuda.set_sync_debug_mode(previous)
-
-
-# A solve with a fixed number of iterations: the flags are never read.
-UNROLLED: dict[str, Any] = {"max_iter": 2, "tol": 1e-300, "check_interval": 5}
 
 
 @pytest.mark.gpu
@@ -466,32 +619,54 @@ def test_a_captured_solve_replays_the_eager_solve_on_new_data() -> None:
     assert torch.equal(captured.status.residual, expected.status.residual)
 
 
-@pytest.mark.gpu
+def memory_problem(scenarios: int, steps: int) -> FiniteHorizonProblem:
+    """Return the game on 201 points with one scenario per mean weight."""
+    return game_problem(
+        grid=Grid(lower=-6.0, upper=8.0, size=201),
+        time_grid=TimeGrid(horizon=1.0, steps=steps),
+        mean_weight=torch.linspace(-1.0, 1.0, scenarios, dtype=torch.float64)[:, None],
+    )
+
+
+# Every iteration reaches the same peak, so one iteration measures it.
+ONE_ITERATION: dict[str, Any] = {"max_iter": 1, "tol": 1e-300, "check_interval": 2}
+
+
 @pytest.mark.parametrize(("scenarios", "steps"), [(64, 10), (16, 40)])
-def test_peak_gpu_memory_of_a_solve_stays_within_twelve_trajectories(
+def test_peak_memory_of_a_solve_stays_within_twelve_and_a_half_trajectories(
     scenarios: int, steps: int
 ) -> None:
-    # Measured 11.1 and 12.1 trajectories in total. The state of a solve is
-    # two trajectories, and the residual over all time points adds the rest.
-    grid = Grid(lower=-6.0, upper=8.0, size=201)
-    problem = game_problem(
-        grid=grid,
-        time_grid=TimeGrid(horizon=1.0, steps=steps),
-        device="cuda",
-        mean_weight=torch.linspace(-1.0, 1.0, scenarios, device="cuda")[
-            :, None
-        ].double(),
-    )
-    solver = FixedPointSolver(**UNROLLED)
-    solver.solve(problem)
-    torch.cuda.synchronize()
-    torch.cuda.reset_peak_memory_stats()
-    before = torch.cuda.memory_allocated()
+    # Measured 11.1 and 11.8 trajectories, the same on the CPU and the GPU.
+    # The state of a solve is two trajectories, and the residual over all
+    # time points adds the rest.
+    problem = memory_problem(scenarios, steps)
 
-    solver.solve(problem)
+    with MemoryRecorder() as memory:
+        FixedPointSolver(**ONE_ITERATION).solve(problem)
 
-    trajectory = 8 * scenarios * (steps + 1) * grid.size
-    assert torch.cuda.max_memory_allocated() - before <= 12.5 * trajectory
+    trajectory = 8 * scenarios * (steps + 1) * problem.grid.size
+    assert memory.max_memory_allocated <= 12.5 * trajectory
+    assert memory.memory_allocated == 0
+
+
+@pytest.mark.parametrize(
+    ("scenarios", "steps", "chunk_size"), [(32, 10, 8), (16, 20, 8)]
+)
+def test_peak_memory_of_a_chunked_solve_stays_within_three_outputs_and_a_chunk(
+    scenarios: int, steps: int, chunk_size: int
+) -> None:
+    # Measured 192.9 and 148.2 trajectories of one scenario: the three
+    # outputs of every scenario, and 12.1 and 12.5 for each scenario of the
+    # chunk being solved, the peak of a solve of that size.
+    problem = memory_problem(scenarios, steps)
+
+    with MemoryRecorder() as memory:
+        FixedPointSolver(**ONE_ITERATION, chunk_size=chunk_size).solve(problem)
+
+    trajectory = 8 * (steps + 1) * problem.grid.size
+    bound = (3 * scenarios + 13 * chunk_size) * trajectory
+    assert memory.max_memory_allocated <= bound
+    assert memory.memory_allocated == 0
 
 
 def test_operation_count_per_iteration_is_fixed(
@@ -511,6 +686,29 @@ def test_operation_count_per_iteration_is_fixed(
     assert counts[1] - counts[0] == OPERATIONS_PER_ITERATION
 
 
+@pytest.mark.parametrize("scenarios", [2, 3, 4])
+def test_each_chunk_costs_one_solve_and_three_copies(
+    operation_counter: OperationCounter, scenarios: int
+) -> None:
+    def problem(count: int) -> FiniteHorizonProblem:
+        demand = torch.linspace(0.3, 0.7, count, dtype=torch.float64)[:, None]
+        return game_problem(
+            time_grid=TimeGrid(horizon=0.5, steps=3), coupled=False, demand=demand
+        )
+
+    solver = FixedPointSolver(max_iter=1, tol=1e-300, check_interval=5, chunk_size=1)
+    single, batched = problem(1), problem(scenarios)
+    with operation_counter() as alone:
+        solver.solve(single)
+    with operation_counter() as chunked:
+        solver.solve(batched)
+
+    # A copy of the value, the density and the order rate into the outputs
+    # per chunk, and the allocation of the outputs and the concatenation of
+    # the three fields of the status once.
+    assert len(chunked) == scenarios * (len(alone) + 3) + 6
+
+
 # Options.
 
 
@@ -526,6 +724,8 @@ def test_operation_count_per_iteration_is_fixed(
         ({"tol": 0.0}, ValueError, "tol"),
         ({"check_interval": 0}, ValueError, "check_interval"),
         ({"newton_iterations": 0}, ValueError, "newton_iterations"),
+        ({"chunk_size": 0}, ValueError, "chunk_size"),
+        ({"chunk_size": 2.0}, TypeError, "chunk_size"),
     ],
 )
 def test_options_are_validated(
@@ -543,5 +743,6 @@ def test_a_problem_of_another_type_is_rejected() -> None:
 def test_repr_shows_the_options() -> None:
     assert repr(FixedPointSolver(relaxation=0.5, max_iter=7)) == (
         "FixedPointSolver(relaxation=0.5, max_iter=7, tol=1e-08, check_interval=1, "
-        "newton_iterations=4)"
+        "newton_iterations=4, chunk_size=None)"
     )
+    assert repr(FixedPointSolver(chunk_size=64)).endswith("chunk_size=64)")

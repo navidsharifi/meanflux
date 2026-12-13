@@ -58,7 +58,10 @@ checked by the linter or by `tests/test_architecture.py`.
   default.
 - No Python loop over nodes or scenarios. A loop over time steps or over
   the levels of an algorithm is fine when its length follows from tensor
-  shapes and each iteration works on the whole batch at once.
+  shapes and each iteration works on the whole batch at once. The one
+  exception is the loop over chunks of a solver, which the caller turns
+  on with `chunk_size` to bound memory, and in which each iteration solves
+  a whole chunk.
 - No `.item()`, `.cpu()`, or Python `if` on a tensor value inside a solver
   iteration, because each of them forces the device to synchronise with
   the host. `tests/conftest.py` provides `host_sync_counter` to check this.
@@ -100,8 +103,12 @@ checked by the linter or by `tests/test_architecture.py`.
   values, so a solve with a fixed number of iterations can be captured in
   a CUDA graph. A GPU test captures it with `tools.cuda_graphs.capture`,
   changes the data in place, and compares the replay with the eager solve
-  run under `as_if_captured`, which must agree bit for bit. Another GPU
-  test pins its peak memory in trajectories.
+  run under `as_if_captured`, which must agree bit for bit.
+- The peak memory of a solver is pinned in trajectories with
+  `tools.operations.MemoryRecorder`, which counts the storage of the
+  tensors a block allocates on any device, so the budget holds on the CPU
+  runners of CI. A GPU test checks that it agrees with
+  `torch.cuda.max_memory_allocated`.
 
 ## Naming
 

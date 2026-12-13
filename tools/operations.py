@@ -1,4 +1,4 @@
-"""Record the tensor operations and host syncs of a block of PyTorch code.
+"""Record the tensor operations, host syncs and memory of a block of PyTorch code.
 
 A GPU solve of a few hundred systems is bound by the number of kernels it
 launches, and every operation that computes something launches at least
@@ -6,9 +6,12 @@ one. A conversion of a tensor to a Python value makes the host wait for the
 device. Both counts depend on shapes only, so they are the same on every
 machine, which a wall-clock time is not. The test suite pins them
 (`operation_counter` and `host_sync_counter` in `tests/conftest.py`), and
-`tools.figures` reports them on the site.
+`tools.figures` reports them on the site. The peak memory of the tensors
+that a block allocates depends on shapes only as well, and
+`MemoryRecorder` measures it on any device, the CPU runners of CI included.
 """
 
+import weakref
 from collections.abc import Callable
 from contextlib import ExitStack
 from types import TracebackType
@@ -17,8 +20,14 @@ from unittest.mock import patch
 
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils._pytree import tree_leaves
 
-__all__ = ["HOST_CONVERSIONS", "HostSyncRecorder", "OperationRecorder"]
+__all__ = [
+    "HOST_CONVERSIONS",
+    "HostSyncRecorder",
+    "MemoryRecorder",
+    "OperationRecorder",
+]
 
 HOST_CONVERSIONS = ("__bool__", "__int__", "__float__", "__index__", "item", "tolist")
 """Conversions of a tensor to a Python value that a solver loop can reach.
@@ -135,3 +144,78 @@ class OperationRecorder(TorchDispatchMode):
                 output.numel() for output in outputs if isinstance(output, torch.Tensor)
             )
         return result
+
+
+class MemoryRecorder(TorchDispatchMode):
+    """Record the memory of the tensors that the operations of a block allocate.
+
+    Every output of an operation that aliases none of its inputs, by the
+    schema of the operator, is a new allocation. Its storage counts as live
+    until the last tensor that the recorder saw on it is freed, so views and
+    in-place writes keep it alive and allocate nothing. The two attributes follow
+    `torch.cuda.memory_allocated` and `torch.cuda.max_memory_allocated`,
+    without the rounding of the caching allocator, and give the same peak
+    on every device. Tensors created before the block, and temporaries
+    inside a single operator, are not counted.
+
+    Attributes:
+        memory_allocated: Bytes of the recorded storages still alive. A
+            tensor that leaves the block is released when it is freed,
+            after the block as well.
+        max_memory_allocated: Largest value that `memory_allocated` took
+            inside the block, in bytes.
+
+    Example:
+        >>> import torch
+        >>> from tools.operations import MemoryRecorder
+        >>> x = torch.ones(1000, dtype=torch.float64)
+        >>> with MemoryRecorder() as memory:
+        ...     y = (x + 1.0)[1:].mul_(2.0)
+        ...     del y
+        ...     z = x * 3.0
+        >>> memory.max_memory_allocated, memory.memory_allocated
+        (8000, 8000)
+    """
+
+    def __init__(self) -> None:
+        """Start with no recorded allocation."""
+        super().__init__()  # type: ignore[no-untyped-call]
+        self.memory_allocated = 0
+        self.max_memory_allocated = 0
+        self._owners: dict[int, int] = {}
+        self._sizes: dict[int, int] = {}
+
+    def __torch_dispatch__(
+        self,
+        func: Any,
+        types: Any,
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        """Run `func` and record the storages of its outputs."""
+        result = func(*args, **(kwargs or {}))
+        aliases = any(value.alias_info is not None for value in func._schema.returns)
+        for output in tree_leaves(result):
+            if not isinstance(output, torch.Tensor):
+                continue
+            address = output.untyped_storage().data_ptr()
+            if address == 0 or (aliases and address not in self._owners):
+                continue
+            if address not in self._owners:
+                size = output.untyped_storage().nbytes()
+                self._owners[address] = 0
+                self._sizes[address] = size
+                self.memory_allocated += size
+                self.max_memory_allocated = max(
+                    self.max_memory_allocated, self.memory_allocated
+                )
+            self._owners[address] += 1
+            weakref.finalize(output, self._release, address)
+        return result
+
+    def _release(self, address: int) -> None:
+        """Forget one tensor on a storage, and the storage with its last tensor."""
+        self._owners[address] -= 1
+        if self._owners[address] == 0:
+            del self._owners[address]
+            self.memory_allocated -= self._sizes.pop(address)

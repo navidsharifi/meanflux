@@ -201,6 +201,46 @@ def test_batch_shape_includes_the_coupling_cost() -> None:
     assert built.batch_shape == torch.Size([4])
 
 
+def test_scenario_tensors_flatten_the_batch_of_every_batched_tensor() -> None:
+    ordering_cost = torch.tensor([[1.0], [2.0]], dtype=torch.float64)
+    deviation_cost = torch.arange(1.0, 4.0, dtype=torch.float64).reshape(3, 1, 1)
+    initial = density().expand(3, 1, 1, GRID.size)
+    built = problem(
+        hamiltonian=OrderRateHamiltonian(ordering_cost, 0.1, 1.0, dtype=torch.float64),
+        volatility=torch.full((1, 1), 0.5, dtype=torch.float64),
+        initial_density=initial,
+        coupling_cost=MeanTargetCouplingCost(deviation_cost, 0.5, dtype=torch.float64),
+    )
+
+    tensors = built._scenario_tensors()
+
+    # Unbatched tensors broadcast against any selection and are left out.
+    assert sorted(tensors) == [
+        "coupling_cost.deviation_cost",
+        "hamiltonian.ordering_cost",
+        "initial_density",
+        "volatility",
+    ]
+    # Scenario 2 i + j of the flattened batch (3, 2) is element (i, j).
+    assert torch.equal(tensors["hamiltonian.ordering_cost"], ordering_cost.repeat(3, 1))
+    assert torch.equal(
+        tensors["coupling_cost.deviation_cost"],
+        deviation_cost.expand(3, 2, 1).reshape(6, 1),
+    )
+    assert tensors["volatility"].shape == (6, 1)
+    assert torch.equal(tensors["initial_density"], density().expand(6, 1, -1))
+
+
+def test_scenario_tensors_are_views_of_tensors_with_the_whole_batch() -> None:
+    initial = density().repeat(4, 1, 1)
+    built = problem(initial_density=initial)
+
+    tensors = built._scenario_tensors()
+
+    assert tensors["initial_density"].data_ptr() == initial.data_ptr()
+    assert tensors["initial_density"].shape == (4, 1, GRID.size)
+
+
 def test_works_with_the_linear_quadratic_hamiltonian() -> None:
     built = problem(
         hamiltonian=LinearQuadraticHamiltonian(1.0, 0.5, 5.0, dtype=torch.float64)
