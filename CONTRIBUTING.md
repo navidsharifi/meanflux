@@ -77,8 +77,15 @@ checked by the linter or by `tests/test_architecture.py`.
 - In a module, a fixed tensor is a buffer and a calibrated one is an
   `nn.Parameter`. Each tensor is registered by one module only, so that
   `.to()` never leaves two copies behind.
-- The `forward` of a module writes no buffer, parameter or attribute. A
-  warm start is passed in with the problem.
+- The `forward` of a module writes no buffer, parameter or attribute,
+  neither its own nor those of a module or tensor it is given, so a solve
+  leaves its problem as it was. A warm start is passed in with the
+  problem.
+- A new module class gets an entry in `module_db` of
+  `tests/test_modules.py`, with inputs where every coefficient is an
+  `nn.Parameter`. The shared tests then check that `forward` runs after
+  `.to()` on the new device and dtype, and that the gradient of the output
+  reaches every parameter.
 - Modules live at `meanflux/<area>/<module>.py`, and each one has a test
   file at `tests/<area>/test_<module>.py`.
 - The finite-difference solver is the reference. A new solver is tested
