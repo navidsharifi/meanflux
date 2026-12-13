@@ -65,6 +65,10 @@ from meanflux.numerics.time_steps import fokker_planck_step, hjb_step
 
 __all__ = ["FixedPointSolver"]
 
+# Dimensions of a time-first equation reduced to one residual per scenario:
+# time, node and grid.
+_REDUCED_DIMS = (0, -2, -1)
+
 
 class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
     r"""Damped fixed-point iteration on the density of a finite-horizon game.
@@ -182,10 +186,9 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
         value = scheme.hjb_sweep(scheme.cost(density))
         status = ConvergenceStatus.start(scheme.residual(value, density), tol=self.tol)
         for iteration in range(self.max_iter):
-            response = scheme.fokker_planck_sweep(value)
-            update = torch.lerp(density, response, self.relaxation)
-            value = status.freeze(value, scheme.hjb_sweep(scheme.cost(update)))
-            density = status.freeze(density, update)
+            value, density = scheme.iterate(
+                value, density, status, relaxation=self.relaxation
+            )
             status = status.update(scheme.residual(value, density), tol=self.tol)
             if status.should_stop(iteration, check_interval=self.check_interval):
                 break
@@ -298,40 +301,81 @@ class _Scheme:
             )
         return torch.stack(densities, dim=-2)
 
+    def iterate(
+        self,
+        value: torch.Tensor,
+        density: torch.Tensor,
+        status: ConvergenceStatus,
+        *,
+        relaxation: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the next pair, with converged scenarios kept as they are.
+
+        The response and the damped density are freed on return, before the
+        residual is computed.
+        """
+        update = torch.lerp(density, self.fokker_planck_sweep(value), relaxation)
+        return (
+            status.freeze(value, self.hjb_sweep(self.cost(update))),
+            status.freeze(density, update),
+        )
+
     def residual(self, value: torch.Tensor, density: torch.Tensor) -> torch.Tensor:
         """Return the residual of the discrete system per scenario.
 
         The largest absolute value of the HJB and FP equations over the
         nodes, the time steps and the grid, both divided by the time step.
+        Each equation is reduced in its own method, so that the temporaries
+        of one, each the size of a trajectory, are freed before the other
+        starts.
         """
+        hjb, generator = self._hjb_residual_and_generator(value, density)
+        return torch.maximum(hjb, self._fokker_planck_residual(density, *generator))
+
+    def _hjb_residual_and_generator(
+        self, value: torch.Tensor, density: torch.Tensor
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """Return the HJB residual per scenario and the upwind generator at `value`."""
         spacing = self.problem.grid.spacing
-        step_size = self.problem.time_grid.step_size
         diffusion = self.diffusion.unsqueeze(-1)
+        cost = self.cost(density)
         values = self.time_first(value)
-        densities = self.time_first(density)
         forward, backward = one_sided_differences(values[:-1], spacing=spacing)
         numerical, upward, downward = (
             self.problem.hamiltonian.numerical_hamiltonian_and_drifts(
                 forward, backward, self.demand
             )
         )
-        hjb = (
-            (values[:-1] - values[1:]) / step_size
-            - diffusion * (forward - backward) / spacing
-            + numerical
-            - self.cost(density)
+        # Reduced at once, so that the equation is freed before the generator.
+        residual = (
+            (
+                (values[:-1] - values[1:]) / self.problem.time_grid.step_size
+                - diffusion * (forward - backward) / spacing
+                + numerical
+                - cost
+            )
+            .abs()
+            .amax(dim=_REDUCED_DIMS)
         )
-        lower, diagonal, upper = upwind_generator(
-            upward, downward, diffusion, spacing=spacing
-        )
+        generator = upwind_generator(upward, downward, diffusion, spacing=spacing)
+        return residual, generator
+
+    def _fokker_planck_residual(
+        self,
+        density: torch.Tensor,
+        lower: torch.Tensor,
+        diagonal: torch.Tensor,
+        upper: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return the FP residual per scenario for the given upwind generator."""
+        densities = self.time_first(density)
         later = densities[1:]
-        fokker_planck = (later - densities[:-1]) / step_size - _transposed_product(
+        equation = (
+            later - densities[:-1]
+        ) / self.problem.time_grid.step_size - _transposed_product(
             lower, diagonal, upper, later
         )
-        dims = (0, -2, -1)
-        return torch.maximum(
-            hjb.abs().amax(dim=dims), fokker_planck.abs().amax(dim=dims)
-        )
+        return equation.abs().amax(dim=_REDUCED_DIMS)
 
     def order_rate(self, value: torch.Tensor) -> torch.Tensor:
         """Return the optimal order rate at the central difference of `value`."""

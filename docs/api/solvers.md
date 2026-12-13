@@ -24,6 +24,53 @@ follows the closed form. The gap is the first-order error of the scheme at
 &Delta;t&nbsp;=&nbsp;0.2 and halves when the grids are refined. Choose
 &theta;, or click a row, and hover for values.</p>
 
+## Launch-bound solves
+
+On a GPU a small game is bound by kernel launches, not by arithmetic. Each
+iteration of `FixedPointSolver` is several thousand tensor operations on
+small tensors, so the device mostly waits for the host to queue the next
+kernel. A solve has no Python branch on tensor values and, when
+`check_interval` exceeds `max_iter`, no host read either. The whole solve
+can then be captured once in a CUDA graph and replayed with a single
+launch, as the PyTorch guide on
+[CUDA graphs](https://docs.pytorch.org/docs/stable/notes/cuda.html#cuda-graphs)
+describes. Scenarios that converge early are frozen on the device, so the
+replay still returns the converged ones unchanged.
+
+<div class="mf-figure" data-figure="solver-launches" data-src="../../assets/figures/solvers.json"></div>
+<p class="mf-caption">Tensor operations in one iteration of
+<code>FixedPointSolver</code> on the mean-target game, counted on the CPU
+with the shapes of the solver benchmark. Every operation is at least one
+kernel launch on the GPU. The implicit HJB steps dominate, through the
+tridiagonal solves of their Newton iterations. Hover for the counts.</p>
+
+```python
+import torch
+
+solver = FixedPointSolver(max_iter=40, tol=1e-10, check_interval=41)
+
+side = torch.cuda.Stream()
+side.wait_stream(torch.cuda.current_stream())
+with torch.cuda.stream(side):
+    for _ in range(3):
+        solver.solve(problem)
+torch.cuda.current_stream().wait_stream(side)
+
+graph = torch.cuda.CUDAGraph()
+with torch.cuda.graph(graph):
+    result = solver.solve(problem)
+
+problem.initial_density.copy_(new_density)
+graph.replay()
+```
+
+The graph keeps the addresses of the tensors it read, so new data goes
+into the buffers of the same problem with `copy_`, and `result` is
+overwritten by every replay. A captured tridiagonal solve uses its own
+number of reduction levels, which is tuned for replays. A replay therefore
+differs from the eager solve by rounding only. The benchmarks of the
+repository time the eager solve and its replay side by side.
+
 ## Fixed-point iteration
 
 ::: meanflux.solvers.fixed_point

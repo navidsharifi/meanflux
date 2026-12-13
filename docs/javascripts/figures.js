@@ -1480,6 +1480,53 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* Solver launches: tensor operations of one iteration, by part.      */
+  /* ------------------------------------------------------------------ */
+
+  /** Share of each part in percent, rounded to one decimal. */
+  function shares(parts) {
+    const total = parts.reduce((sum, part) => sum + part.operations, 0);
+    return parts.map((part) => Math.round((1000 * part.operations) / total) / 10);
+  }
+
+  function renderSolverLaunches(container, data) {
+    const launches = data.launches;
+    const parts = launches.parts;
+    const percent = shares(parts);
+    const tip = tooltip(container);
+    const width = Math.round(Math.max(300, Math.min(680, container.clientWidth)));
+    const height = 70;
+    const [left, right, top] = [4, 4, 14];
+    const total = launches.per_iteration;
+    const chart = svg("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": `Tensor operations of one solver iteration, ${total} in total, split by part`, class: "mf-svg" }, container);
+    const title = svg("text", { x: left, y: top - 4, class: "mf-axis-label" }, chart);
+    title.textContent = `${total} tensor operations per iteration`;
+    let x = left;
+    parts.forEach((part, index) => {
+      const span = ((width - left - right) * part.operations) / total;
+      const segment = svg("rect", { x, y: top + 4, width: Math.max(span - 1.5, 0.5), height: 34, rx: 3, class: "mf-launch", style: `fill: var(--mf-series-${index})` }, chart);
+      if (span > 44) {
+        const label = svg("text", { x: x + span / 2, y: top + 25, class: "mf-launch__label", "text-anchor": "middle" }, chart);
+        label.textContent = `${percent[index]}%`;
+      }
+      segment.addEventListener("pointermove", (event) => tip.show([part.label, `${part.operations} operations`, `${percent[index]}% of an iteration`], event.clientX, event.clientY));
+      segment.addEventListener("pointerleave", () => tip.hide());
+      x += span;
+    });
+    const legend = html("div", { class: "mf-legend mf-legend--wide" }, container);
+    parts.forEach((part, index) => {
+      const key = html("span", { class: "mf-key mf-key--series" }, legend, `${part.label} (${part.operations})`);
+      key.style.setProperty("--mf-series", `var(--mf-series-${index})`);
+    });
+    const facts = html("div", { class: "mf-facts" }, container);
+    [
+      `${launches.scenarios} scenarios, ${launches.size} points, ${launches.steps} steps`,
+      `${launches.newton_iterations} Newton iterations per HJB step`,
+      "a CUDA graph replays them all with one launch",
+    ].forEach((text) => html("span", {}, facts, text));
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Mounting                                                            */
   /* ------------------------------------------------------------------ */
 
@@ -1496,6 +1543,7 @@
     operators: renderOperators,
     quadrature: renderQuadrature,
     solvers: renderSolvers,
+    "solver-launches": renderSolverLaunches,
     time_steps: renderTimeSteps,
     tridiagonal: renderTridiagonal,
   };
@@ -1534,6 +1582,7 @@
       formatSeconds,
       formatResidual,
       fastestColumn,
+      shares,
     };
   } else if (typeof document$ !== "undefined") {
     document$.subscribe(mountAll);

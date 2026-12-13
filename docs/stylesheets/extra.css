@@ -561,6 +561,22 @@
   stroke-dasharray: 5 4;
 }
 
+/* Stacked bar of the launches of one solver iteration. */
+.md-typeset .mf-launch {
+  opacity: 0.85;
+}
+
+.md-typeset .mf-launch:hover {
+  opacity: 1;
+}
+
+.md-typeset .mf-launch__label {
+  fill: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
 /* Heat table of the solver figure: one cell per scenario and option. */
 .md-typeset .mf-heat {
   fill: var(--md-primary-fg-color);

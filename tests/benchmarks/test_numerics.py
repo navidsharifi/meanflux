@@ -27,7 +27,7 @@ from meanflux.numerics import (
 )
 from tests.fixture_types import GuardedBenchmark
 from tests.oracles import tridiagonal_system, upwind_coefficients
-from tools.tridiagonal_levels import captured
+from tools.cuda_graphs import capture
 
 SCENARIOS, NODES, GRID = 64, 3, 401
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
@@ -205,6 +205,6 @@ def test_fokker_planck_step(guarded_benchmark: GuardedBenchmark) -> None:
 @pytest.mark.gpu
 def test_tridiagonal_graph_replay(guarded_benchmark: GuardedBenchmark) -> None:
     system = tridiagonal_system(SCENARIOS, NODES, size=GRID, device="cuda")
-    replay = captured(lambda: solve_tridiagonal(*system))
+    graph, _ = capture(lambda: solve_tridiagonal(*system))
 
-    guarded_benchmark(replay, host_syncs=0)
+    guarded_benchmark(graph.replay, host_syncs=0)

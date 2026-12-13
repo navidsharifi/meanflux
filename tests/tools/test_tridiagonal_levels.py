@@ -252,20 +252,6 @@ def test_graph_mode_needs_a_cuda_device() -> None:
 
 
 @pytest.mark.gpu
-def test_a_captured_call_replays_the_same_work() -> None:
-    system = diagonally_dominant_system(
-        4, 33, device=torch.device("cuda"), dtype=torch.float64
-    )
-    outputs: list[torch.Tensor] = []
-
-    replay = levels_tool.captured(lambda: outputs.append(solve_tridiagonal(*system)))
-    replay()
-    torch.cuda.synchronize()
-
-    assert torch.equal(outputs[-1], solve_tridiagonal(*system))
-
-
-@pytest.mark.gpu
 def test_graph_mode_times_replays_and_reports_the_captured_rule(
     tmp_path: Path,
 ) -> None:

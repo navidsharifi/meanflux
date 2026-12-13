@@ -96,6 +96,12 @@ checked by the linter or by `tests/test_architecture.py`.
   solvers in `tests/solvers/test_properties.py` are Hypothesis tests that
   also replay the named games of `tests/instances.py`. A new solver joins
   `SOLVERS` there, and a game that breaks a solver joins `INSTANCES`.
+- A solver step reads no host value and has no Python branch on tensor
+  values, so a solve with a fixed number of iterations can be captured in
+  a CUDA graph. A GPU test captures it with `tools.cuda_graphs.capture`,
+  changes the data in place, and compares the replay with the eager solve
+  run under `as_if_captured`, which must agree bit for bit. Another GPU
+  test pins its peak memory in trajectories.
 
 ## Naming
 

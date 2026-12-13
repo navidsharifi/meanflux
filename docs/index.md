@@ -131,7 +131,8 @@ Every figure on this site is drawn in the browser from data that
     `FixedPointSolver` computes the equilibrium of a finite-horizon game by
     a damped fixed-point iteration on the density. It stops on the
     residual of the discrete system and freezes each scenario once it
-    converges.
+    converges. A solve with a fixed number of iterations reads nothing
+    back from the GPU and can be captured whole in a CUDA graph.
 
     [:octicons-arrow-right-24: `meanflux.solvers`](api/solvers.md)
 
@@ -316,7 +317,7 @@ from meanflux.core import working_dtype
 from meanflux.numerics import solve_tridiagonal
 ```
 
-An algorithm will run through `solver.solve(problem)`. The package root
+An algorithm runs through `solver.solve(problem)`. The package root
 holds no workflow function.
 
 ## Versioning

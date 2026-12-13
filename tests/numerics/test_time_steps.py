@@ -9,6 +9,7 @@ checks against independent oracles.
 
 import math
 from collections.abc import Callable
+from typing import Any
 
 import pytest
 import torch
@@ -22,10 +23,43 @@ from meanflux.numerics import fokker_planck_step, hjb_step, midpoint
 from tests.fixture_types import HostSyncCounter, OperationCounter
 from tests.oracles import gaussian_density, upwind_matrix
 from tests.tolerances import rounding_tolerance
+from tools.cuda_graphs import as_if_captured, capture
 
 GRID = Grid(lower=-5.0, upper=15.0, size=81)
 STEP = 0.05
 NODES = 3
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("kind", ["order_rate", "linear_quadratic"])
+def test_captured_steps_replay_the_eager_steps_on_new_inputs(kind: str) -> None:
+    hamiltonian = FACTORIES[kind](torch.float64, "cuda")
+    value_next, density = terminal_values(device="cuda"), densities(device="cuda")
+    demand, diffusion = node_inputs(device="cuda")
+    cost = hamiltonian.running_cost(GRID)
+    options: dict[str, Any] = {
+        "hamiltonian": hamiltonian,
+        "demand": demand,
+        "diffusion": diffusion,
+        "step_size": STEP,
+        "spacing": GRID.spacing,
+    }
+
+    def both() -> tuple[torch.Tensor, torch.Tensor]:
+        value = hjb_step(value_next, cost, **options)
+        return value, fokker_planck_step(density, value, **options)
+
+    graph, (value, density_next) = capture(both)
+    value_next.mul_(1.5)
+    density.copy_(density.flip(-1))
+    graph.replay()
+    torch.cuda.synchronize()
+
+    with as_if_captured():
+        expected_value, expected_density = both()
+    assert torch.equal(value, expected_value)
+    assert torch.equal(density_next, expected_density)
+
 
 # Tensor operations of the steps on 3 nodes of 81 points, pinned (see
 # `test_operation_counts_are_fixed_by_the_number_of_iterations`).
