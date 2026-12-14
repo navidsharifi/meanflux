@@ -21,7 +21,9 @@ there in 60. The plain iteration (&omega;&nbsp;=&nbsp;1) diverges for
 &theta;&nbsp;=&nbsp;&minus;2, where each firm moves strongly away from the
 mean of its peers, and damping repairs it. On the right the solved mean
 follows the closed form. The gap is the first-order error of the scheme at
-&Delta;t&nbsp;=&nbsp;0.2 and halves when the grids are refined. Choose
+&Delta;t&nbsp;=&nbsp;0.2 and halves when the grids are refined, as the
+<a href="../formulations.md#convergence-to-the-exact-equilibrium">convergence
+figure</a> shows. Choose
 &theta;, or click a row, and hover for values.</p>
 
 ## Launch-bound solves

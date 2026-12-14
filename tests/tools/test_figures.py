@@ -56,8 +56,9 @@ def small_benchmarks(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_every_figure_writes_one_json_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The sweep over chunk sizes is checked by its own test.
+    # The sweeps over chunk sizes and grids are checked by their own tests.
     monkeypatch.setattr(solvers, "_CHUNK_SIZES", (64,))
+    monkeypatch.setattr(solvers, "_REFINEMENTS", ((71, 10),))
 
     paths = render(tmp_path)
 
@@ -299,11 +300,13 @@ def test_coupling_figure_means_rise_with_the_weight_toward_their_limits() -> Non
 def solver_figure() -> dict[str, Any]:
     """Return the solver figure with the plain iteration only, one solve.
 
-    The chunked solves run in one and in two chunks only.
+    The chunked solves run in one and in two chunks only, and the grid is
+    refined once.
     """
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(solvers, "_RELAXATIONS", (1.0,))
         patch.setattr(solvers, "_CHUNK_SIZES", (64, 32))
+        patch.setattr(solvers, "_REFINEMENTS", ((71, 10), (141, 20)))
         return solvers.figure()
 
 
@@ -386,6 +389,32 @@ def test_chunks_trade_memory_for_operations(solver_figure: dict[str, Any]) -> No
     # a solve of half the batch costs at most the operations of the whole
     # one, and how much less depends on the machine.
     assert whole["operations"] < halves["operations"] <= 2 * whole["operations"] + 12
+
+
+def test_refined_solves_converge_to_the_closed_form_at_first_order(
+    solver_figure: dict[str, Any],
+) -> None:
+    data = solver_figure["convergence"]
+    coarse, fine = data["rows"]
+
+    assert (data["horizon"], data["lower"], data["upper"]) == (1.0, -6.0, 8.0)
+    assert data["bulk"] == [-2.5, 4.0]
+    assert [(row["size"], row["steps"]) for row in data["rows"]] == [
+        (71, 10),
+        (141, 20),
+    ]
+    for row in data["rows"]:
+        assert row["converged"]
+        assert row["step_size"] == pytest.approx(row["spacing"] / 2)
+        # Mass to rounding and a positive density, at every grid.
+        assert row["mass_drift"] < 1e-13
+        assert row["min_density"] > 0.0
+    assert list(data["orders"]) == ["value", "order_rate", "mean", "variance"]
+    for name, (order,) in data["orders"].items():
+        assert 0.85 < order < 1.1
+        assert order == pytest.approx(
+            math.log2(coarse["errors"][name] / fine["errors"][name]), abs=0.01
+        )
 
 
 def test_newton_residual_falls_quadratically_to_rounding() -> None:
@@ -674,6 +703,21 @@ def test_browser_helper_compares_a_chunk_size_with_one_chunk() -> None:
         {"memory": 50, "operations": 1.9},
         {"memory": 40, "operations": 7.8},
     ]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_browser_helper_reads_the_orders_of_the_finest_grids() -> None:
+    orders = {"value": [0.98, 0.99], "mean": [0.92, 0.96], "variance": [0.9, 1.01]}
+    check = f"""
+    const figures = require({json.dumps(str(SCRIPT))});
+    console.log(JSON.stringify(figures.finestOrders({json.dumps(orders)})));
+    """
+
+    result = subprocess.run(
+        ["node", "-e", check], capture_output=True, encoding="utf-8", check=True
+    )
+
+    assert json.loads(result.stdout) == [0.96, 1.01]
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")

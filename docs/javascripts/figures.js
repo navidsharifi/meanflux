@@ -1618,6 +1618,121 @@
     select(0);
   }
 
+  /** Smallest and largest observed order between the two finest grids. */
+  function finestOrders(orders) {
+    const last = Object.values(orders).map((values) => values[values.length - 1]);
+    return [Math.min(...last), Math.max(...last)];
+  }
+
+  function renderSolverConvergence(container, data) {
+    const study = data.convergence;
+    const rows = study.rows;
+    const quantities = [
+      ["value", "value u(0, x)"],
+      ["order_rate", "order rate q*(0, x)"],
+      ["mean", "mean of m"],
+      ["variance", "variance of m"],
+    ];
+    const bar = html("div", { class: "mf-toolbar" }, container);
+    const legend = html("div", { class: "mf-legend mf-legend--toggles" }, bar);
+    const visible = new Set(quantities.map(([key]) => key));
+    quantities.forEach(([key, label], index) => {
+      const toggle = button(legend, label, () => {
+        if (visible.has(key)) visible.delete(key);
+        else visible.add(key);
+        toggle.setAttribute("aria-pressed", String(visible.has(key)));
+        draw();
+      }, true);
+      toggle.classList.add("mf-button--series");
+      toggle.style.setProperty("--mf-series", `var(--mf-series-${index})`);
+    });
+    const guideKey = html("div", { class: "mf-legend" }, bar);
+    html("span", { class: "mf-key mf-key--exact" }, guideKey, "first order, slope 1");
+    const stage = html("div", { class: "mf-stage" }, container);
+    const facts = html("div", { class: "mf-facts" }, container);
+    const tip = tooltip(container);
+    const width = Math.round(Math.max(380, Math.min(680, container.clientWidth)));
+    const height = 290;
+    const [left, right, top, bottom] = [52, 16, 14, 42];
+    const spacings = rows.map((row) => row.spacing);
+    const [hLow, hHigh] = [Math.min(...spacings), Math.max(...spacings)];
+    const x = logScale(hLow / 1.25, hHigh * 1.25, left, width - right);
+    const errors = rows.flatMap((row) => Object.values(row.errors));
+    const [eLow, eHigh] = [Math.min(...errors) / 2.5, Math.max(...errors) * 1.6];
+    const y = logScale(eHigh, eLow, top, height - bottom);
+    const guide = (h) => (0.5 * Math.min(...Object.values(rows[rows.length - 1].errors)) * h) / hLow;
+
+    function draw() {
+      const figure = svg("svg", {
+        viewBox: `0 0 ${width} ${height}`,
+        role: "img",
+        "aria-label": "Largest errors against the closed-form equilibrium as the grid spacing shrinks, logarithmic axes",
+        class: "mf-svg",
+      });
+      for (const tick of logTicks(eLow, eHigh)) {
+        svg("line", { x1: left, x2: width - right, y1: y(tick), y2: y(tick), class: "mf-grid" }, figure);
+        const label = svg("text", { x: left - 6, y: y(tick), class: "mf-axis-label", "text-anchor": "end", dy: "0.35em" }, figure);
+        label.textContent = format(tick, 3);
+      }
+      spacings.forEach((h) => {
+        const label = svg("text", { x: x(h), y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, figure);
+        label.textContent = format(h, 3);
+      });
+      const axis = svg("text", { x: (left + width - right) / 2, y: height - 4, class: "mf-axis-label", "text-anchor": "middle" }, figure);
+      axis.textContent = "grid spacing h, with Δt = h / 2";
+      svg("path", {
+        d: `M${x(hLow).toFixed(1)},${y(guide(hLow)).toFixed(1)}L${x(hHigh).toFixed(1)},${y(guide(hHigh)).toFixed(1)}`,
+        class: "mf-line mf-line--exact",
+      }, figure);
+      quantities.forEach(([key], index) => {
+        if (!visible.has(key)) return;
+        const colour = `var(--mf-series-${index})`;
+        svg("path", {
+          d: rows.map((row, point) => `${point ? "L" : "M"}${x(row.spacing).toFixed(1)},${y(row.errors[key]).toFixed(1)}`).join(""),
+          class: "mf-line mf-line--series",
+          style: `stroke: ${colour}`,
+        }, figure);
+        rows.forEach((row) => svg("circle", { cx: x(row.spacing), cy: y(row.errors[key]), r: 3, style: `fill: ${colour}` }, figure));
+      });
+      const marker = svg("line", { y1: top, y2: height - bottom, class: "mf-guide", visibility: "hidden" }, figure);
+      figure.addEventListener("pointermove", (event) => {
+        const box = figure.getBoundingClientRect();
+        const drawn = ((event.clientX - box.left) / box.width) * width;
+        let index = 0;
+        rows.forEach((row, point) => {
+          if (Math.abs(x(row.spacing) - drawn) < Math.abs(x(rows[index].spacing) - drawn)) index = point;
+        });
+        const row = rows[index];
+        marker.setAttribute("x1", x(row.spacing));
+        marker.setAttribute("x2", x(row.spacing));
+        marker.setAttribute("visibility", "visible");
+        const lines = [`${row.size} points, ${row.steps} steps, ${row.iterations} iterations`];
+        quantities.forEach(([key, label]) => {
+          if (!visible.has(key)) return;
+          const order = index ? `, order ${format(study.orders[key][index - 1], 2)}` : "";
+          lines.push(`${label}: ${row.errors[key].toExponential(2)}${order}`);
+        });
+        tip.show(lines, event.clientX, event.clientY);
+      });
+      figure.addEventListener("pointerleave", () => {
+        marker.setAttribute("visibility", "hidden");
+        tip.hide();
+      });
+      stage.replaceChildren(figure);
+    }
+
+    const [low, high] = finestOrders(study.orders);
+    const drift = Math.max(...rows.map((row) => row.mass_drift));
+    const smallest = Math.min(...rows.map((row) => row.min_density));
+    [
+      `observed order ${format(low, 2)} to ${format(high, 2)} on the finest grids`,
+      `mass drift at most ${drift.toExponential(1)}`,
+      smallest > 0 ? `smallest density ${smallest.toExponential(1)} > 0` : `smallest density ${smallest}`,
+      `T = ${study.horizon}, errors in x ∈ (${study.bulk[0]}, ${study.bulk[1]})`,
+    ].forEach((text) => html("span", {}, facts, text));
+    draw();
+  }
+
   /* ------------------------------------------------------------------ */
   /* Mounting                                                            */
   /* ------------------------------------------------------------------ */
@@ -1636,6 +1751,7 @@
     quadrature: renderQuadrature,
     solvers: renderSolvers,
     "solver-chunks": renderSolverChunks,
+    "solver-convergence": renderSolverConvergence,
     "solver-launches": renderSolverLaunches,
     time_steps: renderTimeSteps,
     tridiagonal: renderTridiagonal,
@@ -1678,6 +1794,7 @@
       fastestColumn,
       shares,
       chunkTradeOff,
+      finestOrders,
     };
   } else if (typeof document$ !== "undefined") {
     document$.subscribe(mountAll);

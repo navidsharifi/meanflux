@@ -239,6 +239,51 @@ class LinearQuadraticEquilibrium:
             2.0 * math.pi * variance
         )
 
+    def errors(
+        self,
+        value: torch.Tensor,
+        density: torch.Tensor,
+        order_rate: torch.Tensor,
+        *,
+        points: torch.Tensor,
+        spacing: float,
+        ordering_cost: float,
+        bulk: tuple[float, float] = (-2.5, 4.0),
+    ) -> dict[str, float]:
+        r"""Return the largest errors of a discrete solution against this one.
+
+        The value and the order rate $q^* = -(P x + s) / c$ are compared at
+        time zero on the points inside `bulk`, away from the ends of the
+        grid, where the reflecting boundary of the scheme departs from the
+        whole line. The mean and the variance of the density, by the
+        midpoint rule, are compared at every time point.
+
+        Args:
+            value: Discrete value function, shape `(Nt + 1, n)`.
+            density: Discrete density, shape `(Nt + 1, n)`.
+            order_rate: Discrete order rate, shape `(Nt + 1, n)`.
+            points: Grid points, shape `(n,)`.
+            spacing: Grid spacing $h$.
+            ordering_cost: Cost $c$ of ordering.
+            bulk: Open interval of the points where the value and the order
+                rate are compared.
+
+        Returns:
+            The largest absolute errors of the value, the order rate, the
+            mean and the variance, by name.
+        """
+        x = points.to(torch.float64)
+        inside = (x > bulk[0]) & (x < bulk[1])
+        exact_rate = -(self.curvature[0] * x + self.slope[0]) / ordering_cost
+        mean = (x * density).sum(dim=-1) * spacing
+        variance = ((x - mean[:, None]) ** 2 * density).sum(dim=-1) * spacing
+        return {
+            "value": float((value[0] - self.value(x)[0])[inside].abs().max()),
+            "order_rate": float((order_rate[0] - exact_rate)[inside].abs().max()),
+            "mean": float((mean - self.mean).abs().max()),
+            "variance": float((variance - self.variance).abs().max()),
+        }
+
 
 def linear_quadratic_equilibrium(
     *,
