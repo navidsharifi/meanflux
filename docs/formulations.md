@@ -4,11 +4,12 @@ icon: lucide/sigma
 
 # Mathematical formulations
 
-This page states the equations that MeanFlux discretises. It currently
-covers the general mean field game system in one state dimension and the
-definitions of the shortage-risk functionals. The supply-chain model and
-the coupling between tiers will be documented here as the corresponding
-solvers are released.
+This page states the equations that MeanFlux discretises. It covers the
+mean field game system in one state dimension, the inventory game of a
+single node with its exact linear-quadratic case, the finite-difference
+scheme and its observed order of convergence, and the shortage-risk
+functionals. The coupling between the tiers of a supply network will be
+documented here as the corresponding solvers are released.
 
 ## Notation
 
@@ -20,6 +21,9 @@ solvers are released.
 | $\sigma$, $\nu = \sigma^2 / 2$ | Volatility and the diffusion coefficient it gives. |
 | $H(x, p)$ | Hamiltonian. |
 | $T$ | Time horizon. |
+| $q$, $D$ | Order rate of a firm and the rate of its demand. |
+| $c$, $c_h$, $c_b$ | Costs of ordering, of holding (or deviation) and of backlog. |
+| $h$, $\Delta t$ | Spacings of the inventory grid and of the time grid. |
 
 ## Mean field game system
 
@@ -88,6 +92,77 @@ $$
 
 for all densities $m_1$ and $m_2$. Then the system has at most one
 classical solution[^1].
+
+## Inventory game of one node
+
+In the inventory game of one node, a firm orders at rate $q_t$ and meets a
+demand of rate $D$ with Brownian fluctuations, so that $\alpha_t = q_t - D$
+and
+
+$$
+dX_t = (q_t - D) \, dt + \sigma \, dW_t .
+$$
+
+It pays $\tfrac{c}{2} q^2$ per unit of time for ordering and a running cost
+$\ell(x)$ for its inventory, which gives the separable Hamiltonian
+$H(x, p) = H_0(p) - \ell(x)$ with the optimal order rate $q^*(p)$. MeanFlux
+implements two such [Hamiltonians](api/hamiltonians.md).
+
+| | `OrderRateHamiltonian` | `LinearQuadraticHamiltonian` |
+| --- | --- | --- |
+| Orders | $q \ge 0$ | $q \in \mathbb{R}$ |
+| $H_0(p)$ | $D p + \tfrac{1}{2c} (p^-)^2$ | $D p + \tfrac{1}{2c} p^2$ |
+| $q^*(p)$ | $p^- / c$ | $-p / c$ |
+| $\ell(x)$ | $c_h \, x^+ + c_b \, x^-$ | $\tfrac{c_h}{2} (x - \bar x)^2$ |
+
+The first charges holding and backlog linearly, as in the classical
+inventory models[^13]. The second drops the sign constraint on orders and
+charges the squared distance from a target $\bar x$. With the
+[mean-target coupling cost](api/coupling.md)
+
+$$
+f(x, m) = \frac{\kappa}{2} \big( x - \theta \, \bar m \big)^2 ,
+\qquad \bar m = \int x \, m(x) \, dx ,
+$$
+
+each firm also tracks a multiple $\theta$ of the mean inventory of its
+peers. Since $f(x, m_1) - f(x, m_2)$ is affine in $x$ and a difference of
+densities has mass zero,
+
+$$
+\int \big( f(x, m_1) - f(x, m_2) \big) \big( m_1 - m_2 \big) \, dx
+= -\kappa \, \theta \, \big( \bar m_1 - \bar m_2 \big)^2 ,
+$$
+
+so the coupling is monotone if and only if $\kappa \theta \le 0$, that is
+when firms keep away from the mean.
+
+The linear-quadratic Hamiltonian with this coupling is a linear-quadratic
+mean field game, and from a Gaussian initial density its equilibrium stays
+Gaussian[^14] [^15]. The value function is
+$u(t, x) = \tfrac12 P(t) x^2 + s(t) x + r(t)$. For a zero terminal cost
+$P$ solves the Riccati equation
+
+$$
+P' = \frac{P^2}{c} - (c_h + \kappa) , \qquad P(T) = 0 ,
+$$
+
+and $s$ and $r$ follow from linear equations. Under the optimal drift
+$-(P x + s) / c - D$ the mean $\bar m$ and the variance $\Sigma$ of the
+density solve
+
+$$
+\bar m' = -\frac{P \bar m + s}{c} - D , \qquad
+\Sigma' = -\frac{2 P \Sigma}{c} + \sigma^2 .
+$$
+
+The pair $(\bar m, s)$ solves a linear two-point boundary value problem,
+and the decoupling $s = (Q - P) \bar m + \eta$ reduces it to a second
+Riccati equation $Q' = Q^2 / c - \big(c_h + \kappa (1 - \theta)\big)$ with
+$Q(T) = 0$. When $c_h + \kappa (1 - \theta) > 0$ both Riccati equations
+have bounded solutions on $[0, T]$ and the equilibrium is unique, also for
+$\theta > 0$, where the coupling is not monotone[^15]. The test suite uses
+this closed form as the reference of every solver.
 
 ## Discretisation
 
@@ -180,6 +255,26 @@ which is the Picard iteration for $\omega = 1$ and a damped iteration for
 $\omega < 1$[^12]. It stops when the largest residual of the discrete HJB
 and FP equations, at the pair $(u_k, m_k)$, falls below a tolerance.
 
+## Convergence to the exact equilibrium
+
+The implicit Euler steps and the one-sided differences have a truncation
+error of first order in $\Delta t$ and $h$, so on a smooth solution the
+errors should halve when both spacings are halved. The figure measures the
+observed order on the linear-quadratic game with $\Delta t = h / 2$. The value function and the
+order rate are compared at $t = 0$ in the bulk of the grid, away from the
+reflecting ends where the truncated problem departs from the one on the
+whole line. The mean and the variance of the density are compared at every
+time point.
+
+<div class="mf-figure" data-figure="solver-convergence" data-src="../assets/figures/solvers.json"></div>
+<p class="mf-caption">Largest errors of <code>FixedPointSolver</code>
+against the Gaussian equilibrium of the mean-target game of the
+<a href="api/coupling.md">coupling figure</a>, computed with MeanFlux at
+build time on four grids, each half as fine as the one before. Every
+error falls along the dashed line of slope one. The mass stays constant to
+rounding and the density stays positive on every grid. Toggle a quantity,
+and hover for the errors and the observed orders.</p>
+
 ## Shortage risk
 
 Risk is measured on the equilibrium density. The stockout probability and
@@ -223,3 +318,6 @@ so the stockout threshold $x = 0$ need not be a grid point.
 [^10]: P. C. Fishburn (1977). Mean-risk analysis with risk associated with below-target returns. *The American Economic Review*, 67(2), 116-126.
 [^11]: B. Engquist and S. Osher (1980). Stable and entropy satisfying approximations for transonic flow calculations. *Mathematics of Computation*, 34(149), 45-75.
 [^12]: Y. Achdou and M. Laurière (2020). Mean field games and applications: numerical aspects. In *Mean Field Games*, Lecture Notes in Mathematics 2281, 249-307. Springer.
+[^13]: P. H. Zipkin (2000). *Foundations of Inventory Management*. McGraw-Hill.
+[^14]: M. Huang, P. E. Caines and R. P. Malhamé (2007). Large-population cost-coupled LQG problems with nonuniform agents: individual-mass behavior and decentralized $\varepsilon$-Nash equilibria. *IEEE Transactions on Automatic Control*, 52(9), 1560-1571.
+[^15]: A. Bensoussan, J. Frehse and P. Yam (2013). *Mean Field Games and Mean Field Type Control Theory*. SpringerBriefs in Mathematics. Springer.

@@ -20,8 +20,15 @@ of one scenario, next to its tensor operations. The peak depends on the
 shapes only, so the CPU of the docs build measures what a GPU would hold.
 The operations also depend on the reduction levels that the tridiagonal
 solver picks from the number of CPU threads.
+
+A fourth figure refines the grid of the mean-target game with
+$\Delta t = h / 2$ and records the largest errors against the Gaussian
+equilibrium of `tests.oracles`, the observed order of convergence between
+successive grids, the drift of the mass and the smallest density.
 """
 
+import itertools
+import math
 from dataclasses import replace
 from typing import Any
 
@@ -39,7 +46,7 @@ from tests.instances import MEAN_TARGET, MEAN_TARGET_GAME, batched_problem
 from tests.oracles import linear_quadratic_equilibrium
 from tools.operations import MemoryRecorder, OperationRecorder
 
-__all__ = ["chunks", "column", "figure", "launches"]
+__all__ = ["chunks", "column", "convergence", "figure", "launches"]
 
 _MEAN_WEIGHTS = (-2.0, -1.0, 0.0, 0.5, 1.0)
 _GAME = replace(MEAN_TARGET, horizon=2.0, steps=10, size=57)
@@ -51,6 +58,8 @@ _DIGITS = 4
 _LAUNCH_SCENARIOS = 64
 _LAUNCH_GAME = replace(MEAN_TARGET, size=201, steps=10)
 _CHUNK_SIZES = (64, 32, 16, 8)
+_REFINEMENTS = ((71, 10), (141, 20), (281, 40), (561, 80))
+_BULK = (-2.5, 4.0)
 
 
 def _problem() -> FiniteHorizonProblem:
@@ -220,6 +229,69 @@ def chunks() -> dict[str, Any]:
     }
 
 
+def _refinement(size: int, steps: int) -> dict[str, Any]:
+    """Solve the mean-target game on one grid and compare it with the closed form."""
+    game = replace(MEAN_TARGET, size=size, steps=steps)
+    grid = game.grid
+    result = FixedPointSolver(tol=_TOL).solve(game.problem())
+    solution = linear_quadratic_equilibrium(
+        horizon=game.horizon, steps=steps, **MEAN_TARGET_GAME
+    )
+    errors = solution.errors(
+        result.value[0],
+        result.density[0],
+        result.order_rate[0],
+        points=grid.points(dtype=torch.float64),
+        spacing=grid.spacing,
+        ordering_cost=MEAN_TARGET_GAME["ordering_cost"],
+        bulk=_BULK,
+    )
+    mass = midpoint(result.density[0], spacing=grid.spacing)
+    return {
+        "size": size,
+        "steps": steps,
+        "spacing": grid.spacing,
+        "step_size": game.time_grid.step_size,
+        "converged": bool(result.status.converged),
+        "iterations": int(result.status.num_iterations),
+        "errors": {name: float(f"{error:.3e}") for name, error in errors.items()},
+        "mass_drift": float(f"{float((mass - mass[0]).abs().max()):.1e}"),
+        "min_density": float(f"{float(result.density.min()):.1e}"),
+    }
+
+
+def convergence() -> dict[str, Any]:
+    r"""Measure the errors against the closed form under grid refinement.
+
+    Returns:
+        The horizon, the interval of the grid and the bulk where the value
+        and the order rate are compared, one row per grid, and per quantity
+        the observed orders $\log(e_k / e_{k+1}) / \log(h_k / h_{k+1})$
+        between successive grids.
+    """
+    rows = [_refinement(size, steps) for size, steps in _REFINEMENTS]
+    orders = {
+        name: [
+            round(
+                math.log(coarse["errors"][name] / fine["errors"][name])
+                / math.log(coarse["spacing"] / fine["spacing"]),
+                2,
+            )
+            for coarse, fine in itertools.pairwise(rows)
+        ]
+        for name in rows[0]["errors"]
+    }
+    grid = MEAN_TARGET.grid
+    return {
+        "horizon": MEAN_TARGET.horizon,
+        "lower": grid.lower,
+        "upper": grid.upper,
+        "bulk": list(_BULK),
+        "rows": rows,
+        "orders": orders,
+    }
+
+
 def figure() -> dict[str, Any]:
     """Return the data of the solver figure.
 
@@ -227,7 +299,8 @@ def figure() -> dict[str, Any]:
         The time points, the weights of the mean, the options of the solver,
         one column per relaxation, the exact mean per weight, the
         operations of one iteration by part (`launches`), and the memory and
-        operations of a solve in chunks (`chunks`).
+        operations of a solve in chunks (`chunks`), and the errors under
+        grid refinement (`convergence`).
     """
     exact = [
         linear_quadratic_equilibrium(
@@ -249,4 +322,5 @@ def figure() -> dict[str, Any]:
         "exact_mean": [[round(value, _DIGITS) for value in row] for row in exact],
         "launches": launches(),
         "chunks": chunks(),
+        "convergence": convergence(),
     }

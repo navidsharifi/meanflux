@@ -101,30 +101,22 @@ def uncoupled_problem(device: str = "cpu") -> FiniteHorizonProblem:
 
 
 def errors(size: int, steps: int) -> tuple[float, ...]:
-    """Solve the game and return the errors against the closed form.
-
-    The errors are those of the value and the order rate at time zero inside
-    the bulk of the density, and of the mean and the variance over time.
-    """
+    """Solve the game and return the errors against the closed form."""
     grid = Grid(lower=-6.0, upper=8.0, size=size)
-    points = grid.points(dtype=torch.float64)
     solution = linear_quadratic_equilibrium(horizon=1.0, steps=steps, **GAME)
     result = FixedPointSolver(tol=1e-10).solve(
         game_problem(grid=grid, time_grid=TimeGrid(horizon=1.0, steps=steps))
     )
     assert bool(result.status.converged)
-    density = result.density[0]
-    mean = midpoint(points * density, spacing=grid.spacing)
-    variance = midpoint((points - mean[:, None]) ** 2 * density, spacing=grid.spacing)
-    bulk = (points > -2.5) & (points < 4.0)
-    curvature, slope = float(solution.curvature[0]), float(solution.slope[0])
-    order_rate = -(curvature * points + slope) / GAME["ordering_cost"]
-    return (
-        float((result.value[0, 0] - solution.value(points)[0])[bulk].abs().max()),
-        float((result.order_rate[0, 0] - order_rate)[bulk].abs().max()),
-        float((mean - solution.mean).abs().max()),
-        float((variance - solution.variance).abs().max()),
+    found = solution.errors(
+        result.value[0],
+        result.density[0],
+        result.order_rate[0],
+        points=grid.points(dtype=torch.float64),
+        spacing=grid.spacing,
+        ordering_cost=GAME["ordering_cost"],
     )
+    return tuple(found.values())
 
 
 def test_solution_converges_to_the_closed_form_at_first_order() -> None:
