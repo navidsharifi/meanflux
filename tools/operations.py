@@ -95,6 +95,26 @@ class HostSyncRecorder:
         return wrapper
 
 
+def _wrapped_number(number: complex) -> torch.Tensor:
+    """Return the zero-dimensional tensor of a Python number, as PyTorch wraps it.
+
+    PyTorch 2.2 hands a dispatch mode the Python number of a scalar operand
+    in the forward-mode derivative of `mul` and `div`, where the operator
+    `aten.alias` expects the tensor that wraps it. A wrapped number is a
+    double, a long or a complex double, and as a zero-dimensional tensor it
+    does not change the dtype of a result with dimensions.
+    """
+    if isinstance(number, bool):
+        dtype = torch.bool
+    elif isinstance(number, int):
+        dtype = torch.int64
+    elif isinstance(number, float):
+        dtype = torch.float64
+    else:
+        dtype = torch.complex128
+    return torch.tensor(number, dtype=dtype)
+
+
 class OperationRecorder(TorchDispatchMode):
     """Record every tensor operation that computes something.
 
@@ -133,6 +153,10 @@ class OperationRecorder(TorchDispatchMode):
         kwargs: dict[str, Any] | None = None,
     ) -> Any:
         """Run `func` and record it when it writes a tensor that is not a view."""
+        if func is torch.ops.aten.alias.default and not isinstance(
+            args[0], torch.Tensor
+        ):
+            args = (_wrapped_number(args[0]), *args[1:])
         result = func(*args, **(kwargs or {}))
         returns = func._schema.returns
         is_view = any(

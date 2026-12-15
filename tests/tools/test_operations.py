@@ -1,7 +1,8 @@
-"""Tests for `tools.operations.MemoryRecorder`.
+"""Tests for `tools.operations`.
 
-The other recorders of the module are pinned by their doctests and by the
-budgets of the test suite that use them.
+`MemoryRecorder` is tested here. The other recorders are pinned by their
+doctests and by the budgets of the test suite that use them, and here only
+where a PyTorch release needs a workaround.
 """
 
 from dataclasses import replace
@@ -11,7 +12,7 @@ import torch
 
 from meanflux import FixedPointSolver
 from tests.instances import MEAN_TARGET, MEAN_TARGET_GAME, batched_problem
-from tools.operations import MemoryRecorder
+from tools.operations import MemoryRecorder, OperationRecorder
 
 FLOAT = torch.ones((), dtype=torch.float64).element_size()
 
@@ -118,3 +119,32 @@ def test_the_peak_of_a_solve_agrees_with_the_cuda_allocator(
     assert (
         memory.max_memory_allocated <= allocator <= 1.01 * memory.max_memory_allocated
     )
+
+
+@pytest.mark.parametrize(
+    ("dtype", "scale"),
+    [
+        (torch.float64, 0.35),
+        (torch.float32, 0.35),
+        (torch.float64, 3),
+        (torch.float64, True),
+        (torch.complex128, 0.5j),
+    ],
+)
+def test_forward_mode_products_with_python_numbers_run_under_the_recorder(
+    dtype: torch.dtype, scale: complex
+) -> None:
+    def scaled(x: torch.Tensor) -> torch.Tensor:
+        return (x * scale).div(2.0)
+
+    primal = torch.linspace(1.0, 2.0, 5).to(dtype)
+    tangent = torch.ones_like(primal)
+    expected = torch.func.jvp(scaled, (primal,), (tangent,))
+
+    with OperationRecorder() as recorder:
+        recorded = torch.func.jvp(scaled, (primal,), (tangent,))
+
+    assert "aten::mul.Tensor" in recorder.names
+    for value, reference in zip(recorded, expected, strict=True):
+        assert value.dtype == reference.dtype
+        assert torch.equal(value, reference)

@@ -33,8 +33,10 @@ from tests.tolerances import rounding_tolerance
 
 # Tensor operations of one Newton iteration of each stage on the uncoupled
 # game of `uncoupled_problem`, pinned (see
-# `test_operation_count_per_iteration_is_fixed`).
-OPERATIONS_PER_ITERATION = 647
+# `test_operation_count_per_iteration_is_fixed`). The forward-mode derivatives
+# of PyTorch 2.2, the declared floor, create eight more zero tensors per
+# iteration than those of PyTorch 2.15, where the count was measured.
+OPERATIONS_PER_ITERATION = 655 if torch.__version__.startswith("2.2.") else 647
 
 # Newton iterations of the HJB stage on the uncoupled game, with the
 # coupled stage converged at its start.
