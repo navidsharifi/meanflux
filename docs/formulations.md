@@ -135,7 +135,18 @@ $$
 $$
 
 so the coupling is monotone if and only if $\kappa \theta \le 0$, that is
-when firms keep away from the mean.
+when firms keep away from the mean. The [local coupling](api/coupling.md#local-coupling)
+
+$$
+f(x, m) = \lambda \, m(x)
+$$
+
+charges a firm for the density of its peers at its own inventory level,
+the local coupling $F\big(m(x)\big)$ of Lasry and Lions[^1] with a linear
+$F$. Its pairing is $\lambda \int (m_1 - m_2)^2 \, dx$, so it is strictly
+monotone for $\lambda > 0$. It has no closed form, and the test suite
+checks its solves against the discrete system, the uncoupled limit
+$\lambda = 0$ and the first-order convergence of successive grids.
 
 The linear-quadratic Hamiltonian with this coupling is a linear-quadratic
 mean field game, and from a Gaussian initial density its equilibrium stays

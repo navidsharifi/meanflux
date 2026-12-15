@@ -14,6 +14,7 @@ import torch
 
 import meanflux
 from meanflux import SupplyNetwork
+from tests.instances import CONGESTION
 from tests.oracles import looped_customer_sum, node_levels
 from tools.figures import (
     FIGURES,
@@ -59,6 +60,8 @@ def test_every_figure_writes_one_json_file(
     # The sweeps over chunk sizes and grids are checked by their own tests.
     monkeypatch.setattr(solvers, "_CHUNK_SIZES", (64,))
     monkeypatch.setattr(solvers, "_REFINEMENTS", ((71, 10),))
+    monkeypatch.setattr(coupling, "_CONGESTION_GAME", CONGESTION)
+    monkeypatch.setattr(coupling, "_CONGESTION_COSTS", (2.0,))
 
     paths = render(tmp_path)
 
@@ -270,8 +273,19 @@ def test_netted_drifts_never_exceed_the_rates_of_a_split() -> None:
         assert up + down <= orders + 1.0 + 1e-12
 
 
-def test_coupling_figure_holds_one_equilibrium_per_weight() -> None:
-    data = coupling.figure()
+@pytest.fixture(scope="module")
+def coupling_figure() -> dict[str, Any]:
+    """Return the coupling figure, with two congestion costs on a coarse grid."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(coupling, "_CONGESTION_GAME", CONGESTION)
+        patch.setattr(coupling, "_CONGESTION_COSTS", (0.0, 2.0))
+        return coupling.figure()
+
+
+def test_coupling_figure_holds_one_equilibrium_per_weight(
+    coupling_figure: dict[str, Any],
+) -> None:
+    data = coupling_figure
 
     assert [run["mean_weight"] for run in data["runs"]] == [-1.0, 0.0, 0.5, 1.0]
     assert data["times"][0] == 0.0
@@ -283,8 +297,10 @@ def test_coupling_figure_holds_one_equilibrium_per_weight() -> None:
         assert run["monotone"] == (run["mean_weight"] <= 0.0)
 
 
-def test_coupling_figure_means_rise_with_the_weight_toward_their_limits() -> None:
-    runs = coupling.figure()["runs"]
+def test_coupling_figure_means_rise_with_the_weight_toward_their_limits(
+    coupling_figure: dict[str, Any],
+) -> None:
+    runs = coupling_figure["runs"]
 
     middle = [run["mean"][40] for run in runs]
     assert middle == sorted(middle)
@@ -294,6 +310,31 @@ def test_coupling_figure_means_rise_with_the_weight_toward_their_limits() -> Non
     assert all(
         0.0 < mean < limit for mean, limit in zip(middle, stationary, strict=True)
     )
+
+
+def test_congestion_raises_the_stockout_probability(
+    coupling_figure: dict[str, Any],
+) -> None:
+    data = coupling_figure["congestion"]
+    free, congested = data["runs"]
+
+    assert (data["lower"], data["upper"], data["size"]) == (-6.0, 8.0, CONGESTION.size)
+    assert len(data["times"]) == CONGESTION.steps + 1
+    assert [free["congestion_cost"], congested["congestion_cost"]] == [0.0, 2.0]
+    for run in data["runs"]:
+        assert run["converged"]
+        assert len(run["density"]) == len(run["stockout"]) == len(data["times"])
+        assert all(len(row) == data["size"] for row in run["density"])
+    # The same initial density, then a flatter density with more mass below
+    # zero at every later time.
+    assert free["stockout"][0] == congested["stockout"][0]
+    assert all(
+        later > earlier
+        for earlier, later in zip(
+            free["stockout"][1:], congested["stockout"][1:], strict=True
+        )
+    )
+    assert max(congested["density"][-1]) < max(free["density"][-1])
 
 
 @pytest.fixture(scope="module")
@@ -703,6 +744,24 @@ def test_browser_helper_compares_a_chunk_size_with_one_chunk() -> None:
         {"memory": 50, "operations": 1.9},
         {"memory": 40, "operations": 7.8},
     ]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_browser_helper_compares_stockout_with_the_first_run() -> None:
+    runs = [{"stockout": [0.026, 0.24]}, {"stockout": [0.026, 0.3077]}]
+    check = f"""
+    const figures = require({json.dumps(str(SCRIPT))});
+    const runs = {json.dumps(runs)};
+    const pairs = [[0, 1], [1, 0], [1, 1]];
+    const change = ([index, frame]) => figures.stockoutChange(runs, index, frame);
+    console.log(JSON.stringify(pairs.map(change)));
+    """
+
+    result = subprocess.run(
+        ["node", "-e", check], capture_output=True, encoding="utf-8", check=True
+    )
+
+    assert json.loads(result.stdout) == [0, 0, 6.8]
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")

@@ -154,3 +154,8 @@ inherited_members = true
 show_source = false
 show_root_heading = true
 show_root_full_path = false
+
+# A Returns section is one description, wrapped over several lines, not a
+# list of items with one line each.
+[project.plugins.mkdocstrings.handlers.python.options.docstring_options]
+returns_multiple_items = false

@@ -5,10 +5,15 @@ from dataclasses import replace
 import pytest
 import torch
 
-from meanflux import LinearQuadraticHamiltonian, MeanTargetCouplingCost
+from meanflux import (
+    LinearQuadraticHamiltonian,
+    LocalCouplingCost,
+    MeanTargetCouplingCost,
+)
 from meanflux.numerics import midpoint
 from tests.instances import (
     BATCHES,
+    CONGESTION,
     INSTANCES,
     MEAN_TARGET,
     MEAN_TARGET_GAME,
@@ -96,3 +101,38 @@ def test_batched_problem_holds_one_scenario_per_instance() -> None:
 def test_batched_problem_rejects_instances_with_different_keys() -> None:
     with pytest.raises(ValueError, match="batch key"):
         batched_problem([MEAN_TARGET, replace(MEAN_TARGET, steps=3)])
+
+
+@pytest.mark.parametrize(
+    ("coupling", "kind", "cost"),
+    [
+        (None, None, type(None)),
+        ((2.0, 0.5), "mean_target", MeanTargetCouplingCost),
+        (2.0, "local", LocalCouplingCost),
+    ],
+)
+def test_coupling_of_an_instance_gives_its_kind_and_cost(
+    coupling: tuple[float, float] | float | None, kind: str | None, cost: type
+) -> None:
+    instance = replace(MEAN_TARGET, coupling=coupling)
+
+    assert instance.coupling_kind == kind
+    assert isinstance(instance.problem().coupling_cost, cost)
+
+
+def test_batched_problem_stacks_the_congestion_costs() -> None:
+    group = [CONGESTION, replace(CONGESTION, coupling=0.5)]
+
+    coupling_cost = batched_problem(group).coupling_cost
+
+    assert isinstance(coupling_cost, LocalCouplingCost)
+    assert coupling_cost.congestion_cost.flatten().tolist() == [2.0, 0.5]
+
+
+def test_instances_of_different_coupling_kinds_have_different_keys() -> None:
+    keys = {
+        batch_key(replace(MEAN_TARGET, coupling=coupling))
+        for coupling in (None, (2.0, 0.5), 2.0)
+    }
+
+    assert len(keys) == 3

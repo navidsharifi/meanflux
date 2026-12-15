@@ -22,7 +22,7 @@ from meanflux.core import (
     SupplyNetwork,
     TimeGrid,
 )
-from meanflux.coupling import MeanTargetCouplingCost
+from meanflux.coupling import LocalCouplingCost, MeanTargetCouplingCost
 from meanflux.hamiltonians import LinearQuadraticHamiltonian, OrderRateHamiltonian
 from meanflux.solvers import FixedPointSolver
 
@@ -34,6 +34,7 @@ __all__ = [
     "Grid",
     "Hamiltonian",
     "LinearQuadraticHamiltonian",
+    "LocalCouplingCost",
     "MeanTargetCouplingCost",
     "OrderRateHamiltonian",
     "Solver",
