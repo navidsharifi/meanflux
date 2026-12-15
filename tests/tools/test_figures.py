@@ -6,6 +6,7 @@ import math
 import shutil
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ from tools.figures import (
     FIGURES,
     benchmarks,
     coupling,
+    ergodic,
     hamiltonians,
     network,
     operators,
@@ -33,6 +35,12 @@ from tools.figures.__main__ import main
 
 SCRIPT = Path(__file__).parents[2] / "docs" / "javascripts" / "figures.js"
 CPU = torch.device("cpu")
+SMALL_ERGODIC = {
+    "_GAME": replace(CONGESTION, coupling=1.0),
+    "_HORIZONS": (1.0, 2.0),
+    "_STEPS_PER_UNIT": 4,
+}
+"""Two short horizons of the long-horizon figure on the coarse test grid."""
 
 
 @pytest.fixture
@@ -62,6 +70,8 @@ def test_every_figure_writes_one_json_file(
     monkeypatch.setattr(solvers, "_REFINEMENTS", ((71, 10),))
     monkeypatch.setattr(coupling, "_CONGESTION_GAME", CONGESTION)
     monkeypatch.setattr(coupling, "_CONGESTION_COSTS", (2.0,))
+    for name, value in SMALL_ERGODIC.items():
+        monkeypatch.setattr(ergodic, name, value)
 
     paths = render(tmp_path)
 
@@ -335,6 +345,71 @@ def test_congestion_raises_the_stockout_probability(
         )
     )
     assert max(congested["density"][-1]) < max(free["density"][-1])
+
+
+@pytest.fixture(scope="module")
+def ergodic_figure() -> dict[str, Any]:
+    """Return the long-horizon figure on two short horizons."""
+    with pytest.MonkeyPatch.context() as patch:
+        for name, value in SMALL_ERGODIC.items():
+            patch.setattr(ergodic, name, value)
+        return ergodic.figure()
+
+
+def test_long_horizon_figure_holds_one_converged_solve_per_horizon(
+    ergodic_figure: dict[str, Any],
+) -> None:
+    data = ergodic_figure
+    spacing = (data["upper"] - data["lower"]) / (data["size"] - 1)
+
+    assert (data["lower"], data["upper"], data["size"]) == (-6.0, 8.0, CONGESTION.size)
+    assert data["congestion_cost"] == 1.0
+    assert [run["horizon"] for run in data["runs"]] == [1.0, 2.0]
+    for run in data["runs"]:
+        steps = int(4 * run["horizon"])
+        assert run["converged"]
+        assert run["times"][0] == 0.0
+        assert run["times"][-1] == pytest.approx(run["horizon"])
+        assert len(run["times"]) == len(run["density"]) == len(run["distance"])
+        assert len(run["times"]) == steps + 1
+        for row in run["density"]:
+            assert len(row) == data["size"]
+            assert min(row) >= 0.0
+            assert spacing * sum(row) == pytest.approx(1.0, abs=1e-3)
+
+
+def test_long_horizon_costs_give_the_average_and_the_slope(
+    ergodic_figure: dict[str, Any],
+) -> None:
+    short, long = ergodic_figure["runs"]
+
+    for run in (short, long):
+        assert run["cost_rate"] == pytest.approx(run["cost"] / run["horizon"], abs=1e-4)
+    assert short["cost_slope"] is None
+    assert long["cost_slope"] == pytest.approx(
+        (long["cost"] - short["cost"]) / (long["horizon"] - short["horizon"]),
+        abs=2e-4,
+    )
+    # Each unit of time costs the firm a positive amount.
+    assert long["cost"] > short["cost"] > 0.0
+
+
+def test_long_horizon_distance_vanishes_at_the_middle_of_the_longest_horizon(
+    ergodic_figure: dict[str, Any],
+) -> None:
+    data = ergodic_figure
+    longest = data["runs"][-1]
+    middle = len(longest["times"]) // 2
+
+    assert data["reference"]["horizon"] == longest["horizon"]
+    assert data["reference"]["time"] == longest["times"][middle]
+    assert data["reference"]["density"] == longest["density"][middle]
+    assert longest["distance"][middle] == 0.0
+    # The density starts away from the reference and leaves it again at the end.
+    for run in data["runs"]:
+        assert min(run["distance"]) < run["distance"][0]
+        assert min(run["distance"]) < run["distance"][-1]
+        assert all(value >= 0.0 for value in run["distance"])
 
 
 @pytest.fixture(scope="module")
@@ -762,6 +837,52 @@ def test_browser_helper_compares_stockout_with_the_first_run() -> None:
     )
 
     assert json.loads(result.stdout) == [0, 0, 6.8]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_browser_helper_measures_the_longest_window_below_a_level() -> None:
+    times = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0]
+    cases = [
+        [0.5, 0.005, 0.001, 0.02, 0.001, 0.002, 0.003],
+        [0.5, 0.4, 0.3, 0.2, 0.1, 0.05, 0.02],
+        [0.5, 0.01, 0.4, 0.4, 0.4, 0.4, 0.4],
+        [0.001] * 7,
+    ]
+    check = f"""
+    const figures = require({json.dumps(str(SCRIPT))});
+    const times = {json.dumps(times)};
+    const cases = {json.dumps(cases)};
+    console.log(JSON.stringify(cases.map((d) => figures.settledSpan(times, d, 0.01))));
+    """
+
+    result = subprocess.run(
+        ["node", "-e", check], capture_output=True, encoding="utf-8", check=True
+    )
+
+    # The last window is longer than the first, a lone point has no length,
+    # and the level itself counts as settled.
+    assert json.loads(result.stdout) == [1.0, 0, 0, 3.0]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_browser_helper_bounds_the_band_that_holds_the_density() -> None:
+    points = [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0]
+    rows = [
+        [0.0, 0.0, 0.001, 1.0, 0.2, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.5, 0.6, 0.3, 0.02, 0.0],
+    ]
+    check = f"""
+    const figures = require({json.dumps(str(SCRIPT))});
+    const [points, rows] = [{json.dumps(points)}, {json.dumps(rows)}];
+    const band = (share) => figures.densityBand(points, rows, share);
+    console.log(JSON.stringify([band(0.01), band(0.1), band(0.0005)]));
+    """
+
+    result = subprocess.run(
+        ["node", "-e", check], capture_output=True, encoding="utf-8", check=True
+    )
+
+    assert json.loads(result.stdout) == [[0, 4], [0, 2], [-2, 4]]
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")

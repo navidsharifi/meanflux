@@ -683,3 +683,28 @@
     animation: none;
   }
 }
+
+/* Long-horizon figure: space-time density, gap to the reference profile. */
+.md-typeset .mf-density-cell {
+  fill: var(--md-primary-fg-color);
+}
+
+.md-typeset .mf-cursor {
+  stroke: var(--mf-orders);
+  stroke-width: 1.6;
+}
+
+.md-typeset .mf-column {
+  fill: var(--md-default-fg-color);
+  opacity: 0.06;
+}
+
+.md-typeset .mf-area--gap {
+  fill: var(--mf-orders);
+  opacity: 0.3;
+}
+
+.md-typeset .mf-key--gap::before {
+  background: var(--mf-orders);
+  opacity: 0.45;
+}

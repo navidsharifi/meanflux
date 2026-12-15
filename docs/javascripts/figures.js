@@ -1364,6 +1364,273 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* Long horizon: the finite-horizon equilibrium settles near one       */
+  /* stationary profile, and the cost grows at a fixed rate.             */
+  /* ------------------------------------------------------------------ */
+
+  /** Length of the longest time interval on which the distance stays at or below `level`. */
+  function settledSpan(times, distance, level) {
+    let best = 0;
+    let start = null;
+    distance.forEach((value, point) => {
+      if (value <= level) {
+        if (start === null) start = point;
+        best = Math.max(best, times[point] - times[start]);
+      } else {
+        start = null;
+      }
+    });
+    return Math.round(best * 1e6) / 1e6;
+  }
+
+  /** Smallest and largest grid point, widened to even integers, where some row reaches `share` of the peak. */
+  function densityBand(points, rows, share) {
+    const peak = Math.max(...rows.flat());
+    const reached = points.filter((x, point) => rows.some((row) => row[point] >= share * peak));
+    return [Math.floor(Math.min(...reached) / 2) * 2, Math.ceil(Math.max(...reached) / 2) * 2];
+  }
+
+  function renderErgodic(container, data) {
+    const runs = data.runs;
+    const reference = data.reference.density;
+    const level = 0.01;
+    const bar = html("div", { class: "mf-toolbar" }, container);
+    html("span", { class: "mf-toolbar__label" }, bar, "Horizon T");
+    const group = html("div", { class: "mf-segmented", role: "group", "aria-label": "Horizon" }, bar);
+    const choices = runs.map((run, index) => button(group, String(run.horizon), () => select(index), index === runs.length - 1));
+    const legend = html("div", { class: "mf-legend mf-legend--wide" }, container);
+    html("span", { class: "mf-key mf-key--band" }, legend, "density m(t, x)");
+    html("span", { class: "mf-key mf-key--exact" }, legend, `reference, t = ${format(data.reference.time)} of T = ${format(data.reference.horizon)}`);
+    html("span", { class: "mf-key mf-key--gap" }, legend, "difference");
+    const upperRow = html("div", { class: "mf-split" }, container);
+    const lowerRow = html("div", { class: "mf-split" }, container);
+    const facts = html("div", { class: "mf-facts" }, container);
+    const tip = tooltip(container);
+    const points = gridPoints(data.lower, data.upper, data.size);
+    const [width, height] = [340, 250];
+    const [left, right, top, bottom] = [40, 10, 26, 40];
+    const plotWidth = width - left - right;
+    const plotHeight = height - top - bottom;
+    const longest = runs[runs.length - 1].horizon;
+    const peak = Math.max(...reference, ...runs.flatMap((run) => run.density.flat()));
+    const yMax = Math.ceil(peak * 4) / 4;
+    const [bandLow, bandHigh] = densityBand(points, [reference, ...runs.flatMap((run) => run.density)], 0.005);
+    const xInventory = (x) => left + (plotWidth * (x - data.lower)) / (data.upper - data.lower);
+    const yInventory = (x) => height - bottom - (plotHeight * (x - bandLow)) / (bandHigh - bandLow);
+    const yDensity = (value) => height - bottom - (plotHeight * value) / yMax;
+    const xTime = (t) => left + (plotWidth * t) / longest;
+    const floor = 1e-4;
+    const distanceMax = 10 ** Math.ceil(Math.log10(Math.max(...runs.flatMap((run) => run.distance))));
+    const distanceTicks = logTicks(floor, distanceMax);
+    const distanceScale = logScale(floor, distanceMax, height - bottom, top);
+    const yDistance = (value) => distanceScale(Math.max(value, floor));
+    const rates = runs.flatMap((run) => [run.cost_rate, run.cost_slope]).filter((value) => value !== null);
+    const [rateLow, rateHigh] = [Math.floor(Math.min(...rates) * 20) / 20, Math.ceil(Math.max(...rates) * 20) / 20];
+    const xHorizon = (index) => left + 24 + ((plotWidth - 48) * index) / (runs.length - 1);
+    const yRate = (value) => height - bottom - (plotHeight * (value - rateLow)) / (rateHigh - rateLow);
+
+    function panel(row, title, axis) {
+      const chart = svg("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": title, class: "mf-svg" }, html("div", {}, row));
+      const heading = svg("text", { x: left, y: top - 12, class: "mf-axis-label" }, chart);
+      heading.textContent = title;
+      const label = svg("text", { x: left + plotWidth / 2, y: height - 4, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+      label.textContent = axis;
+      return chart;
+    }
+
+    function yLabels(chart, ticks, scale, digits = 2) {
+      ticks.forEach((tick) => {
+        svg("line", { x1: left, x2: width - right, y1: scale(tick), y2: scale(tick), class: "mf-grid" }, chart);
+        const label = svg("text", { x: left - 6, y: scale(tick), class: "mf-axis-label", "text-anchor": "end", dy: "0.35em" }, chart);
+        label.textContent = format(tick, digits);
+      });
+    }
+
+    function timeLabels(chart) {
+      for (let t = 0; t <= longest; t += longest / 4) {
+        const label = svg("text", { x: xTime(t), y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+        label.textContent = format(t);
+      }
+    }
+
+    const heatChart = panel(upperRow, "density m(t, x) over the horizon", "time t");
+    const heatLayer = svg("g", { "shape-rendering": "crispEdges" }, heatChart);
+    for (let x = bandLow; x <= bandHigh; x += 2) {
+      const label = svg("text", { x: left - 6, y: yInventory(x), class: "mf-axis-label", "text-anchor": "end", dy: "0.35em" }, heatChart);
+      label.textContent = String(x);
+    }
+    const inventoryLabel = svg("text", { x: 10, y: top + plotHeight / 2, class: "mf-axis-label", "text-anchor": "middle", transform: `rotate(-90 10 ${top + plotHeight / 2})` }, heatChart);
+    inventoryLabel.textContent = "inventory x";
+    svg("line", { x1: left, x2: width - right, y1: yInventory(0), y2: yInventory(0), class: "mf-guide" }, heatChart);
+    timeLabels(heatChart);
+    const heatCursor = svg("line", { y1: top, y2: height - bottom, class: "mf-cursor" }, heatChart);
+
+    const profileChart = panel(upperRow, "density at time t against the reference", "inventory x");
+    svg("rect", { x: xInventory(data.lower), y: top, width: xInventory(0) - xInventory(data.lower), height: plotHeight, class: "mf-backlog" }, profileChart);
+    const densityTicks = [];
+    for (let tick = 0; tick <= yMax + 1e-9; tick += 0.25) densityTicks.push(tick);
+    yLabels(profileChart, densityTicks, yDensity);
+    for (let x = Math.ceil(data.lower / 2) * 2; x <= data.upper; x += 2) {
+      const label = svg("text", { x: xInventory(x), y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, profileChart);
+      label.textContent = String(x);
+    }
+    const gap = svg("path", { class: "mf-area mf-area--gap" }, profileChart);
+    const curve = (values) => points.map((x, point) => `${xInventory(x).toFixed(1)},${yDensity(values[point]).toFixed(1)}`);
+    svg("path", { d: `M${curve(reference).join("L")}`, class: "mf-line mf-line--exact" }, profileChart);
+    const profile = svg("path", { class: "mf-line mf-line--scheme" }, profileChart);
+    const clockLabel = svg("text", { x: width - right, y: top + 4, class: "mf-axis-label", "text-anchor": "end" }, profileChart);
+
+    const distanceChart = panel(lowerRow, "L¹ distance to the reference", "time t");
+    yLabels(distanceChart, distanceTicks, yDistance, 4);
+    timeLabels(distanceChart);
+    svg("line", { x1: left, x2: width - right, y1: yDistance(level), y2: yDistance(level), class: "mf-guide" }, distanceChart);
+    const distanceLines = runs.map((run, index) =>
+      svg("path", {
+        d: run.times.map((t, point) => `${point ? "L" : "M"}${xTime(t).toFixed(1)},${yDistance(run.distance[point]).toFixed(1)}`).join(""),
+        class: "mf-line mf-line--series",
+        style: `stroke: var(--mf-series-${index})`,
+      }, distanceChart)
+    );
+    const distanceMarker = svg("circle", { r: 4, class: "mf-marker" }, distanceChart);
+
+    const rateChart = panel(lowerRow, "cost per unit time", "horizon T");
+    const rateTicks = [];
+    for (let tick = rateLow; tick <= rateHigh + 1e-9; tick += 0.05) rateTicks.push(Math.round(tick * 100) / 100);
+    yLabels(rateChart, rateTicks, yRate);
+    const rateColumn = svg("rect", { y: top, width: 30, height: plotHeight, class: "mf-column" }, rateChart);
+    runs.forEach((run, index) => {
+      const label = svg("text", { x: xHorizon(index), y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, rateChart);
+      label.textContent = String(run.horizon);
+    });
+    const series = [
+      ["cost_slope", 1, "slope (J(T) − J(T/2)) / (T/2)"],
+      ["cost_rate", 0, "average J(T) / T"],
+    ];
+    series.forEach(([key, colour, name], order) => {
+      const present = runs.map((run, index) => [index, run[key]]).filter(([, value]) => value !== null);
+      svg("path", {
+        d: present.map(([index, value], point) => `${point ? "L" : "M"}${xHorizon(index).toFixed(1)},${yRate(value).toFixed(1)}`).join(""),
+        class: "mf-line mf-line--series",
+        style: `stroke: var(--mf-series-${colour})`,
+      }, rateChart);
+      present.forEach(([index, value]) => {
+        const dot = svg("circle", { cx: xHorizon(index), cy: yRate(value), r: 4, style: `fill: var(--mf-series-${colour})`, class: "mf-dot" }, rateChart);
+        dot.addEventListener("pointermove", (event) => tip.show([`T = ${runs[index].horizon}`, `${name} = ${format(value, 4)}`], event.clientX, event.clientY));
+        dot.addEventListener("pointerleave", () => tip.hide());
+      });
+      const tag = svg("text", { x: left + 8, y: top + 12 + 16 * order, class: "mf-axis-label", style: `fill: var(--mf-series-${colour})` }, rateChart);
+      tag.textContent = name;
+    });
+
+    let chosen = runs.length - 1;
+    let frame = 0;
+    let clock = 0;
+
+    function drawHeat() {
+      const run = runs[chosen];
+      const spacing = (data.upper - data.lower) / (data.size - 1);
+      const columns = run.times.map((t, step) => Math.round(left + (step * (xTime(run.horizon) - left)) / run.times.length));
+      columns.push(Math.round(xTime(run.horizon)));
+      heatLayer.replaceChildren();
+      run.density.forEach((row, step) => {
+        row.forEach((value, point) => {
+          const x = points[point];
+          if (value < 1e-3 * peak || x < bandLow || x > bandHigh) return;
+          const [edgeLow, edgeHigh] = [Math.max(x - spacing / 2, bandLow), Math.min(x + spacing / 2, bandHigh)];
+          const [y0, y1] = [Math.round(yInventory(edgeHigh)), Math.round(yInventory(edgeLow))];
+          svg("rect", {
+            x: columns[step],
+            y: y0,
+            width: columns[step + 1] - columns[step],
+            height: y1 - y0,
+            class: "mf-density-cell",
+            "fill-opacity": Math.min(1, (value / peak) ** 0.7).toFixed(3),
+          }, heatLayer);
+        });
+      });
+    }
+
+    function paint() {
+      const run = runs[chosen];
+      const t = run.times[frame];
+      const values = run.density[frame];
+      profile.setAttribute("d", `M${curve(values).join("L")}`);
+      gap.setAttribute("d", `M${curve(values).join("L")}L${curve(reference).reverse().join("L")}Z`);
+      clockLabel.textContent = `t = ${format(t)} of ${run.horizon}`;
+      const cursorX = xTime(run.times.length > 1 ? t : 0);
+      heatCursor.setAttribute("x1", cursorX);
+      heatCursor.setAttribute("x2", cursorX);
+      distanceMarker.setAttribute("cx", cursorX);
+      distanceMarker.setAttribute("cy", yDistance(run.distance[frame]));
+      distanceMarker.style.fill = `var(--mf-series-${chosen})`;
+      distanceLines.forEach((line, index) => {
+        line.style.opacity = index === chosen ? "1" : "0.3";
+      });
+      rateColumn.setAttribute("x", xHorizon(chosen) - 15);
+      const slope = run.cost_slope === null ? "" : `, slope ${format(run.cost_slope, 4)}`;
+      facts.replaceChildren(
+        ...[
+          `t = ${format(t)}`,
+          `distance ${format(run.distance[frame], 3)}`,
+          `within ${level} for ${format(settledSpan(run.times, run.distance, level), 1)} of ${run.horizon} time units`,
+          `J(T) / T = ${format(run.cost_rate, 4)}${slope}`,
+          `${run.iterations} iterations at ω = ${data.relaxation}`,
+        ].map((text) => html("span", {}, null, text))
+      );
+    }
+
+    function timeAt(chart, event) {
+      const box = chart.getBoundingClientRect();
+      return ((((event.clientX - box.left) / box.width) * width - left) / plotWidth) * longest;
+    }
+
+    function scrub(chart, describe) {
+      chart.addEventListener("pointermove", (event) => {
+        const run = runs[chosen];
+        const t = Math.min(Math.max(timeAt(chart, event), 0), run.horizon);
+        frame = nearestIndex(0, run.horizon, run.times.length, t);
+        paint();
+        tip.show(describe(run, event), event.clientX, event.clientY);
+      });
+      chart.addEventListener("pointerleave", () => tip.hide());
+    }
+
+    scrub(heatChart, (run, event) => {
+      const box = heatChart.getBoundingClientRect();
+      const x = bandLow + ((height - bottom - ((event.clientY - box.top) / box.height) * height) / plotHeight) * (bandHigh - bandLow);
+      const point = nearestIndex(data.lower, data.upper, data.size, x);
+      return [`t = ${format(run.times[frame])}`, `x = ${format(points[point])}`, `m = ${format(run.density[frame][point], 3)}`];
+    });
+    scrub(distanceChart, (run) => [`T = ${run.horizon}, t = ${format(run.times[frame])}`, `distance ${format(run.distance[frame], 4)}`]);
+
+    function select(index) {
+      const t = runs[chosen].times[frame] / runs[chosen].horizon;
+      chosen = index;
+      frame = Math.round(t * (runs[index].times.length - 1));
+      press(choices, index);
+      drawHeat();
+      paint();
+    }
+
+    function tick(seconds) {
+      clock += seconds;
+      const run = runs[chosen];
+      const last = run.times.length - 1;
+      const hold = frame === last ? 1.6 : frame === 0 ? 0.8 : 6 / last;
+      if (clock > hold) {
+        clock = 0;
+        frame = (frame + 1) % (last + 1);
+        paint();
+      }
+    }
+
+    const state = animate(container, tick);
+    playButton(bar, state);
+    if (!state.playing) frame = Math.floor((runs[chosen].times.length - 1) / 2);
+    select(chosen);
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Time steps: Newton's method inside one implicit HJB step.           */
   /* ------------------------------------------------------------------ */
 
@@ -1881,6 +2148,7 @@
     "benchmarks-tiles": renderBenchmarkTiles,
     coupling: renderCoupling,
     "coupling-congestion": renderCouplingCongestion,
+    ergodic: renderErgodic,
     hamiltonians: renderHamiltonians,
     network: renderNetwork,
     operators: renderOperators,
@@ -1932,6 +2200,8 @@
       chunkTradeOff,
       finestOrders,
       stockoutChange,
+      settledSpan,
+      densityBand,
     };
   } else if (typeof document$ !== "undefined") {
     document$.subscribe(mountAll);
