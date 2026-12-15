@@ -4,29 +4,29 @@ r"""Local coupling cost of a firm and the density of its peers at its state.
 own inventory level,
 
 $$
-f(x, m) = \lambda \, m(x) ,
+f(x, m) = \beta \, m(x) ,
 $$
 
 the local coupling $f(x, m) = F\big(m(x)\big)$ of Lasry and Lions (2007)
-with the linear congestion function $F(m) = \lambda m$. The firms are
+with the linear congestion function $F(m) = \beta m$. The firms are
 averse to crowds, so the cost spreads the population over inventory
 levels. Since
 
 $$
 \int \big( f(x, m_1) - f(x, m_2) \big) \, (m_1 - m_2)(x) \, dx
-= \lambda \int (m_1 - m_2)^2 \, dx ,
+= \beta \int (m_1 - m_2)^2 \, dx ,
 $$
 
-the cost is monotone for $\lambda \ge 0$ and strictly monotone for
-$\lambda > 0$, and the equilibrium is then unique.
+the cost is monotone for $\beta \ge 0$ and strictly monotone for
+$\beta > 0$, and the equilibrium is then unique.
 
 On the grid the density is constant on each cell, so the average of $f$
-over cell $i$ is $\lambda m_i$, and the pairing above becomes
-$\lambda h \sum_i (m_{1,i} - m_{2,i})^2$. The discrete system of Achdou and
+over cell $i$ is $\beta m_i$, and the pairing above becomes
+$\beta h \sum_i (m_{1,i} - m_{2,i})^2$. The discrete system of Achdou and
 Capuzzo-Dolcetta (2010) is monotone in the same sense, so it has at most
 one solution.
 
-The name follows the literature: "local" refers to the dependence on
+The name follows the literature. "Local" refers to the dependence on
 $m(x)$ alone, as opposed to a nonlocal coupling through a functional of the
 whole density, such as the mean of `meanflux.MeanTargetCouplingCost`.
 Models where the cost of the control grows with the density, which some
@@ -49,13 +49,13 @@ __all__ = ["LocalCouplingCost"]
 
 
 class LocalCouplingCost(CouplingCost):
-    r"""Local coupling cost $f(x, m) = \lambda \, m(x)$.
+    r"""Local coupling cost $f(x, m) = \beta \, m(x)$.
 
     The firm pays in proportion to the density of its peers at its own
     inventory level (see the module description).
 
     Args:
-        congestion_cost: Cost $\lambda \ge 0$ per unit of density, per node,
+        congestion_cost: Cost $\beta \ge 0$ per unit of density, per node,
             shape `(*batch, V)` or a scalar.
         validate: Check that the coefficient is finite and nonnegative. The
             check reads its values, which synchronises the device with the

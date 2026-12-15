@@ -53,18 +53,14 @@ References:
     methods. *SIAM Journal on Numerical Analysis*, 48(3), 1136-1162.
 """
 
-import itertools
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import torch
-from torch import nn
 
-from meanflux.core._coefficients import (
-    check_dtype_and_device,
-    check_values,
-    register_coefficient,
-)
+from meanflux.core._coefficients import check_values, register_coefficient
+from meanflux.core._node_problem import _NodeProblem
 from meanflux.core.convergence import ConvergenceStatus
 from meanflux.core.coupling_cost_base import CouplingCost
 from meanflux.core.grid import Grid, TimeGrid
@@ -73,10 +69,8 @@ from meanflux.core.precision import working_dtype
 
 __all__ = ["FiniteHorizonProblem", "FiniteHorizonResult"]
 
-_NUM_NODES = 1
 
-
-class FiniteHorizonProblem(nn.Module):
+class FiniteHorizonProblem(_NodeProblem):
     r"""Mean field game of one node on the time interval $[0, T]$.
 
     The data of the system in the module description. The Hamiltonian and
@@ -149,11 +143,8 @@ class FiniteHorizonProblem(nn.Module):
         torch.Size([401])
     """
 
-    demand: torch.Tensor
-    volatility: torch.Tensor
     initial_density: torch.Tensor
     terminal_cost: torch.Tensor
-    coupling_cost: CouplingCost | None
 
     def __init__(
         self,
@@ -169,10 +160,7 @@ class FiniteHorizonProblem(nn.Module):
         validate: bool = False,
     ) -> None:
         """Register the data of the problem and check it."""
-        super().__init__()
         for name, value, kind in (
-            ("hamiltonian", hamiltonian, Hamiltonian),
-            ("grid", grid, Grid),
             ("time_grid", time_grid, TimeGrid),
             ("initial_density", initial_density, torch.Tensor),
         ):
@@ -181,93 +169,41 @@ class FiniteHorizonProblem(nn.Module):
                     f"Expected {name} to be a {kind.__name__}, "
                     f"got {type(value).__name__}."
                 )
-        if terminal_cost is None:
-            terminal_cost = torch.zeros(
-                grid.size, dtype=initial_density.dtype, device=initial_density.device
-            )
-        elif not isinstance(terminal_cost, torch.Tensor):
+        if terminal_cost is not None and not isinstance(terminal_cost, torch.Tensor):
             raise TypeError(
                 "Expected terminal_cost to be a Tensor or None, "
                 f"got {type(terminal_cost).__name__}."
             )
-        if coupling_cost is not None and not isinstance(coupling_cost, CouplingCost):
-            raise TypeError(
-                "Expected coupling_cost to be a CouplingCost or None, "
-                f"got {type(coupling_cost).__name__}."
+        super().__init__(
+            hamiltonian=hamiltonian,
+            grid=grid,
+            demand=demand,
+            volatility=volatility,
+            coupling_cost=coupling_cost,
+            dtype=initial_density.dtype,
+            device=initial_density.device,
+        )
+        if terminal_cost is None:
+            terminal_cost = torch.zeros(
+                grid.size, dtype=initial_density.dtype, device=initial_density.device
             )
-        self.hamiltonian = hamiltonian
-        self.coupling_cost = coupling_cost
-        self.grid = grid
         self.time_grid = time_grid
-        for name, coefficient in (
-            ("demand", demand),
-            ("volatility", volatility),
+        for name, function in (
             ("initial_density", initial_density),
             ("terminal_cost", terminal_cost),
         ):
             register_coefficient(
                 self,
                 name,
-                coefficient,
+                function,
                 device=initial_density.device,
                 dtype=initial_density.dtype,
             )
         self._check(validate)
 
-    @property
-    def batch_shape(self) -> torch.Size:
-        """Broadcast batch shape of the tensors, the batch shape of a solve."""
-        return torch.Size(torch.broadcast_shapes(*self._batch_shapes().values()))
-
-    def _batch_shapes(self) -> dict[str, torch.Size]:
-        """Return the batch shape of every tensor, without the node and grid.
-
-        The keys are the names of `named_parameters` and `named_buffers`.
-        """
-        return {
-            **{name: tensor.shape[:-1] for name, tensor in self._per_node().items()},
-            **{name: tensor.shape[:-2] for name, tensor in self._on_grid().items()},
-        }
-
-    def _scenario_tensors(self) -> dict[str, torch.Tensor]:
-        """Return every batched tensor with its batch flattened to one dimension.
-
-        Each tensor with a batch shape is broadcast to `batch_shape`, which
-        is flattened to a leading dimension of `batch_shape.numel()`
-        scenarios, so that a slice of that dimension selects scenarios. The
-        keys are those of `named_parameters` and `named_buffers`, the form
-        that `torch.func.functional_call` takes. Tensors without a batch
-        shape broadcast against any selection and are left out. A tensor
-        that broadcasts over part of the batch is copied, which costs at
-        most one function on the grid per scenario.
-        """
-        batch_shape = self.batch_shape
-        tensors = self._per_node() | self._on_grid()
-        flattened = {}
-        for name, shape in self._batch_shapes().items():
-            if not shape:
-                continue
-            event = tensors[name].shape[len(shape) :]
-            flattened[name] = (
-                tensors[name]
-                .expand(*batch_shape, *event)
-                .reshape(batch_shape.numel(), *event)
-            )
-        return flattened
-
     def extra_repr(self) -> str:
         """Show the grids, which are plain attributes."""
         return f"grid={self.grid!r}, time_grid={self.time_grid!r}"
-
-    def _per_node(self) -> dict[str, torch.Tensor]:
-        """Return the coefficients per node, those of the submodules included."""
-        tensors = {"demand": self.demand, "volatility": self.volatility}
-        for prefix, module in self.named_children():
-            for name, tensor in itertools.chain(
-                module.named_parameters(), module.named_buffers()
-            ):
-                tensors[f"{prefix}.{name}"] = tensor
-        return tensors
 
     def _on_grid(self) -> dict[str, torch.Tensor]:
         """Return the functions on the grid."""
@@ -276,38 +212,16 @@ class FiniteHorizonProblem(nn.Module):
             "terminal_cost": self.terminal_cost,
         }
 
-    def _check(self, validate: bool) -> None:
-        """Check dtypes, devices and shapes, and the values if `validate`."""
-        per_node, on_grid = self._per_node(), self._on_grid()
-        check_dtype_and_device(per_node | on_grid)
-        for name, tensor in per_node.items():
-            if tensor.dim() > 0 and tensor.shape[-1] != _NUM_NODES:
-                raise ValueError(
-                    f"Expected {name} of shape (*batch, {_NUM_NODES}) or a scalar, "
-                    f"got {tuple(tensor.shape)}."
-                )
-        size = self.grid.size
-        for name, tensor in on_grid.items():
-            shape = tensor.shape
-            if (
-                tensor.dim() == 0
-                or shape[-1] != size
-                or (tensor.dim() > 1 and shape[-2] != _NUM_NODES)
-            ):
-                raise ValueError(
-                    f"Expected {name} of shape (*batch, {_NUM_NODES}, {size}) or "
-                    f"({size},), got {tuple(shape)}."
-                )
-        try:
-            torch.broadcast_shapes(*self._batch_shapes().values())
-        except RuntimeError as error:
-            raise ValueError(f"Batch shapes do not broadcast: {error}") from error
-        if not validate:
-            return
+    def _check_values(self, tensors: Mapping[str, torch.Tensor]) -> None:
+        """Check the values and the mass of the initial density.
+
+        Raises:
+            ValueError: If a value is out of range or the initial density is
+                not of mass one.
+        """
+        super()._check_values(tensors)
         check_values(
-            {**per_node, **on_grid},
-            nonnegative=("demand", "volatility", "initial_density"),
-            finite=("terminal_cost",),
+            tensors, nonnegative=("initial_density",), finite=("terminal_cost",)
         )
         density = self.initial_density.to(working_dtype(self.initial_density))
         # The midpoint rule of `meanflux.numerics.midpoint`, which `core`

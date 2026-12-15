@@ -11,7 +11,7 @@ $h \bar x / (h + \kappa (1 - \theta))$ that the mean approaches away from
 the horizon.
 
 A second figure solves the order-rate game of `tests.instances.CONGESTION`
-with `meanflux.LocalCouplingCost` at several congestion costs $\lambda$, in
+with `meanflux.LocalCouplingCost` at several congestion costs $\beta$, in
 one batched solve of `meanflux.FixedPointSolver`. It records the density at
 every time point and the stockout probability $\pi(t)$ below zero inventory
 of `meanflux.numerics.lower_partial_moment`.
@@ -74,7 +74,7 @@ def congestion() -> dict[str, Any]:
 
     Returns:
         The grid, the time points, the options of the solver, and per
-        congestion cost $\lambda$ whether the solve converged, its
+        congestion cost $\beta$ whether the solve converged, its
         iterations, the density at every time point and the stockout
         probability over time.
     """

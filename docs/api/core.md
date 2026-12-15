@@ -80,6 +80,27 @@ function, the density and the order rate at every time point.
         - FiniteHorizonProblem
         - FiniteHorizonResult
 
+## Ergodic problem
+
+`ErgodicProblem` holds the same data of a node without a horizon, an
+initial density or a terminal cost, and describes the stationary regime of
+the firms. A solver returns an `ErgodicResult`, the relative value
+function, the stationary density, the order rate and the ergodic constant,
+the long-run average cost of a firm. Both problems share their checks and
+their batch rules.
+
+| Tensor | Shape |
+| --- | --- |
+| Coefficient per node (demand, volatility, costs) | `(*batch, 1)` or a scalar |
+| Value, stationary density and order rate of the result | `(*batch, 1, Nx)` |
+| Ergodic constant of the result | `(*batch, 1)` |
+
+::: meanflux.core.ergodic
+    options:
+      members:
+        - ErgodicProblem
+        - ErgodicResult
+
 ## Solvers
 
 Every equilibrium solver derives from `Solver` and runs with

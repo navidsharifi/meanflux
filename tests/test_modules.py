@@ -39,6 +39,7 @@ from torch import nn
 
 import meanflux
 from meanflux import (
+    ErgodicProblem,
     FiniteHorizonProblem,
     FixedPointSolver,
     Grid,
@@ -185,6 +186,33 @@ def module_inputs_mean_target_coupling_cost(
     ]
 
 
+def module_inputs_ergodic_problem(device: torch.device) -> list[ModuleInput]:
+    grid = Grid(lower=-2.0, upper=2.0, size=9)
+    return [
+        ModuleInput(
+            lambda: ErgodicProblem(
+                hamiltonian=OrderRateHamiltonian(1.0, 0.1, 1.0, device=device),
+                grid=grid,
+                demand=2.0,
+                volatility=0.5,
+            ),
+            desc="numbers",
+        ),
+        ModuleInput(
+            lambda: ErgodicProblem(
+                hamiltonian=OrderRateHamiltonian(
+                    *(parameter(value, device) for value in (1.0, 0.1, 1.0))
+                ),
+                grid=grid,
+                demand=parameter(2.0, device),
+                volatility=parameter(0.5, device),
+                coupling_cost=LocalCouplingCost(parameter(1.0, device)),
+            ),
+            desc="every-coefficient-a-parameter",
+        ),
+    ]
+
+
 def module_inputs_finite_horizon_problem(device: torch.device) -> list[ModuleInput]:
     grid = Grid(lower=-2.0, upper=2.0, size=9)
     density = torch.full((9,), 0.25, device=device)
@@ -299,6 +327,7 @@ def module_inputs_fixed_point_solver(device: torch.device) -> list[ModuleInput]:
 
 
 module_db: list[ModuleInfo] = [
+    ModuleInfo(ErgodicProblem, module_inputs_func=module_inputs_ergodic_problem),
     ModuleInfo(
         FiniteHorizonProblem, module_inputs_func=module_inputs_finite_horizon_problem
     ),

@@ -14,6 +14,8 @@ from meanflux import core, coupling, hamiltonians, numerics, solvers
 from meanflux._version import __version__
 from meanflux.core import (
     CouplingCost,
+    ErgodicProblem,
+    ErgodicResult,
     FiniteHorizonProblem,
     FiniteHorizonResult,
     Grid,
@@ -28,6 +30,8 @@ from meanflux.solvers import FixedPointSolver
 
 __all__ = [
     "CouplingCost",
+    "ErgodicProblem",
+    "ErgodicResult",
     "FiniteHorizonProblem",
     "FiniteHorizonResult",
     "FixedPointSolver",

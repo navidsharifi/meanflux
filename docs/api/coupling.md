@@ -14,7 +14,7 @@ from the package root.
 | Class | $f(x, m)$ | Monotone when |
 | --- | --- | --- |
 | `MeanTargetCouplingCost` | $\tfrac{\kappa}{2} (x - \theta \bar m)^2$ | $\kappa \theta \le 0$ |
-| `LocalCouplingCost` | $\lambda \, m(x)$ | $\lambda \ge 0$ |
+| `LocalCouplingCost` | $\beta \, m(x)$ | $\beta \ge 0$ |
 
 ## Mean target
 
@@ -39,21 +39,21 @@ Choose &theta; and hover for values.</p>
 
 A local coupling charges a firm for the density of its peers at its own
 inventory level, so the firms avoid crowded levels and the density
-spreads. The pairing of two densities is $\lambda \int (m_1 - m_2)^2 \, dx$,
-so the cost is strictly monotone for $\lambda > 0$ and the equilibrium is
-unique[^1]. A large $\lambda$ makes the plain fixed-point iteration
+spreads. The pairing of two densities is $\beta \int (m_1 - m_2)^2 \, dx$,
+so the cost is strictly monotone for $\beta > 0$ and the equilibrium is
+unique[^1]. A large $\beta$ makes the plain fixed-point iteration
 oscillate. A relaxation $\omega$ below one restores convergence, and the
-$\omega$ it takes shrinks as $\lambda$ grows and as the grid is refined.
+$\omega$ it takes shrinks as $\beta$ grows and as the grid is refined.
 
 <div class="mf-figure" data-figure="coupling-congestion" data-src="../../assets/figures/coupling.json"></div>
 <p class="mf-caption">The order-rate game of the proposal with
 <code>LocalCouplingCost</code>, one batched solve of
-<code>FixedPointSolver</code> for all congestion costs &lambda;, computed
+<code>FixedPointSolver</code> for all congestion costs &beta;, computed
 with MeanFlux at build time. On the left the density at time t, with the
 backlog region shaded, and on the right the stockout probability
-&pi;(t)&nbsp;=&nbsp;P(X<sub>t</sub>&nbsp;&lt;&nbsp;0). A larger &lambda;
+&pi;(t)&nbsp;=&nbsp;P(X<sub>t</sub>&nbsp;&lt;&nbsp;0). A larger &beta;
 flattens the density, which moves mass into backlog and raises the
-stockout probability at every time after the start. Choose &lambda;, play
+stockout probability at every time after the start. Choose &beta;, play
 the animation, and hover over the right panel to move in time.</p>
 
 ::: meanflux.coupling.local

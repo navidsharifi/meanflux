@@ -1238,12 +1238,12 @@
     const runs = study.runs;
     const frames = study.times.length;
     const bar = html("div", { class: "mf-toolbar" }, container);
-    html("span", { class: "mf-toolbar__label" }, bar, "Congestion cost λ");
+    html("span", { class: "mf-toolbar__label" }, bar, "Congestion cost β");
     const group = html("div", { class: "mf-segmented", role: "group", "aria-label": "Congestion cost" }, bar);
     const choices = runs.map((run, index) => button(group, String(run.congestion_cost), () => select(index), index === runs.length - 1));
     const legend = html("div", { class: "mf-legend mf-legend--wide" }, container);
     runs.forEach((run, index) => {
-      const key = html("span", { class: "mf-key mf-key--series" }, legend, `λ = ${run.congestion_cost}`);
+      const key = html("span", { class: "mf-key mf-key--series" }, legend, `β = ${run.congestion_cost}`);
       key.style.setProperty("--mf-series", `var(--mf-series-${index})`);
     });
     const layout = html("div", { class: "mf-split" }, container);
@@ -1324,8 +1324,8 @@
       facts.replaceChildren(
         ...[
           `t = ${format(ts[frame], 2)}`,
-          `λ = ${run.congestion_cost}: π(t) = ${format(run.stockout[frame], 3)}`,
-          `${stockoutChange(runs, chosen, frame) >= 0 ? "+" : ""}${format(stockoutChange(runs, chosen, frame), 1)} points against λ = ${runs[0].congestion_cost}`,
+          `β = ${run.congestion_cost}: π(t) = ${format(run.stockout[frame], 3)}`,
+          `${stockoutChange(runs, chosen, frame) >= 0 ? "+" : ""}${format(stockoutChange(runs, chosen, frame), 1)} points against β = ${runs[0].congestion_cost}`,
           `peak density ${format(Math.max(...run.density[frame]), 3)}`,
           `${run.iterations} iterations at ω = ${study.relaxation}`,
         ].map((text) => html("span", {}, null, text))
@@ -1337,7 +1337,7 @@
       const t = ts[0] + ((((event.clientX - box.left) / box.width) * width - left) / (width - left - right)) * (ts[frames - 1] - ts[0]);
       frame = nearestIndex(ts[0], ts[frames - 1], frames, t);
       paint();
-      tip.show([`t = ${format(ts[frame], 2)}`, ...runs.map((item) => `λ = ${item.congestion_cost}: π = ${format(item.stockout[frame], 3)}`)], event.clientX, event.clientY);
+      tip.show([`t = ${format(ts[frame], 2)}`, ...runs.map((item) => `β = ${item.congestion_cost}: π = ${format(item.stockout[frame], 3)}`)], event.clientX, event.clientY);
     });
     riskChart.addEventListener("pointerleave", () => tip.hide());
 
