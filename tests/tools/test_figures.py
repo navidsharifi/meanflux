@@ -35,8 +35,9 @@ from tools.figures.__main__ import main
 
 SCRIPT = Path(__file__).parents[2] / "docs" / "javascripts" / "figures.js"
 CPU = torch.device("cpu")
+SMALL_GAME = replace(CONGESTION, coupling=1.0)
 SMALL_ERGODIC = {
-    "_GAME": replace(CONGESTION, coupling=1.0),
+    "_GAME": SMALL_GAME,
     "_HORIZONS": (1.0, 2.0),
     "_STEPS_PER_UNIT": 4,
 }
@@ -394,18 +395,23 @@ def test_long_horizon_costs_give_the_average_and_the_slope(
     assert long["cost"] > short["cost"] > 0.0
 
 
-def test_long_horizon_distance_vanishes_at_the_middle_of_the_longest_horizon(
+def test_long_horizon_reference_is_the_stationary_solution_of_the_game(
     ergodic_figure: dict[str, Any],
 ) -> None:
     data = ergodic_figure
-    longest = data["runs"][-1]
-    middle = len(longest["times"]) // 2
+    reference = data["reference"]
+    spacing = (data["upper"] - data["lower"]) / (data["size"] - 1)
+    result = meanflux.ErgodicSolver(tol=data["tol"]).solve(SMALL_GAME.ergodic_problem())
 
-    assert data["reference"]["horizon"] == longest["horizon"]
-    assert data["reference"]["time"] == longest["times"][middle]
-    assert data["reference"]["density"] == longest["density"][middle]
-    assert longest["distance"][middle] == 0.0
-    # The density starts away from the reference and leaves it again at the end.
+    assert reference["converged"]
+    assert reference["iterations"] == int(result.status.num_iterations)
+    assert reference["ergodic_constant"] == pytest.approx(
+        float(result.ergodic_constant), abs=1e-4
+    )
+    assert reference["density"] == pytest.approx(result.density[0].tolist(), abs=1e-4)
+    assert spacing * sum(reference["density"]) == pytest.approx(1.0, abs=1e-3)
+    # The density starts away from the stationary one and leaves it again
+    # near the end of the horizon.
     for run in data["runs"]:
         assert min(run["distance"]) < run["distance"][0]
         assert min(run["distance"]) < run["distance"][-1]

@@ -22,6 +22,7 @@ import torch
 
 from meanflux import (
     CouplingCost,
+    ErgodicProblem,
     FiniteHorizonProblem,
     Grid,
     Hamiltonian,
@@ -157,6 +158,19 @@ class Instance:
             volatility=self.volatility,
             initial_density=self.initial_density(dtype=dtype, device=device),
             terminal_cost=terminal_cost,
+            coupling_cost=_coupling_cost(self.coupling, **options),
+        )
+
+    def ergodic_problem(
+        self, *, dtype: torch.dtype = torch.float64, device: str = "cpu"
+    ) -> ErgodicProblem:
+        """Return the stationary game, without the horizon and initial density."""
+        options: dict[str, Any] = {"dtype": dtype, "device": device}
+        return ErgodicProblem(
+            hamiltonian=_HAMILTONIANS[self.hamiltonian](*self.costs, **options),
+            grid=self.grid,
+            demand=self.demand,
+            volatility=self.volatility,
             coupling_cost=_coupling_cost(self.coupling, **options),
         )
 

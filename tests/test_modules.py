@@ -40,6 +40,7 @@ from torch import nn
 import meanflux
 from meanflux import (
     ErgodicProblem,
+    ErgodicSolver,
     FiniteHorizonProblem,
     FixedPointSolver,
     Grid,
@@ -213,6 +214,22 @@ def module_inputs_ergodic_problem(device: torch.device) -> list[ModuleInput]:
     ]
 
 
+def module_inputs_ergodic_solver(device: torch.device) -> list[ModuleInput]:
+    problems = module_inputs_ergodic_problem(device)
+    return [
+        ModuleInput(
+            lambda: ErgodicSolver(max_iter=2),
+            forward_input=(problems[0].constructor(),),
+            desc="numbers",
+        ),
+        ModuleInput(
+            lambda: ErgodicSolver(max_iter=2),
+            forward_input=(problems[1].constructor(),),
+            desc="every-coefficient-a-parameter",
+        ),
+    ]
+
+
 def module_inputs_finite_horizon_problem(device: torch.device) -> list[ModuleInput]:
     grid = Grid(lower=-2.0, upper=2.0, size=9)
     density = torch.full((9,), 0.25, device=device)
@@ -328,6 +345,7 @@ def module_inputs_fixed_point_solver(device: torch.device) -> list[ModuleInput]:
 
 module_db: list[ModuleInfo] = [
     ModuleInfo(ErgodicProblem, module_inputs_func=module_inputs_ergodic_problem),
+    ModuleInfo(ErgodicSolver, module_inputs_func=module_inputs_ergodic_solver),
     ModuleInfo(
         FiniteHorizonProblem, module_inputs_func=module_inputs_finite_horizon_problem
     ),

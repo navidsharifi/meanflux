@@ -26,12 +26,13 @@ from meanflux.core import (
 )
 from meanflux.coupling import LocalCouplingCost, MeanTargetCouplingCost
 from meanflux.hamiltonians import LinearQuadraticHamiltonian, OrderRateHamiltonian
-from meanflux.solvers import FixedPointSolver
+from meanflux.solvers import ErgodicSolver, FixedPointSolver
 
 __all__ = [
     "CouplingCost",
     "ErgodicProblem",
     "ErgodicResult",
+    "ErgodicSolver",
     "FiniteHorizonProblem",
     "FiniteHorizonResult",
     "FixedPointSolver",

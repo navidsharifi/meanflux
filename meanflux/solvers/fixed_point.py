@@ -62,7 +62,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 from meanflux.core._validation import positive_float, validate_count
@@ -70,6 +69,7 @@ from meanflux.core.convergence import ConvergenceStatus
 from meanflux.core.finite_horizon import FiniteHorizonProblem, FiniteHorizonResult
 from meanflux.core.precision import working_dtype
 from meanflux.core.solver_base import Solver
+from meanflux.numerics._tridiagonal_product import transposed_product
 from meanflux.numerics.operators import one_sided_differences, upwind_generator
 from meanflux.numerics.time_steps import fokker_planck_step, hjb_step
 
@@ -448,7 +448,7 @@ class _Scheme:
         later = densities[1:]
         equation = (
             later - densities[:-1]
-        ) / self.problem.time_grid.step_size - _transposed_product(
+        ) / self.problem.time_grid.step_size - transposed_product(
             lower, diagonal, upper, later
         )
         return equation.abs().amax(dim=_REDUCED_DIMS)
@@ -489,20 +489,3 @@ def _concatenate(
     return torch.cat([getattr(status, name) for status in statuses]).reshape(
         batch_shape
     )
-
-
-def _transposed_product(
-    lower: torch.Tensor,
-    diagonal: torch.Tensor,
-    upper: torch.Tensor,
-    vector: torch.Tensor,
-) -> torch.Tensor:
-    r"""Return $A^\top v$ for the tridiagonal $A$ with the given diagonals.
-
-    `upper[..., i]` couples row $i$ to $i + 1$ and `lower[..., i]` row $i$
-    to $i - 1$, as in `meanflux.numerics.upwind_generator`. Entry $j$ of
-    $A^\top v$ gathers what rows $j - 1$ and $j + 1$ send to $j$.
-    """
-    rising = F.pad((upper * vector)[..., :-1], (1, 0))
-    falling = F.pad((lower * vector)[..., 1:], (0, 1))
-    return diagonal * vector + rising + falling

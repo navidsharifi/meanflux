@@ -124,15 +124,17 @@ Every figure on this site is drawn in the browser from data that
 
     [:octicons-arrow-right-24: `meanflux.coupling`](api/coupling.md)
 
--   :lucide-repeat:{ .lg .middle } __Fixed-point solver__
+-   :lucide-repeat:{ .lg .middle } __Equilibrium solvers__
 
     ---
 
     `FixedPointSolver` computes the equilibrium of a finite-horizon game by
-    a damped fixed-point iteration on the density. It stops on the
-    residual of the discrete system and freezes each scenario once it
-    converges. A solve with a fixed number of iterations reads nothing
-    back from the GPU and can be captured whole in a CUDA graph.
+    a damped fixed-point iteration on the density. A solve with a fixed
+    number of iterations reads nothing back from the GPU and can be
+    captured whole in a CUDA graph. `ErgodicSolver` solves the stationary
+    game by Newton's method on the value, the stationary density and the
+    ergodic constant. Both stop on the residual of the discrete system and
+    freeze each scenario once it converges.
 
     [:octicons-arrow-right-24: `meanflux.solvers`](api/solvers.md)
 

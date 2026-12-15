@@ -7,12 +7,13 @@ long horizon the density settles near one profile and the expected cost
 grows at a fixed rate, the behaviour that the ergodic system of
 `meanflux.ErgodicProblem` describes.
 
-The reference profile is the density at the middle of the longest horizon.
-For every horizon the figure records the density at every time point, its
-$L^1$ distance $h \sum_i |m_i(t) - \bar m_i|$ to the reference, the
-expected cost $J(T) = h \sum_i u_i(0) \, m_i(0)$ of a firm drawn from the
-initial density, the average cost $J(T) / T$, and the slope
-$(J(T) - J(T / 2)) / (T / 2)$ between consecutive horizons.
+The reference is the solution of that ergodic system on the same grid, from
+`meanflux.ErgodicSolver`: the stationary density $\bar m$ and the ergodic
+constant $\lambda$. For every horizon the figure records the density at
+every time point, its $L^1$ distance $h \sum_i |m_i(t) - \bar m_i|$ to the
+stationary density, the expected cost $J(T) = h \sum_i u_i(0) \, m_i(0)$
+of a firm drawn from the initial density, the average cost $J(T) / T$, and
+the slope $(J(T) - J(T / 2)) / (T / 2)$ between consecutive horizons.
 """
 
 from dataclasses import replace
@@ -20,7 +21,7 @@ from typing import Any
 
 import torch
 
-from meanflux import FixedPointSolver
+from meanflux import ErgodicSolver, FixedPointSolver
 from meanflux.numerics import midpoint
 from tests.instances import CONGESTION, Instance
 
@@ -70,17 +71,17 @@ def figure() -> dict[str, Any]:
     """Return the data of the long-horizon figure.
 
     Returns:
-        The grid, the options of the solver, the reference profile, and
-        per horizon the density, its distance to the reference over time,
-        the expected cost, the average cost and the slope of the cost.
+        The grid, the options of the solver, the stationary density and the
+        ergodic constant, and per horizon the density, its distance to the
+        stationary density over time, the expected cost, the average cost
+        and the slope of the cost.
     """
     runs = [
         solve(replace(_GAME, horizon=horizon, steps=int(_STEPS_PER_UNIT * horizon)))
         for horizon in _HORIZONS
     ]
-    longest = runs[-1]
-    middle = len(longest["times"]) // 2
-    reference = longest["density"][middle]
+    stationary = ErgodicSolver(tol=_TOL).solve(_GAME.ergodic_problem())
+    reference = stationary.density[0]
     spacing = _GAME.grid.spacing
     previous: dict[str, Any] | None = None
     records = []
@@ -113,9 +114,10 @@ def figure() -> dict[str, Any]:
         "relaxation": _RELAXATION,
         "tol": _TOL,
         "reference": {
-            "horizon": longest["horizon"],
-            "time": round(longest["times"][middle], _DIGITS),
+            "converged": bool(stationary.status.converged),
+            "iterations": int(stationary.status.num_iterations),
             "density": _rounded(reference.tolist()),
+            "ergodic_constant": round(float(stationary.ergodic_constant), _DIGITS),
         },
         "runs": records,
     }

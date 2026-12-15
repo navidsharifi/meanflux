@@ -1400,7 +1400,7 @@
     const choices = runs.map((run, index) => button(group, String(run.horizon), () => select(index), index === runs.length - 1));
     const legend = html("div", { class: "mf-legend mf-legend--wide" }, container);
     html("span", { class: "mf-key mf-key--band" }, legend, "density m(t, x)");
-    html("span", { class: "mf-key mf-key--exact" }, legend, `reference, t = ${format(data.reference.time)} of T = ${format(data.reference.horizon)}`);
+    html("span", { class: "mf-key mf-key--exact" }, legend, "stationary density of ErgodicSolver");
     html("span", { class: "mf-key mf-key--gap" }, legend, "difference");
     const upperRow = html("div", { class: "mf-split" }, container);
     const lowerRow = html("div", { class: "mf-split" }, container);
@@ -1424,7 +1424,8 @@
     const distanceTicks = logTicks(floor, distanceMax);
     const distanceScale = logScale(floor, distanceMax, height - bottom, top);
     const yDistance = (value) => distanceScale(Math.max(value, floor));
-    const rates = runs.flatMap((run) => [run.cost_rate, run.cost_slope]).filter((value) => value !== null);
+    const constant = data.reference.ergodic_constant;
+    const rates = [constant, ...runs.flatMap((run) => [run.cost_rate, run.cost_slope])].filter((value) => value !== null);
     const [rateLow, rateHigh] = [Math.floor(Math.min(...rates) * 20) / 20, Math.ceil(Math.max(...rates) * 20) / 20];
     const xHorizon = (index) => left + 24 + ((plotWidth - 48) * index) / (runs.length - 1);
     const yRate = (value) => height - bottom - (plotHeight * (value - rateLow)) / (rateHigh - rateLow);
@@ -1465,7 +1466,7 @@
     timeLabels(heatChart);
     const heatCursor = svg("line", { y1: top, y2: height - bottom, class: "mf-cursor" }, heatChart);
 
-    const profileChart = panel(upperRow, "density at time t against the reference", "inventory x");
+    const profileChart = panel(upperRow, "density at time t against the stationary density", "inventory x");
     svg("rect", { x: xInventory(data.lower), y: top, width: xInventory(0) - xInventory(data.lower), height: plotHeight, class: "mf-backlog" }, profileChart);
     const densityTicks = [];
     for (let tick = 0; tick <= yMax + 1e-9; tick += 0.25) densityTicks.push(tick);
@@ -1480,7 +1481,7 @@
     const profile = svg("path", { class: "mf-line mf-line--scheme" }, profileChart);
     const clockLabel = svg("text", { x: width - right, y: top + 4, class: "mf-axis-label", "text-anchor": "end" }, profileChart);
 
-    const distanceChart = panel(lowerRow, "L¹ distance to the reference", "time t");
+    const distanceChart = panel(lowerRow, "L¹ distance to the stationary density", "time t");
     yLabels(distanceChart, distanceTicks, yDistance, 4);
     timeLabels(distanceChart);
     svg("line", { x1: left, x2: width - right, y1: yDistance(level), y2: yDistance(level), class: "mf-guide" }, distanceChart);
@@ -1498,6 +1499,9 @@
     for (let tick = rateLow; tick <= rateHigh + 1e-9; tick += 0.05) rateTicks.push(Math.round(tick * 100) / 100);
     yLabels(rateChart, rateTicks, yRate);
     const rateColumn = svg("rect", { y: top, width: 30, height: plotHeight, class: "mf-column" }, rateChart);
+    svg("line", { x1: left, x2: width - right, y1: yRate(constant), y2: yRate(constant), class: "mf-line mf-line--exact" }, rateChart);
+    const constantLabel = svg("text", { x: width - right, y: yRate(constant) - 6, class: "mf-axis-label", "text-anchor": "end" }, rateChart);
+    constantLabel.textContent = `ergodic constant λ = ${format(constant, 4)}`;
     runs.forEach((run, index) => {
       const label = svg("text", { x: xHorizon(index), y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, rateChart);
       label.textContent = String(run.horizon);
@@ -1573,7 +1577,7 @@
           `t = ${format(t)}`,
           `distance ${format(run.distance[frame], 3)}`,
           `within ${level} for ${format(settledSpan(run.times, run.distance, level), 1)} of ${run.horizon} time units`,
-          `J(T) / T = ${format(run.cost_rate, 4)}${slope}`,
+          `J(T) / T = ${format(run.cost_rate, 4)}${slope}, λ = ${format(constant, 4)}`,
           `${run.iterations} iterations at ω = ${data.relaxation}`,
         ].map((text) => html("span", {}, null, text))
       );
