@@ -80,7 +80,11 @@ $$
 $$
 
 where the constant $\lambda$ is the long-run average cost and $m$ is the
-stationary density.
+stationary density. [`ErgodicProblem`](api/core.md#ergodic-problem) holds
+the data of this system. On the grid with $\nu > 0$ the scheme moves from
+every point to each neighbour at a rate of at least $\nu / h^2$, so its
+Markov chain is irreducible and the discrete stationary density is unique
+and positive[^16].
 
 ## Uniqueness
 
@@ -138,15 +142,15 @@ so the coupling is monotone if and only if $\kappa \theta \le 0$, that is
 when firms keep away from the mean. The [local coupling](api/coupling.md#local-coupling)
 
 $$
-f(x, m) = \lambda \, m(x)
+f(x, m) = \beta \, m(x)
 $$
 
 charges a firm for the density of its peers at its own inventory level,
 the local coupling $F\big(m(x)\big)$ of Lasry and Lions[^1] with a linear
-$F$. Its pairing is $\lambda \int (m_1 - m_2)^2 \, dx$, so it is strictly
-monotone for $\lambda > 0$. It has no closed form, and the test suite
+$F$. Its pairing is $\beta \int (m_1 - m_2)^2 \, dx$, so it is strictly
+monotone for $\beta > 0$. It has no closed form, and the test suite
 checks its solves against the discrete system, the uncoupled limit
-$\lambda = 0$ and the first-order convergence of successive grids.
+$\beta = 0$ and the first-order convergence of successive grids.
 
 The linear-quadratic Hamiltonian with this coupling is a linear-quadratic
 mean field game, and from a Gaussian initial density its equilibrium stays
@@ -332,3 +336,4 @@ so the stockout threshold $x = 0$ need not be a grid point.
 [^13]: P. H. Zipkin (2000). *Foundations of Inventory Management*. McGraw-Hill.
 [^14]: M. Huang, P. E. Caines and R. P. Malhamé (2007). Large-population cost-coupled LQG problems with nonuniform agents: individual-mass behavior and decentralized $\varepsilon$-Nash equilibria. *IEEE Transactions on Automatic Control*, 52(9), 1560-1571.
 [^15]: A. Bensoussan, J. Frehse and P. Yam (2013). *Mean Field Games and Mean Field Type Control Theory*. SpringerBriefs in Mathematics. Springer.
+[^16]: J. R. Norris (1997). *Markov Chains*, Section 3.5. Cambridge University Press.

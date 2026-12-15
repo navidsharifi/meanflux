@@ -59,7 +59,7 @@ def test_cost_vanishes_where_the_density_vanishes() -> None:
 
 
 @given(seed=st.integers(0, 2**31 - 1), congestion_cost=st.floats(0.0, 5.0))
-def test_monotonicity_pairing_is_lambda_times_the_squared_distance(
+def test_monotonicity_pairing_is_the_cost_times_the_squared_distance(
     seed: int, congestion_cost: float
 ) -> None:
     first, second = random_density(2, generator_seed=seed)

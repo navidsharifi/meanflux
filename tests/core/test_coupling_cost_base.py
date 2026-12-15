@@ -1,6 +1,6 @@
 r"""Tests for `meanflux.core.coupling_cost_base`.
 
-The simplest subclass, `LocalCouplingCost` with $f(x, m) = \lambda m(x)$,
+The simplest subclass, `LocalCouplingCost` with $f(x, m) = \beta m(x)$,
 exercises what the base class does for every subclass: the checks of the
 density, the working dtype, the result dtype and the registration of
 coefficients.
