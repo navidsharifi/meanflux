@@ -1,7 +1,8 @@
 """Hypothesis strategies of finite-horizon games, and replay of named ones.
 
-The strategies draw small games, from both Hamiltonians and with or without
-a coupling, whose solves take a fraction of a second. `replay` adds the
+The strategies draw small games, from both Hamiltonians, without a
+coupling or with a mean-target or a local one, whose solves take a fraction
+of a second. `replay` adds the
 named instances of `tests/instances.py` as explicit examples, so a property
 is checked on every known hard regime on every run (lesson L30).
 """
@@ -12,7 +13,7 @@ from typing import TypeVar
 from hypothesis import example, settings
 from hypothesis import strategies as st
 
-from tests.instances import HamiltonianKind, Instance
+from tests.instances import CouplingKind, HamiltonianKind, Instance
 
 __all__ = ["EXAMPLES", "batches", "instances", "replay"]
 
@@ -39,6 +40,17 @@ def replay(
 _POSITIVE = st.floats(0.1, 2.0)
 
 
+def _couplings(
+    kind: CouplingKind | None,
+) -> st.SearchStrategy[tuple[float, float] | float | None]:
+    """Return the strategy of the coupling of an instance of one kind."""
+    if kind == "mean_target":
+        return st.tuples(st.floats(0.0, 3.0), st.floats(-2.0, 1.0))
+    if kind == "local":
+        return st.floats(0.0, 3.0)
+    return st.none()
+
+
 @st.composite
 def instances(
     draw: st.DrawFn,
@@ -57,15 +69,16 @@ def instances(
     size = draw(st.integers(11, 31))
     horizon = draw(st.floats(0.1, 1.0))
     steps = draw(st.integers(2, 4))
-    coupled = draw(st.booleans())
+    couplings: tuple[CouplingKind | None, ...] = (None, "mean_target", "local")
+    coupling = draw(st.sampled_from(couplings))
     if like is not None:
-        kind, size, horizon, steps = (
+        kind, size, horizon, steps, coupling = (
             like.hamiltonian,
             like.size,
             like.horizon,
             like.steps,
+            like.coupling_kind,
         )
-        coupled = like.coupling is not None
     last = st.floats(-2.0, 4.0) if kind == "linear_quadratic" else st.floats(0.5, 5.0)
     return Instance(
         name="drawn",
@@ -75,9 +88,7 @@ def instances(
         volatility=draw(st.floats(0.1, 1.0)),
         initial_mean=draw(st.floats(-3.0, 6.0)),
         initial_variance=draw(st.just(0.0) | st.floats(0.05, 1.0)),
-        coupling=(
-            (draw(st.floats(0.0, 3.0)), draw(st.floats(-2.0, 1.0))) if coupled else None
-        ),
+        coupling=draw(_couplings(coupling)),
         horizon=horizon,
         steps=steps,
         size=size,

@@ -25,7 +25,13 @@ from meanflux import (
 )
 from meanflux.numerics import fokker_planck_step, hjb_step, midpoint
 from tests.fixture_types import HostSyncCounter, OperationCounter
-from tests.instances import INSTANCES, MEAN_TARGET_GAME, Instance
+from tests.instances import (
+    CONGESTION,
+    INSTANCES,
+    MEAN_TARGET_GAME,
+    Instance,
+    batched_problem,
+)
 from tests.oracles import linear_quadratic_equilibrium
 from tests.strategies import EXAMPLES, instances, replay
 from tests.tolerances import rounding_tolerance
@@ -130,9 +136,16 @@ def test_solution_converges_to_the_closed_form_at_first_order() -> None:
         assert 1.7 < before / after < 2.3
 
 
-def test_returned_pair_solves_the_discrete_system() -> None:
-    problem = game_problem()
-    result = FixedPointSolver(tol=1e-11).solve(problem)
+@pytest.mark.parametrize("coupling", ["mean_target", "local"])
+def test_returned_pair_solves_the_discrete_system(coupling: str) -> None:
+    # The local coupling of `CONGESTION` converges faster with damping.
+    if coupling == "mean_target":
+        problem, solver = game_problem(), FixedPointSolver(tol=1e-11)
+    else:
+        problem = CONGESTION.problem()
+        solver = FixedPointSolver(relaxation=0.5, tol=1e-11, max_iter=100)
+    grid = problem.grid
+    result = solver.solve(problem)
     value, density = result.value[0], result.density[0]
     coupling_cost = problem.coupling_cost
     assert coupling_cost is not None
@@ -141,14 +154,15 @@ def test_returned_pair_solves_the_discrete_system() -> None:
         "demand": problem.demand,
         "diffusion": 0.5 * problem.volatility**2,
         "step_size": problem.time_grid.step_size,
-        "spacing": GRID.spacing,
+        "spacing": grid.spacing,
     }
 
+    assert bool(result.status.converged)
     step = problem.time_grid.step_size
     for index in range(problem.time_grid.steps):
         # Achdou and Capuzzo-Dolcetta pair u^n with the coupling at m^(n+1).
-        cost = problem.hamiltonian.running_cost(GRID) + coupling_cost(
-            density[index + 1][None], grid=GRID
+        cost = problem.hamiltonian.running_cost(grid) + coupling_cost(
+            density[index + 1][None], grid=grid
         )
         earlier = hjb_step(value[index + 1][None], cost, newton_iterations=8, **options)
         later = fokker_planck_step(density[index][None], value[index][None], **options)
@@ -195,6 +209,99 @@ def test_relaxation_converges_where_the_plain_iteration_diverges() -> None:
         FixedPointSolver(relaxation=0.5, max_iter=40, tol=1e-10, newton_iterations=8)
         .solve(problem)
         .status
+    )
+
+    assert not bool(plain.converged)
+    assert float(plain.residual) > 1.0
+    assert bool(damped.converged)
+
+
+# The game with a local coupling, which has no closed form.
+
+
+def test_local_coupling_of_zero_cost_gives_the_uncoupled_solve() -> None:
+    coupled = FixedPointSolver(tol=1e-11).solve(
+        replace(CONGESTION, coupling=0.0).problem()
+    )
+    uncoupled = FixedPointSolver(tol=1e-11).solve(
+        replace(CONGESTION, coupling=None).problem()
+    )
+
+    for field in ("value", "density", "order_rate"):
+        torch.testing.assert_close(
+            getattr(coupled, field), getattr(uncoupled, field), rtol=0.0, atol=1e-12
+        )
+
+
+def test_congestion_equilibrium_does_not_depend_on_the_relaxation() -> None:
+    # The coupling is strictly monotone, so the discrete system has one
+    # solution, whichever path the iteration takes to it.
+    problem = replace(CONGESTION, coupling=0.5).problem()
+
+    plain = FixedPointSolver(tol=1e-11, max_iter=100).solve(problem)
+    damped = FixedPointSolver(relaxation=0.5, tol=1e-11, max_iter=100).solve(problem)
+
+    assert bool(plain.status.converged)
+    assert bool(damped.status.converged)
+    assert int(plain.status.num_iterations) != int(damped.status.num_iterations)
+    for field in ("value", "density", "order_rate"):
+        torch.testing.assert_close(
+            getattr(plain, field), getattr(damped, field), rtol=0.0, atol=1e-9
+        )
+
+
+def test_congestion_spreads_the_density_of_the_firms() -> None:
+    # Measured, not a theorem: a larger cost of crowding lowers the peak of
+    # the density at the horizon and widens it.
+    costs = [0.0, 0.5, 2.0]
+    problem = batched_problem([replace(CONGESTION, coupling=cost) for cost in costs])
+    points = problem.grid.points(dtype=torch.float64)
+    spacing = problem.grid.spacing
+
+    density = (
+        FixedPointSolver(relaxation=0.5, tol=1e-10, max_iter=200)
+        .solve(problem)
+        .density[:, 0, -1]
+    )
+
+    mean = midpoint(points * density, spacing=spacing)
+    variance = midpoint((points - mean[:, None]) ** 2 * density, spacing=spacing)
+    peak = density.amax(dim=-1)
+    assert bool((peak.diff() < 0).all())
+    assert bool((variance.diff() > 0).all())
+
+
+@pytest.mark.slow
+def test_congestion_game_converges_at_first_order_under_refinement() -> None:
+    # Without a closed form, successive differences on grids refined by two
+    # in space and time must halve. The value and the order rate at time
+    # zero are compared in the bulk, away from the boundary layer of the
+    # reflecting ends, and the density at the horizon everywhere. Grids
+    # coarser than 41 points are not yet in the asymptotic range (D172).
+    solver = FixedPointSolver(relaxation=0.5, tol=1e-11, max_iter=100)
+    levels = [replace(CONGESTION, size=40 * 2**k + 1, steps=8 * 2**k) for k in range(3)]
+    results = [solver.solve(level.problem()) for level in levels]
+
+    def gap(field: str, time: int, coarse: int) -> float:
+        here = getattr(results[coarse], field)[0, time]
+        difference = here - getattr(results[coarse + 1], field)[0, time, ::2]
+        if field == "density":
+            return float(difference.abs().max())
+        points = levels[coarse].grid.points(dtype=torch.float64)
+        return float(difference[(points > -3.0) & (points < 6.0)].abs().max())
+
+    for field, time in (("value", 0), ("order_rate", 0), ("density", -1)):
+        ratio = gap(field, time, 0) / gap(field, time, 1)
+        assert 1.5 < ratio < 2.5, (field, ratio)
+
+
+def test_relaxation_solves_a_strong_congestion() -> None:
+    # The plain iteration oscillates, as on the finer grid of `crowd_averse`.
+    problem = replace(CONGESTION, coupling=8.0, size=21, steps=4).problem()
+
+    plain = FixedPointSolver(max_iter=40).solve(problem).status
+    damped = (
+        FixedPointSolver(relaxation=0.5, max_iter=60, tol=1e-10).solve(problem).status
     )
 
     assert not bool(plain.converged)

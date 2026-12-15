@@ -43,6 +43,7 @@ from meanflux import (
     FixedPointSolver,
     Grid,
     LinearQuadraticHamiltonian,
+    LocalCouplingCost,
     MeanTargetCouplingCost,
     OrderRateHamiltonian,
     SupplyNetwork,
@@ -136,6 +137,25 @@ def module_inputs_linear_quadratic_hamiltonian(
             ),
             forward_input=hamiltonian_input(device),
             desc="parameters",
+        ),
+    ]
+
+
+def module_inputs_local_coupling_cost(device: torch.device) -> list[ModuleInput]:
+    grid = Grid(lower=-2.0, upper=2.0, size=9)
+    density = torch.linspace(0.0, 2.0, 9, device=device).expand(3, 9) / 4.5
+    return [
+        ModuleInput(
+            lambda: LocalCouplingCost(2.0, device=device),
+            forward_input=(density,),
+            forward_kwargs={"grid": grid},
+            desc="scalar",
+        ),
+        ModuleInput(
+            lambda: LocalCouplingCost(nn.Parameter(torch.ones(3, device=device))),
+            forward_input=(density,),
+            forward_kwargs={"grid": grid},
+            desc="parameter",
         ),
     ]
 
@@ -287,6 +307,7 @@ module_db: list[ModuleInfo] = [
         LinearQuadraticHamiltonian,
         module_inputs_func=module_inputs_linear_quadratic_hamiltonian,
     ),
+    ModuleInfo(LocalCouplingCost, module_inputs_func=module_inputs_local_coupling_cost),
     ModuleInfo(
         MeanTargetCouplingCost,
         module_inputs_func=module_inputs_mean_target_coupling_cost,

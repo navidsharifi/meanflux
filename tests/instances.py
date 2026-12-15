@@ -5,11 +5,12 @@ before, or that sits on a structural boundary of the scheme: the coupled
 reference game, a strongly monotone coupling that the plain fixed-point
 iteration does not solve, a herding coupling that is not monotone, an
 uncoupled control problem, a start in backlog where the kinks of the
-order-rate Hamiltonian are active, a point mass, mass at a reflecting end,
-and transport that dominates diffusion. `tests/solvers/test_properties.py`
-replays them as explicit Hypothesis examples, so a regression in one of
-these regimes fails on every run rather than only when a random draw finds
-it. A new regime that breaks a solver is added here.
+order-rate Hamiltonian are active, a point mass, a local coupling of the
+density at a moderate and at a large cost and at a point mass, mass at a
+reflecting end, and transport that dominates diffusion.
+`tests/solvers/test_properties.py` replays them as explicit Hypothesis
+examples, so a regression in one of these regimes fails on every run rather
+than only when a random draw finds it. A new regime that breaks a solver is added here.
 """
 
 import itertools
@@ -20,10 +21,12 @@ from typing import Any, Literal
 import torch
 
 from meanflux import (
+    CouplingCost,
     FiniteHorizonProblem,
     Grid,
     Hamiltonian,
     LinearQuadraticHamiltonian,
+    LocalCouplingCost,
     MeanTargetCouplingCost,
     OrderRateHamiltonian,
     TimeGrid,
@@ -50,11 +53,23 @@ UPPER = 8.0
 """Upper end of the inventory grid of every instance."""
 
 HamiltonianKind = Literal["linear_quadratic", "order_rate"]
+CouplingKind = Literal["local", "mean_target"]
 
 _HAMILTONIANS: dict[str, type[Hamiltonian]] = {
     "linear_quadratic": LinearQuadraticHamiltonian,
     "order_rate": OrderRateHamiltonian,
 }
+
+
+def _coupling_cost(
+    coupling: tuple[float, float] | float | None, **options: Any
+) -> MeanTargetCouplingCost | LocalCouplingCost | None:
+    """Return the coupling cost of an instance, with Python numbers."""
+    if coupling is None:
+        return None
+    if isinstance(coupling, float):
+        return LocalCouplingCost(coupling, **options)
+    return MeanTargetCouplingCost(*coupling, **options)
 
 
 @dataclass(frozen=True)
@@ -73,7 +88,8 @@ class Instance:
         initial_variance: Variance of the normal initial inventory. Zero puts
             all the mass in the cell nearest to `initial_mean`.
         coupling: `(deviation_cost, mean_weight)` of a
-            `MeanTargetCouplingCost`, or `None` for a control problem.
+            `MeanTargetCouplingCost`, the `congestion_cost` of a
+            `LocalCouplingCost`, or `None` for a control problem.
         horizon: Time horizon.
         steps: Number of time steps.
         size: Number of grid points on `[LOWER, UPPER]`.
@@ -86,10 +102,17 @@ class Instance:
     volatility: float
     initial_mean: float
     initial_variance: float
-    coupling: tuple[float, float] | None = None
+    coupling: tuple[float, float] | float | None = None
     horizon: float = 1.0
     steps: int = 8
     size: int = 41
+
+    @property
+    def coupling_kind(self) -> CouplingKind | None:
+        """Return the kind of the coupling cost, `None` without one."""
+        if self.coupling is None:
+            return None
+        return "local" if isinstance(self.coupling, float) else "mean_target"
 
     @property
     def grid(self) -> Grid:
@@ -134,11 +157,7 @@ class Instance:
             volatility=self.volatility,
             initial_density=self.initial_density(dtype=dtype, device=device),
             terminal_cost=terminal_cost,
-            coupling_cost=(
-                None
-                if self.coupling is None
-                else MeanTargetCouplingCost(*self.coupling, **options)
-            ),
+            coupling_cost=_coupling_cost(self.coupling, **options),
         )
 
 
@@ -149,7 +168,7 @@ def batch_key(instance: Instance) -> tuple[object, ...]:
         instance.size,
         instance.horizon,
         instance.steps,
-        instance.coupling is None,
+        instance.coupling_kind,
     )
 
 
@@ -181,9 +200,13 @@ def batched_problem(
         column(values)
         for values in zip(*(item.costs for item in instances), strict=True)
     ]
-    coupling = None
-    if first.coupling is not None:
-        pairs = [item.coupling for item in instances if item.coupling is not None]
+    couplings = [item.coupling for item in instances]
+    local = [value for value in couplings if isinstance(value, float)]
+    pairs = [value for value in couplings if isinstance(value, tuple)]
+    coupling: CouplingCost | None = None
+    if local:
+        coupling = LocalCouplingCost(column(local))
+    elif pairs:
         coupling = MeanTargetCouplingCost(
             *(column(values) for values in zip(*pairs, strict=True))
         )
@@ -218,6 +241,18 @@ MEAN_TARGET = Instance(
     ),
 )
 """The mean-target game, whose equilibrium has a closed form."""
+
+CONGESTION = Instance(
+    name="congestion",
+    hamiltonian="order_rate",
+    costs=(1.0, 0.5, 4.0),
+    demand=0.8,
+    volatility=0.5,
+    initial_mean=1.0,
+    initial_variance=0.25,
+    coupling=2.0,
+)
+"""The order-rate game with a `LocalCouplingCost`, which has no closed form."""
 
 INSTANCES = (
     MEAN_TARGET,
@@ -257,6 +292,14 @@ INSTANCES = (
         initial_variance=0.1,
         coupling=(1.0, 0.5),
     ),
+    # The model of the proposal with a local coupling of the density,
+    # strictly monotone, which spreads the firms over inventory levels.
+    CONGESTION,
+    # A congestion cost four times larger: the plain fixed-point iteration
+    # no longer converges, and a relaxation of one half does (D173).
+    replace(CONGESTION, name="crowd_averse", coupling=8.0),
+    # All the mass in one cell, where the density and so the cost peak.
+    replace(MEAN_TARGET, name="crowded_point_mass", coupling=2.0, initial_variance=0.0),
     # Grid Peclet number |b| h / (2 nu) = 35 |b| for a drift b, so the
     # upwind part of the scheme carries the transport.
     Instance(

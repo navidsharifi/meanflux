@@ -1228,6 +1228,141 @@
     select(2);
   }
 
+  /** Stockout probability of run `index` minus that of the first run, in percentage points. */
+  function stockoutChange(runs, index, frame) {
+    return Math.round(1000 * (runs[index].stockout[frame] - runs[0].stockout[frame])) / 10;
+  }
+
+  function renderCouplingCongestion(container, data) {
+    const study = data.congestion;
+    const runs = study.runs;
+    const frames = study.times.length;
+    const bar = html("div", { class: "mf-toolbar" }, container);
+    html("span", { class: "mf-toolbar__label" }, bar, "Congestion cost λ");
+    const group = html("div", { class: "mf-segmented", role: "group", "aria-label": "Congestion cost" }, bar);
+    const choices = runs.map((run, index) => button(group, String(run.congestion_cost), () => select(index), index === runs.length - 1));
+    const legend = html("div", { class: "mf-legend mf-legend--wide" }, container);
+    runs.forEach((run, index) => {
+      const key = html("span", { class: "mf-key mf-key--series" }, legend, `λ = ${run.congestion_cost}`);
+      key.style.setProperty("--mf-series", `var(--mf-series-${index})`);
+    });
+    const layout = html("div", { class: "mf-split" }, container);
+    const facts = html("div", { class: "mf-facts" }, container);
+    const tip = tooltip(container);
+    const points = gridPoints(study.lower, study.upper, study.size);
+    const [width, height] = [340, 250];
+    const [left, right, top, bottom] = [40, 10, 26, 40];
+    const peak = Math.max(...runs.flatMap((run) => run.density.flat()));
+    const yMax = Math.ceil(peak * 4) / 4;
+    const xDensity = (value) => left + ((width - left - right) * (value - study.lower)) / (study.upper - study.lower);
+    const yDensity = (value) => height - bottom - ((height - top - bottom) * value) / yMax;
+    const ts = study.times;
+    const risk = Math.max(...runs.flatMap((run) => run.stockout));
+    const riskTicks = linearTicks(risk);
+    const riskMax = riskTicks[riskTicks.length - 1];
+    const xTime = (t) => left + ((width - left - right) * (t - ts[0])) / (ts[frames - 1] - ts[0]);
+    const yRisk = (value) => height - bottom - ((height - top - bottom) * value) / riskMax;
+
+    function panel(title, axis) {
+      const chart = svg("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": title, class: "mf-svg" }, html("div", {}, layout));
+      const heading = svg("text", { x: left, y: top - 12, class: "mf-axis-label" }, chart);
+      heading.textContent = title;
+      const label = svg("text", { x: (left + width - right) / 2, y: height - 4, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+      label.textContent = axis;
+      return chart;
+    }
+
+    const densityChart = panel("density of the inventory at time t", "inventory x");
+    svg("rect", { x: xDensity(study.lower), y: top, width: xDensity(0) - xDensity(study.lower), height: height - top - bottom, class: "mf-backlog" }, densityChart);
+    for (let tick = 0; tick <= yMax + 1e-9; tick += 0.25) {
+      svg("line", { x1: left, x2: width - right, y1: yDensity(tick), y2: yDensity(tick), class: "mf-grid" }, densityChart);
+      const label = svg("text", { x: left - 6, y: yDensity(tick), class: "mf-axis-label", "text-anchor": "end", dy: "0.35em" }, densityChart);
+      label.textContent = format(tick);
+    }
+    for (let tick = Math.ceil(study.lower); tick <= study.upper; tick += 2) {
+      const label = svg("text", { x: xDensity(tick), y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, densityChart);
+      label.textContent = String(tick);
+    }
+    const densityLines = runs.map((run, index) => svg("path", { class: "mf-line mf-line--series", style: `stroke: var(--mf-series-${index})` }, densityChart));
+
+    const riskChart = panel("stockout probability π(t)", "time t");
+    riskTicks.forEach((tick) => {
+      svg("line", { x1: left, x2: width - right, y1: yRisk(tick), y2: yRisk(tick), class: "mf-grid" }, riskChart);
+      const label = svg("text", { x: left - 6, y: yRisk(tick), class: "mf-axis-label", "text-anchor": "end", dy: "0.35em" }, riskChart);
+      label.textContent = format(tick);
+    });
+    [0, 0.5, 1].map((share) => ts[0] + share * (ts[frames - 1] - ts[0])).forEach((t) => {
+      const label = svg("text", { x: xTime(t), y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, riskChart);
+      label.textContent = format(t, 2);
+    });
+    const riskLines = runs.map((run, index) =>
+      svg("path", {
+        d: ts.map((t, point) => `${point ? "L" : "M"}${xTime(t).toFixed(1)},${yRisk(run.stockout[point]).toFixed(1)}`).join(""),
+        class: "mf-line mf-line--series",
+        style: `stroke: var(--mf-series-${index})`,
+      }, riskChart)
+    );
+    const cursor = svg("line", { y1: top, y2: height - bottom, class: "mf-guide" }, riskChart);
+    const markers = runs.map((run, index) => svg("circle", { r: 3.5, style: `fill: var(--mf-series-${index})` }, riskChart));
+
+    let chosen = runs.length - 1;
+    let frame = 0;
+    let clock = 0;
+
+    function paint() {
+      runs.forEach((run, index) => {
+        const emphasis = index === chosen ? "1" : "0.3";
+        densityLines[index].setAttribute("d", points.map((x, point) => `${point ? "L" : "M"}${xDensity(x).toFixed(1)},${yDensity(run.density[frame][point]).toFixed(1)}`).join(""));
+        densityLines[index].style.opacity = emphasis;
+        riskLines[index].style.opacity = emphasis;
+        markers[index].setAttribute("cx", xTime(ts[frame]));
+        markers[index].setAttribute("cy", yRisk(run.stockout[frame]));
+      });
+      cursor.setAttribute("x1", xTime(ts[frame]));
+      cursor.setAttribute("x2", xTime(ts[frame]));
+      const run = runs[chosen];
+      facts.replaceChildren(
+        ...[
+          `t = ${format(ts[frame], 2)}`,
+          `λ = ${run.congestion_cost}: π(t) = ${format(run.stockout[frame], 3)}`,
+          `${stockoutChange(runs, chosen, frame) >= 0 ? "+" : ""}${format(stockoutChange(runs, chosen, frame), 1)} points against λ = ${runs[0].congestion_cost}`,
+          `peak density ${format(Math.max(...run.density[frame]), 3)}`,
+          `${run.iterations} iterations at ω = ${study.relaxation}`,
+        ].map((text) => html("span", {}, null, text))
+      );
+    }
+
+    riskChart.addEventListener("pointermove", (event) => {
+      const box = riskChart.getBoundingClientRect();
+      const t = ts[0] + ((((event.clientX - box.left) / box.width) * width - left) / (width - left - right)) * (ts[frames - 1] - ts[0]);
+      frame = nearestIndex(ts[0], ts[frames - 1], frames, t);
+      paint();
+      tip.show([`t = ${format(ts[frame], 2)}`, ...runs.map((item) => `λ = ${item.congestion_cost}: π = ${format(item.stockout[frame], 3)}`)], event.clientX, event.clientY);
+    });
+    riskChart.addEventListener("pointerleave", () => tip.hide());
+
+    function select(index) {
+      chosen = index;
+      press(choices, index);
+      paint();
+    }
+
+    function tick(seconds) {
+      clock += seconds;
+      const hold = frame === frames - 1 ? 1.6 : frame === 0 ? 0.8 : 0.2;
+      if (clock > hold) {
+        clock = 0;
+        frame = (frame + 1) % frames;
+        paint();
+      }
+    }
+
+    const state = animate(container, tick);
+    playButton(bar, state);
+    if (!state.playing) frame = frames - 1;
+    select(chosen);
+  }
+
   /* ------------------------------------------------------------------ */
   /* Time steps: Newton's method inside one implicit HJB step.           */
   /* ------------------------------------------------------------------ */
@@ -1745,6 +1880,7 @@
     "benchmarks-systems": (container, data) => scalingChart(container, data, "systems"),
     "benchmarks-tiles": renderBenchmarkTiles,
     coupling: renderCoupling,
+    "coupling-congestion": renderCouplingCongestion,
     hamiltonians: renderHamiltonians,
     network: renderNetwork,
     operators: renderOperators,
@@ -1795,6 +1931,7 @@
       shares,
       chunkTradeOff,
       finestOrders,
+      stockoutChange,
     };
   } else if (typeof document$ !== "undefined") {
     document$.subscribe(mountAll);
