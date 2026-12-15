@@ -95,6 +95,16 @@ their batch rules.
 | Value, stationary density and order rate of the result | `(*batch, 1, Nx)` |
 | Ergodic constant of the result | `(*batch, 1)` |
 
+<div class="mf-figure" data-figure="ergodic" data-src="../../assets/figures/ergodic.json"></div>
+<p class="mf-caption">Finite-horizon solves of the inventory game with
+<code>LocalCouplingCost</code> on horizons that double, computed with
+MeanFlux at build time. Away from both ends the density stays close to one
+profile and the cost grows at a fixed rate, the regime that
+<code>ErgodicProblem</code> describes. The
+<a href="../formulations.md#stationary-system">stationary system</a>
+explains the figure. Choose T, play the animation, and hover to move in
+time.</p>
+
 ::: meanflux.core.ergodic
     options:
       members:

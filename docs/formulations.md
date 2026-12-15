@@ -86,6 +86,30 @@ every point to each neighbour at a rate of at least $\nu / h^2$, so its
 Markov chain is irreducible and the discrete stationary density is unique
 and positive[^16].
 
+Over a long horizon the finite-horizon equilibrium spends most of its time
+near the ergodic one. For the system on the torus with a local coupling,
+Cardaliaguet, Lasry, Lions and Porretta proved that the density at time
+$sT$ converges to the stationary density for every $s$ in $(0, 1)$, and
+that $u(0, x) / T$ converges to $\lambda$[^17]. The figure shows the same
+behaviour for the inventory game of the [next section](#inventory-game-of-one-node)
+with the congestion cost $\beta = 1$, solved on the grid on horizons that
+double.
+
+<div class="mf-figure" data-figure="ergodic" data-src="../assets/figures/ergodic.json"></div>
+<p class="mf-caption">The inventory game with <code>LocalCouplingCost</code>,
+solved by <code>FixedPointSolver</code> on the horizons 2, 4, 8 and 16 at
+the same time step, computed with MeanFlux at build time. The density
+leaves its initial profile, stays close to one shape for most of the
+horizon, and moves again near the end, where the zero terminal cost lets
+the firms stop ordering. The dashed reference is the density at the middle
+of the longest horizon. On the logarithmic axis the distance to it falls
+and rises along straight lines, and the window in which it stays below 0.01
+grows with T. The expected cost J(T) of a firm drawn from the initial
+density grows by a fixed amount per unit time, so the slope between
+consecutive horizons settles early, while J(T)&nbsp;/&nbsp;T still carries
+the cost of the two ends divided by T. Choose T, play the animation, and
+hover over the space-time panel or the distance to move in time.</p>
+
 ## Uniqueness
 
 Suppose $H$ is strictly convex in $p$ and the coupling is monotone, that is
@@ -337,3 +361,4 @@ so the stockout threshold $x = 0$ need not be a grid point.
 [^14]: M. Huang, P. E. Caines and R. P. Malhamé (2007). Large-population cost-coupled LQG problems with nonuniform agents: individual-mass behavior and decentralized $\varepsilon$-Nash equilibria. *IEEE Transactions on Automatic Control*, 52(9), 1560-1571.
 [^15]: A. Bensoussan, J. Frehse and P. Yam (2013). *Mean Field Games and Mean Field Type Control Theory*. SpringerBriefs in Mathematics. Springer.
 [^16]: J. R. Norris (1997). *Markov Chains*, Section 3.5. Cambridge University Press.
+[^17]: P. Cardaliaguet, J.-M. Lasry, P.-L. Lions and A. Porretta (2012). Long time average of mean field games. *Networks and Heterogeneous Media*, 7(2), 279-301.
