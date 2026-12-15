@@ -81,10 +81,11 @@ $$
 
 where the constant $\lambda$ is the long-run average cost and $m$ is the
 stationary density. [`ErgodicProblem`](api/core.md#ergodic-problem) holds
-the data of this system. On the grid with $\nu > 0$ the scheme moves from
-every point to each neighbour at a rate of at least $\nu / h^2$, so its
-Markov chain is irreducible and the discrete stationary density is unique
-and positive[^16].
+the data of this system, and [`ErgodicSolver`](api/solvers.md#ergodic-solver)
+solves its discretisation by Newton's method on $(u, \lambda, m)$. On the
+grid with $\nu > 0$ the scheme moves from every point to each neighbour at
+a rate of at least $\nu / h^2$, so its Markov chain is irreducible and the
+discrete stationary density is unique and positive[^16].
 
 Over a long horizon the finite-horizon equilibrium spends most of its time
 near the ergodic one. For the system on the torus with a local coupling,
@@ -98,17 +99,18 @@ double.
 <div class="mf-figure" data-figure="ergodic" data-src="../assets/figures/ergodic.json"></div>
 <p class="mf-caption">The inventory game with <code>LocalCouplingCost</code>,
 solved by <code>FixedPointSolver</code> on the horizons 2, 4, 8 and 16 at
-the same time step, computed with MeanFlux at build time. The density
-leaves its initial profile, stays close to one shape for most of the
-horizon, and moves again near the end, where the zero terminal cost lets
-the firms stop ordering. The dashed reference is the density at the middle
-of the longest horizon. On the logarithmic axis the distance to it falls
-and rises along straight lines, and the window in which it stays below 0.01
-grows with T. The expected cost J(T) of a firm drawn from the initial
-density grows by a fixed amount per unit time, so the slope between
-consecutive horizons settles early, while J(T)&nbsp;/&nbsp;T still carries
-the cost of the two ends divided by T. Choose T, play the animation, and
-hover over the space-time panel or the distance to move in time.</p>
+the same time step, against the solution of the ergodic system on the same
+grid by <code>ErgodicSolver</code>, all computed with MeanFlux at build
+time. The density leaves its initial profile, stays close to the
+stationary density (dashed) for most of the horizon, and moves away again
+near the end, where the zero terminal cost lets the firms stop ordering.
+On the logarithmic axis the distance falls and rises along straight lines,
+and the window in which it stays below 0.01 grows with T. The expected
+cost J(T) of a firm drawn from the initial density grows by &lambda; per
+unit time, so the slope between consecutive horizons reaches the ergodic
+constant (dashed) early, while J(T)&nbsp;/&nbsp;T still carries the cost of
+the two ends divided by T. Choose T, play the animation, and hover over the
+space-time panel or the distance to move in time.</p>
 
 ## Uniqueness
 

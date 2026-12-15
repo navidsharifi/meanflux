@@ -48,6 +48,23 @@ def test_every_instance_builds_a_problem_with_a_density_of_mass_one(
     )
 
 
+@pytest.mark.parametrize("instance", INSTANCES, ids=lambda item: item.name)
+def test_every_instance_builds_the_stationary_game_of_its_node(
+    instance: Instance,
+) -> None:
+    finite, ergodic = instance.problem(), instance.ergodic_problem(dtype=torch.float32)
+
+    assert ergodic.grid == finite.grid
+    assert ergodic.batch_shape == ()
+    assert type(ergodic.hamiltonian) is type(finite.hamiltonian)
+    assert type(ergodic.coupling_cost) is type(finite.coupling_cost)
+    assert ergodic.demand.dtype == torch.float32
+    for name in ("demand", "volatility"):
+        torch.testing.assert_close(
+            getattr(ergodic, name), getattr(finite, name).float()
+        )
+
+
 def test_a_zero_variance_puts_the_mass_in_the_nearest_cell() -> None:
     instance = replace(MEAN_TARGET, initial_variance=0.0, initial_mean=0.4)
 

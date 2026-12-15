@@ -1,0 +1,493 @@
+"""Tests for `meanflux.solvers.ergodic`.
+
+The reference is the discrete ergodic system, assembled here with dense
+matrices from the operators of `meanflux.numerics`, together with the
+invariants of the stationary density: mass one, a nonnegative sign and a
+relative value of mean zero.
+"""
+
+from dataclasses import replace
+from typing import Any
+
+import pytest
+import torch
+from hypothesis import given, settings
+from torch import nn
+from torch.autograd import gradcheck, gradgradcheck
+
+from meanflux import (
+    ErgodicProblem,
+    ErgodicResult,
+    ErgodicSolver,
+    Grid,
+    LinearQuadraticHamiltonian,
+    LocalCouplingCost,
+    MeanTargetCouplingCost,
+    OrderRateHamiltonian,
+)
+from meanflux.numerics import midpoint, one_sided_differences, upwind_generator
+from tests.fixture_types import HostSyncCounter, OperationCounter
+from tests.instances import CONGESTION, INSTANCES, Instance
+from tests.strategies import EXAMPLES, instances
+from tests.tolerances import rounding_tolerance
+
+# Tensor operations of one Newton iteration of each stage on the uncoupled
+# game of `uncoupled_problem`, pinned (see
+# `test_operation_count_per_iteration_is_fixed`).
+OPERATIONS_PER_ITERATION = 647
+
+# Newton iterations of the HJB stage on the uncoupled game, with the
+# coupled stage converged at its start.
+HJB_ITERATIONS = 12
+
+# A solve with a fixed number of iterations: the flags are never read.
+UNROLLED: dict[str, Any] = {"max_iter": 2, "tol": 1e-300, "check_interval": 5}
+
+# Largest equation of the solutions of the tests, solved to 1e-11.
+SOLVED = 1e-9
+
+
+def congestion_problem(
+    congestion_cost: torch.Tensor | float = 2.0,
+    *,
+    dtype: torch.dtype = torch.float64,
+    device: str = "cpu",
+) -> ErgodicProblem:
+    """Return the stationary congestion game with the given congestion cost."""
+    options: dict[str, Any] = {"dtype": dtype, "device": device}
+    problem = CONGESTION.ergodic_problem(**options)
+    return ErgodicProblem(
+        hamiltonian=problem.hamiltonian,
+        grid=problem.grid,
+        demand=problem.demand,
+        volatility=problem.volatility,
+        coupling_cost=LocalCouplingCost(congestion_cost, **options),
+    )
+
+
+def uncoupled_problem(device: str = "cpu") -> ErgodicProblem:
+    """Return the stationary control problem of the congestion game."""
+    return replace(CONGESTION, coupling=None).ergodic_problem(device=device)
+
+
+def dense(
+    lower: torch.Tensor, diagonal: torch.Tensor, upper: torch.Tensor
+) -> torch.Tensor:
+    """Return the dense matrix with the given three diagonals."""
+    return (
+        torch.diag_embed(diagonal)
+        + torch.diag_embed(upper[..., :-1], offset=1)
+        + torch.diag_embed(lower[..., 1:], offset=-1)
+    )
+
+
+def equations(
+    problem: ErgodicProblem, result: ErgodicResult
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the HJB and FP equations of the discrete system at the result."""
+    grid = problem.grid
+    spacing = grid.spacing
+    value, density = result.value, result.density
+    diffusion = (0.5 * problem.volatility**2).unsqueeze(-1)
+    forward, backward = one_sided_differences(value, spacing=spacing)
+    numerical, upward, downward = problem.hamiltonian.numerical_hamiltonian_and_drifts(
+        forward, backward, problem.demand
+    )
+    cost = problem.hamiltonian.running_cost(grid)
+    if problem.coupling_cost is not None:
+        cost = cost + problem.coupling_cost(density, grid=grid)
+    hjb = (
+        result.ergodic_constant.unsqueeze(-1)
+        - diffusion * (forward - backward) / spacing
+        + numerical
+        - cost
+    )
+    generator = dense(*upwind_generator(upward, downward, diffusion, spacing=spacing))
+    fokker_planck = (generator.mT @ density.unsqueeze(-1)).squeeze(-1)
+    return hjb, fokker_planck
+
+
+def assert_stationary_density(
+    problem: ErgodicProblem, result: ErgodicResult, dtype: torch.dtype
+) -> None:
+    """Check the mass, the sign and the normalisation of the result."""
+    spacing = problem.grid.spacing
+    tolerance = rounding_tolerance(dtype)
+    mass = midpoint(result.density, spacing=spacing)
+    torch.testing.assert_close(mass, torch.ones_like(mass), rtol=0.0, atol=tolerance)
+    assert bool((result.density >= -tolerance).all())
+    # The value is relative, and its sum rounds with its largest entries.
+    scale = spacing * result.value.abs().sum(dim=-1)
+    assert bool(((spacing * result.value.sum(dim=-1)).abs() <= tolerance * scale).all())
+
+
+# The discrete system and the invariants.
+
+
+@pytest.mark.parametrize("instance", INSTANCES, ids=lambda item: item.name)
+def test_solution_solves_the_discrete_system(instance: Instance) -> None:
+    problem = instance.ergodic_problem()
+
+    result = ErgodicSolver(tol=1e-11).solve(problem)
+
+    assert bool(result.status.converged)
+    hjb, fokker_planck = equations(problem, result)
+    assert float(hjb.abs().max()) <= SOLVED
+    assert float(fokker_planck.abs().max()) <= SOLVED
+    assert_stationary_density(problem, result, torch.float64)
+
+
+@settings(max_examples=EXAMPLES)
+@given(instance=instances())
+def test_random_games_reach_a_stationary_density(instance: Instance) -> None:
+    problem = instance.ergodic_problem()
+
+    result = ErgodicSolver(tol=1e-11).solve(problem)
+
+    assert bool(result.status.converged)
+    assert_stationary_density(problem, result, torch.float64)
+
+
+@pytest.mark.parametrize(
+    "instance",
+    [instance for instance in INSTANCES if instance.coupling is None],
+    ids=lambda item: item.name,
+)
+def test_a_game_without_coupling_is_solved_by_the_start(instance: Instance) -> None:
+    result = ErgodicSolver(tol=1e-11).solve(instance.ergodic_problem())
+
+    assert bool(result.status.converged)
+    assert int(result.status.num_iterations) == 0
+
+
+def test_local_coupling_of_zero_cost_gives_the_uncoupled_solution() -> None:
+    free = ErgodicSolver(tol=1e-12).solve(uncoupled_problem())
+    zero = ErgodicSolver(tol=1e-12).solve(congestion_problem(0.0))
+
+    for name in ("value", "density", "order_rate", "ergodic_constant"):
+        torch.testing.assert_close(
+            getattr(zero, name), getattr(free, name), rtol=0.0, atol=1e-10
+        )
+
+
+def test_congestion_spreads_the_density_and_raises_the_long_run_cost() -> None:
+    costs = torch.tensor([[0.0], [1.0], [2.0], [8.0]], dtype=torch.float64)
+    problem = congestion_problem(costs)
+    points = problem.grid.points(dtype=torch.float64)
+    spacing = problem.grid.spacing
+
+    result = ErgodicSolver(tol=1e-11).solve(problem)
+
+    assert bool(result.status.converged.all())
+    density = result.density[:, 0]
+    mean = spacing * (density * points).sum(dim=-1, keepdim=True)
+    variance = spacing * (density * (points - mean) ** 2).sum(dim=-1)
+    peak = density.amax(dim=-1)
+    constant = result.ergodic_constant[:, 0]
+    assert bool((variance[1:] > variance[:-1]).all())
+    assert bool((peak[1:] < peak[:-1]).all())
+    assert bool((constant[1:] > constant[:-1]).all())
+
+
+def test_herding_and_monotone_couplings_of_the_mean_converge() -> None:
+    weights = torch.tensor([[-2.0], [0.0], [0.5], [1.0]], dtype=torch.float64)
+    game = next(item for item in INSTANCES if item.name == "mean_target")
+    base = game.ergodic_problem()
+    problem = ErgodicProblem(
+        hamiltonian=base.hamiltonian,
+        grid=base.grid,
+        demand=base.demand,
+        volatility=base.volatility,
+        coupling_cost=MeanTargetCouplingCost(2.0, weights, dtype=torch.float64),
+    )
+
+    result = ErgodicSolver(tol=1e-11).solve(problem)
+
+    assert bool(result.status.converged.all())
+    hjb, fokker_planck = equations(problem, result)
+    assert float(hjb.abs().max()) <= SOLVED
+    assert float(fokker_planck.abs().max()) <= SOLVED
+
+
+def test_order_rate_is_that_of_the_central_difference() -> None:
+    problem = congestion_problem()
+    result = ErgodicSolver(tol=1e-11).solve(problem)
+    forward, backward = one_sided_differences(
+        result.value, spacing=problem.grid.spacing
+    )
+
+    expected = problem.hamiltonian.order_rate(0.5 * (forward + backward))
+
+    torch.testing.assert_close(result.order_rate, expected, rtol=0.0, atol=0.0)
+
+
+# Batches, options, devices and dtypes.
+
+
+def test_batched_solve_equals_looped_solves() -> None:
+    costs = torch.tensor([[0.5], [2.0], [8.0]], dtype=torch.float64)
+    batched = ErgodicSolver(tol=1e-11).solve(congestion_problem(costs))
+
+    for index, cost in enumerate(costs):
+        alone = ErgodicSolver(tol=1e-11).solve(congestion_problem(cost))
+        for name in ("value", "density", "order_rate", "ergodic_constant"):
+            torch.testing.assert_close(
+                getattr(batched, name)[index],
+                getattr(alone, name),
+                rtol=0.0,
+                atol=rounding_tolerance(torch.float64),
+            )
+        assert int(batched.status.num_iterations[index]) == int(
+            alone.status.num_iterations
+        )
+
+
+def test_vmap_of_a_solve_equals_the_batched_solve() -> None:
+    costs = torch.tensor([[0.5], [2.0], [8.0]], dtype=torch.float64)
+    solver = ErgodicSolver(max_iter=30, tol=1e-11)
+
+    def solve(cost: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        result = solver.solve(congestion_problem(cost))
+        return result.density, result.ergodic_constant
+
+    density, constant = torch.func.vmap(solve)(costs)
+    batched = solver.solve(congestion_problem(costs))
+
+    tolerance = rounding_tolerance(torch.float64)
+    torch.testing.assert_close(density, batched.density, rtol=0.0, atol=tolerance)
+    torch.testing.assert_close(
+        constant, batched.ergodic_constant, rtol=0.0, atol=tolerance
+    )
+
+
+def test_result_does_not_depend_on_check_interval() -> None:
+    costs = torch.tensor([[0.5], [8.0]], dtype=torch.float64)
+    problem = congestion_problem(costs)
+
+    every = ErgodicSolver(tol=1e-11, check_interval=1).solve(problem)
+    rarely = ErgodicSolver(tol=1e-11, check_interval=4).solve(problem)
+
+    for name in ("value", "density", "order_rate", "ergodic_constant"):
+        assert torch.equal(getattr(every, name), getattr(rarely, name))
+    assert torch.equal(every.status.num_iterations, rarely.status.num_iterations)
+
+
+def test_an_unconverged_solve_is_reported_and_returned() -> None:
+    result = ErgodicSolver(max_iter=1, tol=1e-11).solve(congestion_problem(8.0))
+
+    assert not bool(result.status.converged)
+    assert int(result.status.num_iterations) == 1
+    assert float(result.status.residual) > 1e-11
+    assert bool(result.density.isfinite().all())
+
+
+def test_solve_preserves_device_and_dtype(
+    device: torch.device, dtype: torch.dtype
+) -> None:
+    problem = congestion_problem(dtype=dtype, device=device.type)
+    tol = 1e-10 if dtype == torch.float64 else 1e-3
+
+    result = ErgodicSolver(tol=tol).solve(problem)
+
+    assert bool(result.status.converged)
+    for tensor in (result.value, result.density, result.order_rate):
+        assert tensor.shape == (1, CONGESTION.size)
+        assert tensor.device.type == device.type
+        assert tensor.dtype == dtype
+    assert result.ergodic_constant.shape == (1,)
+    assert result.ergodic_constant.dtype == dtype
+    assert result.status.residual.device.type == device.type
+    reference = ErgodicSolver(tol=1e-11).solve(congestion_problem())
+    # Float32 is checked against float64 with an upper bound only.
+    error = (result.ergodic_constant.double().cpu() - reference.ergodic_constant).abs()
+    assert float(error) <= (1e-9 if dtype == torch.float64 else 1e-3)
+
+
+def test_half_precision_is_solved_in_float32(half_dtype: torch.dtype) -> None:
+    half = congestion_problem().to(half_dtype)
+    reference = congestion_problem().to(half_dtype).float()
+
+    result = ErgodicSolver(tol=1e-3).solve(half)
+    expected = ErgodicSolver(tol=1e-3).solve(reference)
+
+    # The cell averages of the running cost come back in the dtype of the
+    # coefficients and are rounded once. Everything else runs in float32.
+    assert result.density.dtype == result.ergodic_constant.dtype == half_dtype
+    assert bool(result.status.converged)
+    for name in ("value", "density", "ergodic_constant"):
+        torch.testing.assert_close(
+            getattr(result, name).float(),
+            getattr(expected, name),
+            rtol=2 * torch.finfo(half_dtype).eps,
+            atol=2 * torch.finfo(half_dtype).eps,
+        )
+
+
+# Gradients.
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("kind", ["linear_quadratic", "order_rate"])
+def test_gradients_of_an_unrolled_solve_are_correct(kind: str) -> None:
+    # The grid has no point at zero inventory, a kink of the order-rate
+    # Hamiltonian, where a finite difference cannot match the derivative.
+    grid = Grid(lower=-2.5, upper=2.5, size=6)
+    first = {"linear_quadratic": [1.0, 1.0, 2.0], "order_rate": [1.0, 0.5, 2.0]}
+    inputs = tuple(
+        torch.tensor([value], dtype=torch.float64).requires_grad_()
+        for value in (*first[kind], 0.5, 0.6, 2.0, 0.5)
+    )
+
+    def solve(*tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        *costs, demand, volatility, deviation_cost, mean_weight = tensors
+        hamiltonian = (
+            LinearQuadraticHamiltonian(*costs)
+            if kind == "linear_quadratic"
+            else OrderRateHamiltonian(*costs)
+        )
+        problem = ErgodicProblem(
+            hamiltonian=hamiltonian,
+            grid=grid,
+            demand=demand,
+            volatility=volatility,
+            coupling_cost=MeanTargetCouplingCost(deviation_cost, mean_weight),
+        )
+        result = ErgodicSolver(**UNROLLED).solve(problem)
+        return result.value, result.density, result.ergodic_constant
+
+    # Every tensor input of the problem: the costs of the Hamiltonian, the
+    # demand, the volatility and the coupling.
+    assert gradcheck(solve, inputs)
+    assert gradgradcheck(solve, inputs)
+
+
+def test_gradient_of_a_converged_solve_matches_finite_differences() -> None:
+    cost = nn.Parameter(torch.tensor([2.0], dtype=torch.float64))
+    result = ErgodicSolver(tol=1e-12).solve(congestion_problem(cost))
+    result.ergodic_constant.sum().backward()
+
+    step = 1e-5
+    above, below = (
+        ErgodicSolver(tol=1e-12)
+        .solve(congestion_problem(2.0 + sign * step))
+        .ergodic_constant
+        for sign in (1.0, -1.0)
+    )
+    difference = (above - below) / (2 * step)
+
+    assert cost.grad is not None
+    torch.testing.assert_close(cost.grad, difference, rtol=1e-6, atol=0.0)
+
+
+# Budgets.
+
+
+def test_host_syncs_are_one_per_checkpoint(host_sync_counter: HostSyncCounter) -> None:
+    problem = uncoupled_problem()
+
+    with host_sync_counter() as every:
+        result = ErgodicSolver(tol=1e-11, check_interval=1).solve(problem)
+    with host_sync_counter() as rarely:
+        ErgodicSolver(tol=1e-11, check_interval=4).solve(problem)
+    with host_sync_counter() as never:
+        ErgodicSolver(**UNROLLED).solve(problem)
+
+    # The HJB stage converges at its last iteration and the coupled stage at
+    # its start, after which one iteration reaches the first checkpoint.
+    assert int(result.status.num_iterations) == 0
+    assert every == ["__bool__"] * (HJB_ITERATIONS + 1)
+    assert rarely == ["__bool__"] * (HJB_ITERATIONS // 4 + 1)
+    assert never == []
+
+
+@pytest.mark.gpu
+@pytest.mark.filterwarnings("ignore:Synchronization debug mode is a prototype")
+def test_solve_has_no_synchronising_operator_on_a_gpu() -> None:
+    problem = congestion_problem(device="cuda")
+    solver = ErgodicSolver(**UNROLLED)
+    solver.solve(problem)
+    torch.cuda.synchronize()
+
+    previous = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        solver.solve(problem)
+    finally:
+        torch.cuda.set_sync_debug_mode(previous)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(("size", "scenarios"), [(81, 16), (201, 16)])
+def test_peak_memory_of_a_solve_stays_within_eight_jacobians(
+    size: int, scenarios: int
+) -> None:
+    # Measured 7.2 and 7.1 Jacobians of (2 Nx + 2)^2 entries per scenario,
+    # most of them the Jacobian-vector products of the equations.
+    options: dict[str, Any] = {"dtype": torch.float64, "device": "cuda"}
+    costs = torch.linspace(0.5, 4.0, scenarios, **options)
+    problem = ErgodicProblem(
+        hamiltonian=OrderRateHamiltonian(*CONGESTION.costs, **options),
+        grid=replace(CONGESTION, size=size).grid,
+        demand=CONGESTION.demand,
+        volatility=CONGESTION.volatility,
+        coupling_cost=LocalCouplingCost(costs[:, None]),
+    )
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+
+    ErgodicSolver(max_iter=1, tol=1e-300, check_interval=2).solve(problem)
+    torch.cuda.synchronize()
+
+    jacobian = 8 * scenarios * (2 * size + 2) ** 2
+    assert torch.cuda.max_memory_allocated() - before <= 8 * jacobian
+
+
+def test_operation_count_per_iteration_is_fixed(
+    operation_counter: OperationCounter,
+) -> None:
+    problem = uncoupled_problem()
+    counts = []
+    for max_iter in (1, 2):
+        with operation_counter() as operations:
+            ErgodicSolver(max_iter=max_iter, tol=1e-300, check_interval=5).solve(
+                problem
+            )
+        counts.append(len(operations))
+
+    # One more iteration of the HJB stage and of the coupled stage: a
+    # Jacobian, a dense solve, the line search and the freezing each. Shapes
+    # fix the count.
+    assert counts[1] - counts[0] == OPERATIONS_PER_ITERATION
+
+
+# Options.
+
+
+@pytest.mark.parametrize(
+    ("options", "error", "match"),
+    [
+        ({"max_iter": 0}, ValueError, "max_iter"),
+        ({"max_iter": 2.0}, TypeError, "max_iter"),
+        ({"tol": 0.0}, ValueError, "tol"),
+        ({"tol": float("nan")}, ValueError, "tol"),
+        ({"tol": "small"}, TypeError, "tol"),
+        ({"check_interval": 0}, ValueError, "check_interval"),
+    ],
+)
+def test_options_are_validated(
+    options: dict[str, Any], error: type[Exception], match: str
+) -> None:
+    with pytest.raises(error, match=match):
+        ErgodicSolver(**options)
+
+
+def test_a_problem_of_another_type_is_rejected() -> None:
+    with pytest.raises(TypeError, match="ErgodicProblem"):
+        ErgodicSolver().solve(CONGESTION.problem())  # type: ignore[arg-type]
+
+
+def test_repr_shows_the_options() -> None:
+    assert repr(ErgodicSolver(max_iter=7)) == (
+        "ErgodicSolver(max_iter=7, tol=1e-08, check_interval=1)"
+    )

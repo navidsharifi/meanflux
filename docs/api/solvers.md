@@ -11,6 +11,11 @@ solver is a `torch.nn.Module` built on the base class
 batched solve returns what each scenario returns alone. The solvers are
 also available from the package root.
 
+| Solver | Problem | Algorithm |
+| --- | --- | --- |
+| `FixedPointSolver` | `FiniteHorizonProblem` | damped fixed-point iteration on the density trajectory |
+| `ErgodicSolver` | `ErgodicProblem` | Newton's method on the value, the stationary density and the ergodic constant |
+
 <div class="mf-figure" data-figure="solvers" data-src="../../assets/figures/solvers.json"></div>
 <p class="mf-caption"><code>FixedPointSolver</code> on the mean-target game
 of the <a href="coupling.md">coupling figure</a> over the horizon 2, one
@@ -117,3 +122,37 @@ every CI runner.
     options:
       members:
         - FixedPointSolver
+
+## Ergodic solver
+
+`ErgodicSolver` has no time loop. Each Newton iteration builds the Jacobian
+of the whole discrete system by forward-mode differentiation and solves it
+densely, batched over the scenarios, with a line search on the residual.
+
+| Stage | Unknowns | Equations |
+| --- | --- | --- |
+| Start | $(u, \lambda)$ | HJB equation with the coupling cost at the uniform density, by Newton's method (Howard's policy iteration) |
+| Start | $(m, \mu)$ | Stationary FP equation of that policy, one linear solve |
+| Coupled | $(u, \lambda, m, \mu)$ | Whole system, by damped Newton iterations until the residual is below `tol` |
+
+| Cost per iteration and scenario | Size |
+| --- | --- |
+| Jacobian | $(2 N_x + 2)^2$ entries, at most 8 such matrices at the peak |
+| Dense solve | $O(N_x^3)$ operations |
+| Host reads | one per checkpoint, none inside an iteration |
+
+<div class="mf-figure" data-figure="ergodic" data-src="../../assets/figures/ergodic.json"></div>
+<p class="mf-caption">The stationary density and the ergodic constant of
+the inventory game with <code>LocalCouplingCost</code> from
+<code>ErgodicSolver</code> (dashed), against finite-horizon solves of
+<code>FixedPointSolver</code> on horizons that double, computed with
+MeanFlux at build time. Away from both ends the density of a long horizon
+stays close to the stationary one, and the cost grows by &lambda; per unit
+time. The <a href="../formulations.md#stationary-system">stationary
+system</a> explains the figure. Choose T, play the animation, and hover to
+move in time.</p>
+
+::: meanflux.solvers.ergodic
+    options:
+      members:
+        - ErgodicSolver
