@@ -40,11 +40,13 @@ from tests.oracles import ergodic_linear_quadratic_equilibrium
 from tests.strategies import EXAMPLES, instances
 from tests.tolerances import rounding_tolerance
 
-# Tensor operations of one Newton iteration of each stage on the uncoupled
-# game of `uncoupled_problem`, pinned (see
-# `test_operation_count_per_iteration_is_fixed`), measured on PyTorch 2.2 and
-# 2.15 alike.
-OPERATIONS_PER_ITERATION = 538
+# ATen operations of one Newton iteration of each stage on the uncoupled game
+# of `uncoupled_problem`, pinned (see
+# `test_operation_count_per_iteration_is_fixed`), measured on PyTorch 2.2, 2.15
+# and 2.16 alike. Through PyTorch 2.15 the forward-mode derivative of the
+# Jacobian also dispatches 52 `prims::mul` and `prims::add` operations, which
+# PyTorch 2.16 does not, so the pin leaves the `prims` namespace out.
+OPERATIONS_PER_ITERATION = 486
 
 # Newton iterations of the HJB stage on the uncoupled game, with the
 # coupled stage converged at its start.
@@ -550,7 +552,7 @@ def test_operation_count_per_iteration_is_fixed(
             ErgodicSolver(max_iter=max_iter, tol=1e-300, check_interval=5).solve(
                 problem
             )
-        counts.append(len(operations))
+        counts.append(sum(name.startswith("aten::") for name in operations))
 
     # One more iteration of the HJB stage and of the coupled stage: a
     # Jacobian, a dense solve, the line search and the freezing each. Shapes
