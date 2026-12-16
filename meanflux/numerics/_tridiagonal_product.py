@@ -2,8 +2,7 @@ r"""Product of the transpose of a tridiagonal matrix with a vector.
 
 The Fokker-Planck equations of the scheme apply the transpose $A^\top$ of
 the upwind generator to a density, in the residual of the finite-horizon
-system and in the equations of the ergodic one. Both solvers take the
-product from here.
+system that `meanflux.FixedPointSolver` stops on.
 """
 
 import torch

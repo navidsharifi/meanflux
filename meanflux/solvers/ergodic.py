@@ -16,42 +16,57 @@ $$
 
 with the upwind generator $A_u$ of the optimal drifts at $u$, so that the
 Fokker-Planck (FP) equation is the adjoint of the linearised HJB equation,
-as in the finite-horizon scheme. The rows of $A_u$ sum to zero, so the FP
-equations sum to $N_x \mu$, and the extra unknown $\mu$ vanishes at every
-solution. It makes the system square, $2 N_x + 2$ equations in
-$z = (u, \lambda, m, \mu)$, without dropping one of the FP equations.
+as in the finite-horizon scheme.
 
-`ErgodicSolver` applies Newton's method to the whole system. The Jacobian
-comes from forward-mode differentiation of the equations, one
-Jacobian-vector product per unknown, so it holds for every Hamiltonian
-and coupling cost, kinks included, with the derivatives that the masks of
-the Hamiltonian fix. Each step solves the dense system with
-`torch.linalg.solve_ex`, batched over the scenarios and without a host
-read. The step length is the largest of $1, 1/2, \dots, 2^{-9}$ that
-satisfies the Armijo condition on the merit function
-$\phi(z) = \tfrac{1}{2} \lVert R(z) \rVert^2$ of the residual $R$,
+$A_u$ is tridiagonal, the generator of a birth-death chain on the grid,
+with the rate $a_i$ from point $i$ up to $i + 1$ and $b_i$ down to $i - 1$.
+Row $i$ of $A_u^\top m = 0$ states that the net flux
+$J_i = a_i m_i - b_{i+1} m_{i+1}$ across the face between $i$ and $i + 1$
+does not change, $J_{i-1} = J_i$, and the reflecting end gives
+$J_{-1} = 0$. Every flux then vanishes, which is detailed balance (Norris,
+1997, Chapter 3), and the stationary density is the normalised product
+
+$$
+m_i \propto \prod_{j < i} \frac{a_j}{b_{j+1}} ,
+$$
+
+positive whenever $\nu > 0$, since then every rate is at least
+$\nu / h^2$. `ErgodicSolver` eliminates the density this way, as the
+cumulative sum of $\log a_j - \log b_{j+1}$, and applies Newton's method to
+the $N_x + 1$ HJB equations and the normalisation in $z = (u, \lambda)$,
+with $m = m(u)$. Every iterate then has a positive density of mass one, and
+the FP equations hold to rounding. The Jacobian comes from forward-mode
+differentiation of the equations, one Jacobian-vector product per unknown,
+so it holds for every Hamiltonian and coupling cost, kinks included, with
+the derivatives that the masks of the Hamiltonian fix, and it carries the
+dependence of the coupling cost on $u$ through $m(u)$. Each step solves the
+dense system with `torch.linalg.solve_ex`, batched over the scenarios and
+without a host read. The step length is the largest of
+$1, 1/2, \dots, 2^{-9}$ that satisfies the Armijo condition on the merit
+function $\phi(z) = \tfrac{1}{2} \lVert R(z) \rVert^2$ of the residual $R$,
 evaluated for all of them at once (Nocedal and Wright, 2006, Section 11.2).
 When none does, the step with the smallest merit is taken, even if it
 raises $\phi$. At a kink of the Hamiltonian the Newton direction need not
 be a direction of descent, and a step that never moves would stall there.
 
-Newton's method on the coupled system needs a start close to the
+Newton's method on the coupled equations needs a start close to the
 solution. From a uniform density $m_0$ the solver first solves the HJB
 equation with the coupling cost frozen at $m_0$, again by Newton's method
 on $(u, \lambda)$, which is Howard's policy iteration (Bokanowski, Maroso
-and Zidani, 2009). It then takes the stationary density of that policy,
-the solution of the linear FP equations, and starts the Newton iteration
-on the coupled system from there. A game without a coupling cost is then
-already solved. The solver stops on the largest absolute value of the
-equations of each stage and freezes converged scenarios with
-`meanflux.core.ConvergenceStatus`, so a batched solve returns what each
-scenario returns alone.
+and Zidani, 2009), and starts the coupled iteration from its solution. A
+game without a coupling cost is then already solved. The solver stops on
+the largest absolute value of the equations of each stage and freezes
+converged scenarios with `meanflux.core.ConvergenceStatus`, so a batched
+solve returns what each scenario returns alone.
 
-The Jacobian has $(2 N_x + 2)^2$ entries per scenario. Building it holds
-about eight such matrices at its peak, which for 201 grid points is about
-10 MB per scenario in float64. The dense solve costs $O(N_x^3)$ operations
-per scenario and iteration, which suits grids of a few hundred points.
-Gradients flow through every step of the unrolled iteration.
+The Jacobian has $(N_x + 1)^2$ entries per scenario. Building it holds
+about 15 such matrices at its peak, which for 201 grid points is about
+5 MB per scenario in float64. The dense solve costs
+$O(N_x^3)$ operations per scenario and iteration, which suits grids of a
+few hundred points. Gradients flow through every step of the unrolled
+iteration. Newton's method converges from this start on the monotone
+couplings of the test suite. On a herding coupling, which is not
+monotone, it can stop at a local minimum of the residual.
 
 References:
     Y. Achdou and I. Capuzzo-Dolcetta (2010). Mean field games: numerical
@@ -61,6 +76,8 @@ References:
     for Howard's algorithm. *SIAM Journal on Numerical Analysis*, 47(4),
     3001-3026.
 
+    J. R. Norris (1997). *Markov Chains*. Cambridge University Press.
+
     J. Nocedal and S. J. Wright (2006). *Numerical Optimization*, 2nd
     edition. Springer.
 """
@@ -69,6 +86,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
+import torch.nn.functional as F
 
 from meanflux.core._transforms import vmap_active
 from meanflux.core._validation import positive_float, validate_count
@@ -76,7 +94,6 @@ from meanflux.core.convergence import ConvergenceStatus
 from meanflux.core.ergodic import ErgodicProblem, ErgodicResult
 from meanflux.core.precision import working_dtype
 from meanflux.core.solver_base import Solver
-from meanflux.numerics._tridiagonal_product import transposed_product
 from meanflux.numerics.operators import one_sided_differences, upwind_generator
 
 __all__ = ["ErgodicSolver"]
@@ -175,22 +192,17 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
             )
         system = _System.of(problem)
         uniform = system.uniform_density()
-        value, _ = self._newton(
-            lambda unknowns: system.hjb(unknowns, uniform[..., :-1]),
-            system.zero_value(),
+        start, _ = self._newton(
+            lambda unknowns: system.hjb(unknowns, uniform), system.zero_value()
         )
-        density = _newton_step(
-            lambda unknowns: system.fokker_planck(value[..., :-1], unknowns), uniform
-        )
-        unknowns, status = self._newton(
-            system.equations, torch.cat([value, density], dim=-1)
-        )
+        unknowns, status = self._newton(system.equations, start)
         size = problem.grid.size
+        value = unknowns[..., :size]
         dtype = problem.demand.dtype
         return ErgodicResult(
-            value=unknowns[..., :size].to(dtype),
-            density=unknowns[..., size + 1 : -1].to(dtype),
-            order_rate=system.order_rate(unknowns[..., :size]).to(dtype),
+            value=value.to(dtype),
+            density=system.stationary_density(value).to(dtype),
+            order_rate=system.order_rate(value).to(dtype),
             ergodic_constant=unknowns[..., size].to(dtype),
             status=status,
         )
@@ -215,9 +227,8 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
 class _System:
     r"""Data of the discrete ergodic system, in the working dtype.
 
-    The unknowns are packed along the last dimension, $(u, \lambda)$ and
-    $(m, \mu)$ of $N_x + 1$ entries each, with the node dimension of size
-    one before them.
+    The unknowns $(u, \lambda)$ are packed along the last dimension, $N_x + 1$
+    entries, with the node dimension of size one before them.
     """
 
     problem: ErgodicProblem
@@ -237,44 +248,35 @@ class _System:
             running_cost=problem.hamiltonian.running_cost(problem.grid).to(work),
         )
 
-    @property
-    def _shape(self) -> tuple[int, ...]:
-        """Shape `(*batch, 1, Nx + 1)` of one half of the unknowns."""
-        return (*self.problem.batch_shape, 1, self.problem.grid.size + 1)
-
     def zero_value(self) -> torch.Tensor:
         r"""Return $(u, \lambda) = (0, 0)$."""
-        return self.demand.new_zeros(self._shape)
+        grid = self.problem.grid
+        return self.demand.new_zeros((*self.problem.batch_shape, 1, grid.size + 1))
 
     def uniform_density(self) -> torch.Tensor:
-        r"""Return the uniform density of mass one and $\mu = 0$."""
+        """Return the uniform density of mass one."""
         grid = self.problem.grid
-        density = self.demand.new_full(self._shape, 1.0 / (grid.size * grid.spacing))
-        density[..., -1] = 0.0
-        return density
+        return self.demand.new_full(
+            (*self.problem.batch_shape, 1, grid.size), 1.0 / (grid.size * grid.spacing)
+        )
 
-    def hjb(self, value: torch.Tensor, density: torch.Tensor) -> torch.Tensor:
+    def hjb(self, unknowns: torch.Tensor, density: torch.Tensor) -> torch.Tensor:
         r"""Return the HJB equations and $h \sum_i u_i$ at $(u, \lambda)$ for $m$."""
-        return self._hjb_and_generator(value, density)[0]
+        return self._hjb(unknowns, density)
 
-    def fokker_planck(self, value: torch.Tensor, density: torch.Tensor) -> torch.Tensor:
-        r"""Return the FP equations and $h \sum_i m_i - 1$ at $(m, \mu)$ for $u$."""
-        spacing = self.problem.grid.spacing
-        forward, backward = one_sided_differences(value, spacing=spacing)
+    def equations(self, unknowns: torch.Tensor) -> torch.Tensor:
+        """Return the HJB equations at the stationary density of the policy."""
+        return self._hjb(unknowns, None)
+
+    def stationary_density(self, value: torch.Tensor) -> torch.Tensor:
+        """Return the stationary density of the policy of `value`."""
+        forward, backward = one_sided_differences(
+            value, spacing=self.problem.grid.spacing
+        )
         upward, downward = self.problem.hamiltonian.upwind_drifts(
             forward, backward, self.demand
         )
-        generator = upwind_generator(upward, downward, self.diffusion, spacing=spacing)
-        return self._fokker_planck(generator, density)
-
-    def equations(self, unknowns: torch.Tensor) -> torch.Tensor:
-        """Return every equation of the coupled system at `unknowns`."""
-        middle = self.problem.grid.size + 1
-        density = unknowns[..., middle:]
-        hjb, generator = self._hjb_and_generator(
-            unknowns[..., :middle], density[..., :-1]
-        )
-        return torch.cat([hjb, self._fokker_planck(generator, density)], dim=-1)
+        return self._detailed_balance(upward, downward)
 
     def order_rate(self, value: torch.Tensor) -> torch.Tensor:
         """Return the optimal order rate at the central difference of `value`."""
@@ -286,24 +288,30 @@ class _System:
         )
         return rate
 
-    def _hjb_and_generator(
-        self, value: torch.Tensor, density: torch.Tensor
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-        """Return the HJB equations with the normalisation, and the generator at $u$."""
+    def _hjb(
+        self, unknowns: torch.Tensor, density: torch.Tensor | None
+    ) -> torch.Tensor:
+        """Return the HJB equations with the normalisation.
+
+        The coupling cost reads `density`, or the stationary density of the
+        policy of the value when it is `None`.
+        """
         problem = self.problem
         spacing = problem.grid.spacing
-        cost = self.running_cost
-        if problem.coupling_cost is not None:
-            cost = cost + problem.coupling_cost(density, grid=problem.grid).to(
-                cost.dtype
-            )
-        relative, constant = value[..., :-1], value[..., -1:]
+        relative, constant = unknowns[..., :-1], unknowns[..., -1:]
         forward, backward = one_sided_differences(relative, spacing=spacing)
         numerical, upward, downward = (
             problem.hamiltonian.numerical_hamiltonian_and_drifts(
                 forward, backward, self.demand
             )
         )
+        cost = self.running_cost
+        if problem.coupling_cost is not None:
+            if density is None:
+                density = self._detailed_balance(upward, downward)
+            cost = cost + problem.coupling_cost(density, grid=problem.grid).to(
+                cost.dtype
+            )
         hjb = (
             constant
             - self.diffusion * (forward - backward) / spacing
@@ -311,20 +319,26 @@ class _System:
             - cost
         )
         normalisation = spacing * relative.sum(dim=-1, keepdim=True)
-        generator = upwind_generator(upward, downward, self.diffusion, spacing=spacing)
-        return torch.cat([hjb, normalisation], dim=-1), generator
+        return torch.cat([hjb, normalisation], dim=-1)
 
-    def _fokker_planck(
-        self,
-        generator: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-        density: torch.Tensor,
+    def _detailed_balance(
+        self, upward: torch.Tensor, downward: torch.Tensor
     ) -> torch.Tensor:
-        r"""Return $A^\top m + \mu$ and $h \sum_i m_i - 1$."""
+        r"""Return the stationary density of the generator of the drifts.
+
+        The logarithms of $a_j / b_{j+1}$ are summed from the lower end and
+        shifted by their largest value before the exponential, so that no
+        product overflows. A density far below the largest one rounds to
+        zero.
+        """
         spacing = self.problem.grid.spacing
-        stationary, multiplier = density[..., :-1], density[..., -1:]
-        equations = transposed_product(*generator, stationary) + multiplier
-        mass = spacing * stationary.sum(dim=-1, keepdim=True) - 1.0
-        return torch.cat([equations, mass], dim=-1)
+        lower, _, upper = upwind_generator(
+            upward, downward, self.diffusion, spacing=spacing
+        )
+        ratios = torch.log(upper[..., :-1]) - torch.log(lower[..., 1:])
+        potential = F.pad(ratios.cumsum(dim=-1), (1, 0))
+        weights = torch.exp(potential - potential.amax(dim=-1, keepdim=True))
+        return weights / (spacing * weights.sum(dim=-1, keepdim=True))
 
 
 def _size(equations: torch.Tensor) -> torch.Tensor:
@@ -366,11 +380,6 @@ def _direction(
         jacobian, -equations.unsqueeze(-1)
     ).result
     return solution.squeeze(-1)
-
-
-def _newton_step(residual: _Residual, unknowns: torch.Tensor) -> torch.Tensor:
-    """Return one full Newton step from `unknowns`, exact for linear equations."""
-    return unknowns + _direction(residual, unknowns, residual(unknowns))
 
 
 def _damped_step(

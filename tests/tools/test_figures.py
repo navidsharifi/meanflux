@@ -40,8 +40,10 @@ SMALL_ERGODIC = {
     "_GAME": SMALL_GAME,
     "_HORIZONS": (1.0, 2.0),
     "_STEPS_PER_UNIT": 4,
+    "_SIZES": (101, 201),
 }
-"""Two short horizons of the long-horizon figure on the coarse test grid."""
+"""Two short horizons of the long-horizon figure on the coarse test grid, and
+two grids of the convergence figure."""
 
 
 @pytest.fixture
@@ -416,6 +418,42 @@ def test_long_horizon_reference_is_the_stationary_solution_of_the_game(
         assert min(run["distance"]) < run["distance"][0]
         assert min(run["distance"]) < run["distance"][-1]
         assert all(value >= 0.0 for value in run["distance"])
+
+
+def test_ergodic_solves_converge_to_the_closed_form_at_first_order(
+    ergodic_figure: dict[str, Any],
+) -> None:
+    data = ergodic_figure["convergence"]
+    coarse, fine = data["rows"]
+
+    assert (data["lower"], data["upper"], data["mean_weight"]) == (-6.0, 8.0, -1.0)
+    # Mean c_h xbar / (c_h + kappa (1 - theta)) and variance nu c / P.
+    assert data["mean"] == pytest.approx(0.4, abs=1e-4)
+    assert data["deviation"] == pytest.approx(
+        math.sqrt(0.18 / math.sqrt(3.0)), abs=1e-4
+    )
+    assert [row["size"] for row in data["rows"]] == [101, 201]
+    for row in data["rows"]:
+        assert row["converged"]
+        # The start is not the solution, so the coupled stage iterates.
+        assert row["iterations"] > 0
+        assert row["mass_error"] < 1e-13
+        # Positive by detailed balance, whatever the rounding.
+        assert row["min_density"] > 0.0
+        assert row["mean_error"] < 1e-3
+    assert fine["mean_error"] < coarse["mean_error"] / 4
+    assert list(data["orders"]) == [
+        "value",
+        "order_rate",
+        "ergodic_constant",
+        "variance",
+        "density",
+    ]
+    for name, (order,) in data["orders"].items():
+        assert 0.85 < order < 1.1
+        assert order == pytest.approx(
+            math.log2(coarse["errors"][name] / fine["errors"][name]), abs=0.01
+        )
 
 
 @pytest.fixture(scope="module")

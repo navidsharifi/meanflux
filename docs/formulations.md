@@ -82,10 +82,15 @@ $$
 where the constant $\lambda$ is the long-run average cost and $m$ is the
 stationary density. [`ErgodicProblem`](api/core.md#ergodic-problem) holds
 the data of this system, and [`ErgodicSolver`](api/solvers.md#ergodic-solver)
-solves its discretisation by Newton's method on $(u, \lambda, m)$. On the
+solves its discretisation by Newton's method on $(u, \lambda)$. On the
 grid with $\nu > 0$ the scheme moves from every point to each neighbour at
 a rate of at least $\nu / h^2$, so its Markov chain is irreducible and the
-discrete stationary density is unique and positive[^16].
+discrete stationary density is unique and positive[^16]. The chain moves
+to neighbours only, with the rates $a_i$ up and $b_i$ down. The FP
+equations then say that the net flux $a_i m_i - b_{i+1} m_{i+1}$ is the same
+across every face, and it vanishes at the reflecting ends, so
+$a_i m_i = b_{i+1} m_{i+1}$ everywhere. The solver computes the stationary
+density of a policy from $u$ in this closed form.
 
 Over a long horizon the finite-horizon equilibrium spends most of its time
 near the ergodic one. For the system on the torus with a local coupling,
@@ -205,6 +210,24 @@ have bounded solutions on $[0, T]$ and the equilibrium is unique, also for
 $\theta > 0$, where the coupling is not monotone[^15]. The test suite uses
 this closed form as the reference of every solver.
 
+The stationary system of the same game has an explicit solution too[^18].
+Matching the powers of $x$ in the ergodic HJB equation gives
+$u'(x) = P (x - \bar m) - c D$ with $P = \sqrt{c (c_h + \kappa)}$, so the
+optimal drift $-(P / c)(x - \bar m)$ is that of an Ornstein-Uhlenbeck
+process. Its stationary density is normal with variance $\Sigma = \nu c / P$,
+and its mean must be the one the coupling reads, which gives
+
+$$
+\bar m = \frac{c_h \bar x}{c_h + \kappa (1 - \theta)} , \qquad
+\lambda = \nu P + \frac{c D^2}{2} + \frac{c_h}{2} (\bar m - \bar x)^2
++ \frac{\kappa}{2} (1 - \theta)^2 \bar m^2 .
+$$
+
+The mean does not depend on the demand, since the orders at $\bar m$ equal
+$D$. As $T - t$ grows, $P(t)$ tends to $\sqrt{c (c_h + \kappa)}$, and in the
+middle of a long horizon the finite-horizon equilibrium approaches this
+one. It is the reference of `ErgodicSolver`.
+
 ## Discretisation
 
 The solvers follow the finite-difference scheme of Achdou and
@@ -300,12 +323,12 @@ and FP equations, at the pair $(u_k, m_k)$, falls below a tolerance.
 
 The implicit Euler steps and the one-sided differences have a truncation
 error of first order in $\Delta t$ and $h$, so on a smooth solution the
-errors should halve when both spacings are halved. The figure measures the
-observed order on the linear-quadratic game with $\Delta t = h / 2$. The value function and the
-order rate are compared at $t = 0$ in the bulk of the grid, away from the
-reflecting ends where the truncated problem departs from the one on the
-whole line. The mean and the variance of the density are compared at every
-time point.
+errors should halve when both spacings are halved. The first figure
+measures the observed order on the linear-quadratic game with
+$\Delta t = h / 2$. The value function and the order rate are compared at
+$t = 0$ in the bulk of the grid, away from the reflecting ends where the
+truncated problem departs from the one on the whole line. The mean and the
+variance of the density are compared at every time point.
 
 <div class="mf-figure" data-figure="solver-convergence" data-src="../assets/figures/solvers.json"></div>
 <p class="mf-caption">Largest errors of <code>FixedPointSolver</code>
@@ -315,6 +338,22 @@ build time on four grids, each half as fine as the one before. Every
 error falls along the dashed line of slope one. The mass stays constant to
 rounding and the density stays positive on every grid. Toggle a quantity,
 and hover for the errors and the observed orders.</p>
+
+The discrete ergodic system has the same first-order truncation error in
+$h$. The second figure compares the solution of `ErgodicSolver` with the
+stationary closed form at $\theta = -1$, where the coupling is monotone.
+The value function, up to a constant, and the order rate are compared
+within four standard deviations of the mean, and the density at every
+grid point.
+
+<div class="mf-figure" data-figure="ergodic-convergence" data-src="../assets/figures/ergodic.json"></div>
+<p class="mf-caption">Largest errors of <code>ErgodicSolver</code> against
+the Ornstein-Uhlenbeck equilibrium of the mean-target game, computed with
+MeanFlux at build time on four grids, each half as fine as the one before.
+Every error falls along the dashed line of slope one. The mean converges
+faster than first order, and its largest error is listed under the chart
+with that of the mass. Toggle a quantity, and hover for the errors and
+the observed orders.</p>
 
 ## Shortage risk
 
@@ -364,3 +403,4 @@ so the stockout threshold $x = 0$ need not be a grid point.
 [^15]: A. Bensoussan, J. Frehse and P. Yam (2013). *Mean Field Games and Mean Field Type Control Theory*. SpringerBriefs in Mathematics. Springer.
 [^16]: J. R. Norris (1997). *Markov Chains*, Section 3.5. Cambridge University Press.
 [^17]: P. Cardaliaguet, J.-M. Lasry, P.-L. Lions and A. Porretta (2012). Long time average of mean field games. *Networks and Heterogeneous Media*, 7(2), 279-301.
+[^18]: M. Bardi (2012). Explicit solutions of some linear-quadratic mean field games. *Networks and Heterogeneous Media*, 7(2), 243-261.

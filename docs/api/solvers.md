@@ -125,19 +125,26 @@ every CI runner.
 
 ## Ergodic solver
 
-`ErgodicSolver` has no time loop. Each Newton iteration builds the Jacobian
-of the whole discrete system by forward-mode differentiation and solves it
+`ErgodicSolver` has no time loop. The upwind generator is tridiagonal, so
+the stationary density of a policy follows from detailed balance,
+$m_{i+1} / m_i = a_i / b_{i+1}$ with the rates $a$ up and $b$ down, which
+is positive and of mass one for every iterate. The density is eliminated
+this way, and each Newton iteration builds the Jacobian of the HJB
+equations in $(u, \lambda)$ by forward-mode differentiation and solves it
 densely, batched over the scenarios, with a line search on the residual.
+On the linear-quadratic game it converges at first order in $h$ to the
+Ornstein-Uhlenbeck equilibrium, as the
+[convergence figure](../formulations.md#convergence-to-the-exact-equilibrium)
+shows.
 
 | Stage | Unknowns | Equations |
 | --- | --- | --- |
 | Start | $(u, \lambda)$ | HJB equation with the coupling cost at the uniform density, by Newton's method (Howard's policy iteration) |
-| Start | $(m, \mu)$ | Stationary FP equation of that policy, one linear solve |
-| Coupled | $(u, \lambda, m, \mu)$ | Whole system, by damped Newton iterations until the residual is below `tol` |
+| Coupled | $(u, \lambda)$ | HJB equation with the coupling cost at the stationary density $m(u)$ of the policy, by damped Newton iterations until the residual is below `tol` |
 
 | Cost per iteration and scenario | Size |
 | --- | --- |
-| Jacobian | $(2 N_x + 2)^2$ entries, at most 8 such matrices at the peak |
+| Jacobian | $(N_x + 1)^2$ entries, at most 16 such matrices at the peak |
 | Dense solve | $O(N_x^3)$ operations |
 | Host reads | one per checkpoint, none inside an iteration |
 

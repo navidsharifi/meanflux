@@ -41,11 +41,16 @@ _POSITIVE = st.floats(0.1, 2.0)
 
 
 def _couplings(
-    kind: CouplingKind | None,
+    kind: CouplingKind | None, *, monotone: bool = False
 ) -> st.SearchStrategy[tuple[float, float] | float | None]:
-    """Return the strategy of the coupling of an instance of one kind."""
+    r"""Return the strategy of the coupling of an instance of one kind.
+
+    A monotone mean-target coupling has $\kappa \theta \le 0$, so its weight
+    $\theta$ is drawn from $[-2, 0]$ instead of $[-2, 1]$.
+    """
     if kind == "mean_target":
-        return st.tuples(st.floats(0.0, 3.0), st.floats(-2.0, 1.0))
+        weights = st.floats(-2.0, 0.0 if monotone else 1.0)
+        return st.tuples(st.floats(0.0, 3.0), weights)
     if kind == "local":
         return st.floats(0.0, 3.0)
     return st.none()
@@ -56,6 +61,8 @@ def instances(
     draw: st.DrawFn,
     like: Instance | None = None,
     hamiltonian: HamiltonianKind | None = None,
+    *,
+    monotone: bool = False,
 ) -> Instance:
     """Draw a small game.
 
@@ -63,6 +70,8 @@ def instances(
         draw: Hypothesis draw function.
         like: Instance whose batch key the drawn game takes, if given.
         hamiltonian: Kind of Hamiltonian, drawn if not given.
+        monotone: Draw only couplings that are monotone in the sense of
+            Lasry and Lions, for which the equilibrium is unique.
     """
     kinds: tuple[HamiltonianKind, ...] = ("linear_quadratic", "order_rate")
     kind = draw(st.sampled_from(kinds)) if hamiltonian is None else hamiltonian
@@ -88,7 +97,7 @@ def instances(
         volatility=draw(st.floats(0.1, 1.0)),
         initial_mean=draw(st.floats(-3.0, 6.0)),
         initial_variance=draw(st.just(0.0) | st.floats(0.05, 1.0)),
-        coupling=draw(_couplings(coupling)),
+        coupling=draw(_couplings(coupling, monotone=monotone)),
         horizon=horizon,
         steps=steps,
         size=size,

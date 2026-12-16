@@ -2030,15 +2030,14 @@
     return [Math.min(...last), Math.max(...last)];
   }
 
-  function renderSolverConvergence(container, data) {
-    const study = data.convergence;
+  /**
+   * Largest errors against a closed form on grids that halve the spacing,
+   * on logarithmic axes, with a guide of slope one. `quantities` lists the
+   * keys of `row.errors` with their labels, `describe(row)` heads the
+   * tooltip and `facts` follow the observed orders under the chart.
+   */
+  function convergenceChart(container, study, { quantities, axis, describe, facts }) {
     const rows = study.rows;
-    const quantities = [
-      ["value", "value u(0, x)"],
-      ["order_rate", "order rate q*(0, x)"],
-      ["mean", "mean of m"],
-      ["variance", "variance of m"],
-    ];
     const bar = html("div", { class: "mf-toolbar" }, container);
     const legend = html("div", { class: "mf-legend mf-legend--toggles" }, bar);
     const visible = new Set(quantities.map(([key]) => key));
@@ -2055,7 +2054,7 @@
     const guideKey = html("div", { class: "mf-legend" }, bar);
     html("span", { class: "mf-key mf-key--exact" }, guideKey, "first order, slope 1");
     const stage = html("div", { class: "mf-stage" }, container);
-    const facts = html("div", { class: "mf-facts" }, container);
+    const factsRow = html("div", { class: "mf-facts" }, container);
     const tip = tooltip(container);
     const width = Math.round(Math.max(380, Math.min(680, container.clientWidth)));
     const height = 290;
@@ -2084,8 +2083,8 @@
         const label = svg("text", { x: x(h), y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, figure);
         label.textContent = format(h, 3);
       });
-      const axis = svg("text", { x: (left + width - right) / 2, y: height - 4, class: "mf-axis-label", "text-anchor": "middle" }, figure);
-      axis.textContent = "grid spacing h, with Δt = h / 2";
+      const axisLabel = svg("text", { x: (left + width - right) / 2, y: height - 4, class: "mf-axis-label", "text-anchor": "middle" }, figure);
+      axisLabel.textContent = axis;
       svg("path", {
         d: `M${x(hLow).toFixed(1)},${y(guide(hLow)).toFixed(1)}L${x(hHigh).toFixed(1)},${y(guide(hHigh)).toFixed(1)}`,
         class: "mf-line mf-line--exact",
@@ -2112,7 +2111,7 @@
         marker.setAttribute("x1", x(row.spacing));
         marker.setAttribute("x2", x(row.spacing));
         marker.setAttribute("visibility", "visible");
-        const lines = [`${row.size} points, ${row.steps} steps, ${row.iterations} iterations`];
+        const lines = [describe(row)];
         quantities.forEach(([key, label]) => {
           if (!visible.has(key)) return;
           const order = index ? `, order ${format(study.orders[key][index - 1], 2)}` : "";
@@ -2128,15 +2127,55 @@
     }
 
     const [low, high] = finestOrders(study.orders);
-    const drift = Math.max(...rows.map((row) => row.mass_drift));
-    const smallest = Math.min(...rows.map((row) => row.min_density));
-    [
-      `observed order ${format(low, 2)} to ${format(high, 2)} on the finest grids`,
-      `mass drift at most ${drift.toExponential(1)}`,
-      smallest > 0 ? `smallest density ${smallest.toExponential(1)} > 0` : `smallest density ${smallest}`,
-      `T = ${study.horizon}, errors in x ∈ (${study.bulk[0]}, ${study.bulk[1]})`,
-    ].forEach((text) => html("span", {}, facts, text));
+    [`observed order ${format(low, 2)} to ${format(high, 2)} on the finest grids`, ...facts].forEach((text) =>
+      html("span", {}, factsRow, text),
+    );
     draw();
+  }
+
+  function renderSolverConvergence(container, data) {
+    const study = data.convergence;
+    const drift = Math.max(...study.rows.map((row) => row.mass_drift));
+    const smallest = Math.min(...study.rows.map((row) => row.min_density));
+    convergenceChart(container, study, {
+      quantities: [
+        ["value", "value u(0, x)"],
+        ["order_rate", "order rate q*(0, x)"],
+        ["mean", "mean of m"],
+        ["variance", "variance of m"],
+      ],
+      axis: "grid spacing h, with Δt = h / 2",
+      describe: (row) => `${row.size} points, ${row.steps} steps, ${row.iterations} iterations`,
+      facts: [
+        `mass drift at most ${drift.toExponential(1)}`,
+        smallest > 0 ? `smallest density ${smallest.toExponential(1)} > 0` : `smallest density ${smallest}`,
+        `T = ${study.horizon}, errors in x ∈ (${study.bulk[0]}, ${study.bulk[1]})`,
+      ],
+    });
+  }
+
+  function renderErgodicConvergence(container, data) {
+    const study = data.convergence;
+    const mean = Math.max(...study.rows.map((row) => row.mean_error));
+    const mass = Math.max(...study.rows.map((row) => row.mass_error));
+    const smallest = Math.min(...study.rows.map((row) => row.min_density));
+    convergenceChart(container, study, {
+      quantities: [
+        ["value", "value u(x)"],
+        ["order_rate", "order rate q*(x)"],
+        ["ergodic_constant", "ergodic constant λ"],
+        ["variance", "variance of m"],
+        ["density", "density m(x)"],
+      ],
+      axis: "grid spacing h",
+      describe: (row) => `${row.size} points, ${row.iterations} Newton iterations`,
+      facts: [
+        `error of the mean at most ${mean.toExponential(1)}`,
+        `error of the mass at most ${mass.toExponential(1)}`,
+        smallest > 0 ? `smallest density ${smallest.toExponential(1)} > 0` : `smallest density ${smallest}`,
+        `θ = ${study.mean_weight}, u and q* within 4 standard deviations of the mean`,
+      ],
+    });
   }
 
   /* ------------------------------------------------------------------ */
@@ -2153,6 +2192,7 @@
     coupling: renderCoupling,
     "coupling-congestion": renderCouplingCongestion,
     ergodic: renderErgodic,
+    "ergodic-convergence": renderErgodicConvergence,
     hamiltonians: renderHamiltonians,
     network: renderNetwork,
     operators: renderOperators,

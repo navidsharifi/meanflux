@@ -447,6 +447,172 @@ def linear_quadratic_equilibrium(
     )
 
 
+@dataclass(frozen=True)
+class ErgodicLinearQuadraticEquilibrium:
+    r"""Stationary equilibrium of the mean-target linear-quadratic game.
+
+    The value function is $u(x) = \tfrac12 P x^2 + s x$ up to a constant,
+    the optimal order rate is $q^*(x) = -(P x + s) / c$, and the stationary
+    density is the normal law of mean $\bar m$ and variance $\Sigma$, the
+    stationary law of an Ornstein-Uhlenbeck process. All attributes are
+    Python floats.
+    """
+
+    curvature: float
+    slope: float
+    mean: float
+    variance: float
+    ergodic_constant: float
+    ordering_cost: float
+
+    def value(self, points: torch.Tensor) -> torch.Tensor:
+        r"""Return $\tfrac12 P x^2 + s x$ at the points, in float64."""
+        x = points.to(torch.float64)
+        return 0.5 * self.curvature * x * x + self.slope * x
+
+    def order_rate(self, points: torch.Tensor) -> torch.Tensor:
+        """Return the optimal order rate at the points, in float64."""
+        x = points.to(torch.float64)
+        return -(self.curvature * x + self.slope) / self.ordering_cost
+
+    def density(self, points: torch.Tensor) -> torch.Tensor:
+        """Return the normal density at the points, in float64."""
+        centred = points.to(torch.float64) - self.mean
+        return torch.exp(-0.5 * centred * centred / self.variance) / math.sqrt(
+            2.0 * math.pi * self.variance
+        )
+
+    def errors(
+        self,
+        value: torch.Tensor,
+        density: torch.Tensor,
+        order_rate: torch.Tensor,
+        ergodic_constant: torch.Tensor | float,
+        *,
+        points: torch.Tensor,
+        spacing: float,
+        deviations: float = 4.0,
+    ) -> dict[str, float]:
+        r"""Return the largest errors of a discrete solution against this one.
+
+        The value, up to a constant, and the order rate are compared on the
+        points within `deviations` standard deviations of the mean, away
+        from the ends of the grid, where the reflecting boundary of the
+        scheme departs from the whole line. The constant is the mean of the
+        difference over those points. The density is compared at every grid
+        point, and its mean and variance by the midpoint rule.
+
+        Args:
+            value: Discrete value function, shape `(n,)`.
+            density: Discrete stationary density, shape `(n,)`.
+            order_rate: Discrete order rate, shape `(n,)`.
+            ergodic_constant: Discrete ergodic constant.
+            points: Grid points, shape `(n,)`.
+            spacing: Grid spacing $h$.
+            deviations: Half-width of the compared interval, in standard
+                deviations of the stationary law.
+
+        Returns:
+            The largest absolute errors of the value, the order rate, the
+            ergodic constant, the mean, the variance and the density, by
+            name.
+        """
+        x = points.to(torch.float64)
+        m = density.to(torch.float64)
+        inside = (x - self.mean).abs() < deviations * math.sqrt(self.variance)
+        gap = (value.to(torch.float64) - self.value(x))[inside]
+        mean = spacing * (x * m).sum()
+        variance = spacing * ((x - mean) ** 2 * m).sum()
+        return {
+            "value": float((gap - gap.mean()).abs().max()),
+            "order_rate": float(
+                (order_rate.to(torch.float64) - self.order_rate(x))[inside].abs().max()
+            ),
+            "ergodic_constant": abs(float(ergodic_constant) - self.ergodic_constant),
+            "mean": abs(float(mean) - self.mean),
+            "variance": abs(float(variance) - self.variance),
+            "density": float((m - self.density(x)).abs().max()),
+        }
+
+
+def ergodic_linear_quadratic_equilibrium(
+    *,
+    ordering_cost: float,
+    deviation_cost: float,
+    target: float,
+    coupling_deviation_cost: float,
+    mean_weight: float,
+    demand: float,
+    volatility: float,
+) -> ErgodicLinearQuadraticEquilibrium:
+    r"""Solve the ergodic mean-target linear-quadratic game on the whole line.
+
+    The firm controls $dX = (q - D) dt + \sigma dW$ and pays
+    $\tfrac{c}{2} q^2 + \tfrac{c_h}{2} (x - \bar x)^2
+    + \tfrac{\kappa}{2} (x - \theta \bar m)^2$ per unit of time, with the
+    mean $\bar m$ of the stationary density $m$. The ergodic HJB equation
+    $\lambda - \nu u'' + D u' + (u')^2 / (2c) = \ell(x) + f(x, m)$, with
+    $\nu = \sigma^2 / 2$, has the quadratic solution $u' = P x + s$, where
+    matching the powers of $x$ gives
+
+    $$
+    P = \sqrt{c (c_h + \kappa)} , \qquad
+    s = -c D - P \bar m .
+    $$
+
+    The optimal drift $-(P x + s) / c - D = -(P / c)(x - \bar m)$ is that of
+    an Ornstein-Uhlenbeck process, whose stationary law is normal with
+    mean $\bar m$ and variance $\Sigma = \nu c / P$. The mean must be that
+    of the density in the coupling, which gives
+
+    $$
+    \bar m = \frac{c_h \bar x}{c_h + \kappa (1 - \theta)} , \qquad
+    \lambda = \nu P + \frac{c D^2}{2} + \frac{c_h}{2} (\bar m - \bar x)^2
+        + \frac{\kappa}{2} (1 - \theta)^2 \bar m^2 ,
+    $$
+
+    the long-run average of the running cost. This is the explicit
+    solution of Bardi (2012) in one dimension. The mean does not depend on
+    the demand, which the orders offset on average. The equilibrium exists
+    and is unique when $c_h + \kappa > 0$ and $c_h + \kappa (1 - \theta)
+    \ne 0$, since the coupling reads the density through its mean only.
+
+    References:
+        M. Bardi (2012). Explicit solutions of some linear-quadratic mean
+        field games. *Networks and Heterogeneous Media*, 7(2), 243-261.
+
+    Args:
+        ordering_cost: Cost $c > 0$ of ordering.
+        deviation_cost: Cost $c_h \ge 0$ of the Hamiltonian's deviation.
+        target: Target $\bar x$ of the Hamiltonian.
+        coupling_deviation_cost: Cost $\kappa \ge 0$ of the coupling, with
+            $c_h + \kappa > 0$.
+        mean_weight: Weight $\theta$ of the mean in the coupling target,
+            with $c_h + \kappa (1 - \theta) \ne 0$.
+        demand: Demand rate $D$.
+        volatility: Volatility $\sigma$.
+
+    Returns:
+        The curvature $P$, the slope $s$, the mean, the variance and the
+        ergodic constant.
+    """
+    c, h, kappa = ordering_cost, deviation_cost, coupling_deviation_cost
+    diffusion = 0.5 * volatility * volatility
+    curvature = math.sqrt(c * (h + kappa))
+    mean = h * target / (h + kappa * (1.0 - mean_weight))
+    return ErgodicLinearQuadraticEquilibrium(
+        curvature=curvature,
+        slope=-c * demand - curvature * mean,
+        mean=mean,
+        variance=diffusion * c / curvature,
+        ergodic_constant=diffusion * curvature
+        + 0.5 * c * demand * demand
+        + 0.5 * h * (mean - target) ** 2
+        + 0.5 * kappa * (1.0 - mean_weight) ** 2 * mean * mean,
+        ordering_cost=c,
+    )
+
+
 def tridiagonal_system(
     *batch: int,
     size: int,

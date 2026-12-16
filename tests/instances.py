@@ -7,7 +7,7 @@ iteration does not solve, a herding coupling that is not monotone, an
 uncoupled control problem, a start in backlog where the kinks of the
 order-rate Hamiltonian are active, a point mass, a local coupling of the
 density at a moderate and at a large cost and at a point mass, mass at a
-reflecting end, and transport that dominates diffusion.
+reflecting end, and transport that dominates diffusion, also on a coarse grid.
 `tests/solvers/test_properties.py` replays them as explicit Hypothesis
 examples, so a regression in one of these regimes fails on every run rather
 than only when a random draw finds it. A new regime that breaks a solver is added here.
@@ -46,6 +46,14 @@ MEAN_TARGET_GAME: dict[str, Any] = {
     "initial_variance": 0.49,
 }
 """The mean-target game, in the keywords of `linear_quadratic_equilibrium`."""
+
+ERGODIC_MEAN_TARGET_GAME: dict[str, Any] = {
+    key: value
+    for key, value in MEAN_TARGET_GAME.items()
+    if key not in ("initial_mean", "initial_variance")
+}
+"""The same game without its initial law, in the keywords of
+`ergodic_linear_quadratic_equilibrium`."""
 
 LOWER = -6.0
 """Lower end of the inventory grid of every instance."""
@@ -324,6 +332,21 @@ INSTANCES = (
         volatility=0.1,
         initial_mean=2.0,
         initial_variance=0.3,
+    ),
+    # Eleven points and a volatility of 0.1, so the grid Peclet number is
+    # about 140 |b|. Newton's method on the value and the density together
+    # left the nonnegative densities here and stalled, and the stationary
+    # density by detailed balance converges in 6 iterations (D186).
+    Instance(
+        name="coarse_low_volatility",
+        hamiltonian="linear_quadratic",
+        costs=(0.5, 0.43, -1.52),
+        demand=0.0,
+        volatility=0.1,
+        initial_mean=0.0,
+        initial_variance=0.1,
+        coupling=(1.81, -1.0),
+        size=11,
     ),
 )
 """Hand-picked regimes, replayed by every property of the solvers."""
