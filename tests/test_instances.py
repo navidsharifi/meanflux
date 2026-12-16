@@ -1,5 +1,6 @@
 """Tests for `tests/instances.py`, the named games shared by the tests."""
 
+import inspect
 from dataclasses import replace
 
 import pytest
@@ -14,12 +15,17 @@ from meanflux.numerics import midpoint
 from tests.instances import (
     BATCHES,
     CONGESTION,
+    ERGODIC_MEAN_TARGET_GAME,
     INSTANCES,
     MEAN_TARGET,
     MEAN_TARGET_GAME,
     Instance,
     batch_key,
     batched_problem,
+)
+from tests.oracles import (
+    ergodic_linear_quadratic_equilibrium,
+    linear_quadratic_equilibrium,
 )
 from tests.tolerances import rounding_tolerance
 
@@ -85,6 +91,16 @@ def test_mean_target_instance_is_the_game_of_the_closed_form() -> None:
     assert float(hamiltonian.target) == MEAN_TARGET_GAME["target"]
     assert float(coupling.mean_weight) == MEAN_TARGET_GAME["mean_weight"]
     assert float(problem.demand) == MEAN_TARGET_GAME["demand"]
+
+
+def test_mean_target_games_hold_the_keywords_of_their_closed_forms() -> None:
+    finite = inspect.signature(linear_quadratic_equilibrium).parameters
+    ergodic = inspect.signature(ergodic_linear_quadratic_equilibrium).parameters
+
+    assert set(MEAN_TARGET_GAME) <= set(finite)
+    assert set(ERGODIC_MEAN_TARGET_GAME) == set(ergodic)
+    for key, value in ERGODIC_MEAN_TARGET_GAME.items():
+        assert MEAN_TARGET_GAME[key] == value
 
 
 def test_batches_group_every_pair_of_instances_with_one_key() -> None:

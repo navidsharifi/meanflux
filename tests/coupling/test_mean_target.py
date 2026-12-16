@@ -3,9 +3,11 @@
 The cell averages are compared with numerical quadrature of the formula at
 a mean computed in exact rational arithmetic. The closed-form equilibrium
 of the mean-target linear-quadratic game in `tests/oracles.py` is checked
-against its long-horizon limit and its own equations, and then against
-the implicit steps of `meanflux.numerics`, which converge to it at first
-order along its densities.
+against its own equations and against its long-horizon limit, the
+stationary equilibrium of the same game, which in turn is checked against
+the ergodic equations. The finite-horizon form is then compared with the
+implicit steps of `meanflux.numerics`, which converge to it at first order
+along its densities.
 """
 
 import itertools
@@ -26,10 +28,12 @@ from meanflux import (
 )
 from meanflux.numerics import fokker_planck_step, hjb_step, midpoint
 from tests.fixture_types import HostSyncCounter, OperationCounter
-from tests.instances import MEAN_TARGET_GAME
+from tests.instances import ERGODIC_MEAN_TARGET_GAME, MEAN_TARGET_GAME
 from tests.oracles import (
+    ErgodicLinearQuadraticEquilibrium,
     LinearQuadraticEquilibrium,
     cell_average,
+    ergodic_linear_quadratic_equilibrium,
     linear_quadratic_equilibrium,
 )
 from tests.tolerances import rounding_tolerance
@@ -265,22 +269,102 @@ def test_equilibrium_meets_its_terminal_and_initial_conditions() -> None:
     assert solution.variance[0].item() == GAME["initial_variance"]
 
 
+def stationary(**changes: float) -> ErgodicLinearQuadraticEquilibrium:
+    return ergodic_linear_quadratic_equilibrium(
+        **{**ERGODIC_MEAN_TARGET_GAME, **changes}
+    )
+
+
 @pytest.mark.parametrize("mean_weight", [-1.0, 0.0, 0.5, 1.2])
 def test_equilibrium_follows_the_stationary_game_in_the_middle_of_a_long_horizon(
     mean_weight: float,
 ) -> None:
     solution = equilibrium(40.0, 400, mean_weight=mean_weight)
+    limit = stationary(mean_weight=mean_weight)
 
-    # Away from both ends the solution is close to the stationary game, of
-    # mean h x / (h + kappa (1 - theta)) and variance sigma^2 c / (2 beta),
-    # beta = sqrt((h + kappa) c). The gap of the mean decays like
+    # Away from both ends the solution is close to the stationary game. The
+    # gap of the mean and of the slope decays like
     # exp(-sqrt((h + kappa (1 - theta)) / c) t), slowest for the largest
-    # theta, 1e-7 at t = 20 here.
-    h, kappa, c = GAME["deviation_cost"], GAME["coupling_deviation_cost"], 1.0
-    mean = h * GAME["target"] / (h + kappa * (1.0 - mean_weight))
-    variance = GAME["volatility"] ** 2 * c / (2.0 * math.sqrt((h + kappa) * c))
-    assert solution.mean[200].item() == pytest.approx(mean, abs=1e-5)
-    assert solution.variance[200].item() == pytest.approx(variance, abs=1e-12)
+    # theta, 1e-7 at t = 20 here. The offset grows by the ergodic constant
+    # per unit of time to go, and is linear in time in the middle.
+    middle, step = 200, 40.0 / 400
+    rate = (solution.offset[middle - 1] - solution.offset[middle + 1]) / (2 * step)
+    assert solution.curvature[middle].item() == pytest.approx(
+        limit.curvature, abs=1e-12
+    )
+    assert solution.slope[middle].item() == pytest.approx(limit.slope, abs=1e-5)
+    assert solution.mean[middle].item() == pytest.approx(limit.mean, abs=1e-5)
+    assert solution.variance[middle].item() == pytest.approx(limit.variance, abs=1e-12)
+    assert rate.item() == pytest.approx(limit.ergodic_constant, abs=1e-5)
+
+
+@pytest.mark.parametrize("mean_weight", [-1.0, 0.0, 0.5, 1.2])
+def test_stationary_equilibrium_solves_the_ergodic_equations(
+    mean_weight: float,
+) -> None:
+    solution = stationary(mean_weight=mean_weight)
+    c, demand = GAME["ordering_cost"], GAME["demand"]
+    diffusion = 0.5 * GAME["volatility"] ** 2
+    # The mean of the coupling is the first moment of the density, by
+    # quadrature on a grid that holds all of its mass.
+    wide = Grid(lower=-12.0, upper=14.0, size=5201).points(dtype=torch.float64)
+    mean = midpoint(wide * solution.density(wide), spacing=26.0 / 5200)
+    x = torch.linspace(-3.0, 5.0, 81, dtype=torch.float64)
+    derivative = torch.func.grad(solution.value)
+    gradient = torch.func.vmap(derivative)(x)
+    curvature = torch.func.vmap(torch.func.grad(derivative))(x)
+    density = solution.density(x)
+    density_slope = torch.func.vmap(torch.func.grad(solution.density))(x)
+    cost = (
+        0.5 * GAME["deviation_cost"] * (x - GAME["target"]) ** 2
+        + 0.5 * GAME["coupling_deviation_cost"] * (x - mean_weight * mean) ** 2
+    )
+
+    hjb = (
+        solution.ergodic_constant
+        - diffusion * curvature
+        + demand * gradient
+        + gradient * gradient / (2.0 * c)
+        - cost
+    )
+    # The probability flux nu m' - (q* - D) m of the stationary FP equation
+    # vanishes everywhere, not only its derivative.
+    flux = diffusion * density_slope - (solution.order_rate(x) - demand) * density
+
+    assert float(hjb.abs().max()) <= 1e-12
+    assert float(flux.abs().max()) <= 1e-14
+    torch.testing.assert_close(
+        solution.order_rate(x), -gradient / c, rtol=0.0, atol=1e-14
+    )
+    assert float(mean) == pytest.approx(solution.mean, abs=1e-13)
+
+
+def test_ergodic_constant_is_the_long_run_average_of_the_running_cost() -> None:
+    solution = stationary()
+    grid = Grid(lower=-12.0, upper=14.0, size=5201)
+    x = grid.points(dtype=torch.float64)
+    density = solution.density(x)
+    mean = GAME["mean_weight"] * solution.mean
+    cost = (
+        0.5 * GAME["ordering_cost"] * solution.order_rate(x) ** 2
+        + 0.5 * GAME["deviation_cost"] * (x - GAME["target"]) ** 2
+        + 0.5 * GAME["coupling_deviation_cost"] * (x - mean) ** 2
+    )
+
+    average = midpoint(cost * density, spacing=grid.spacing)
+
+    assert float(average) == pytest.approx(solution.ergodic_constant, abs=1e-12)
+
+
+@pytest.mark.parametrize("demand", [0.0, 0.5, 3.0])
+def test_stationary_mean_does_not_depend_on_the_demand(demand: float) -> None:
+    solution, reference = stationary(demand=demand), stationary(demand=0.0)
+
+    assert solution.mean == pytest.approx(reference.mean, abs=1e-15)
+    assert solution.variance == pytest.approx(reference.variance, abs=1e-15)
+    # The orders at the mean meet the demand, so the mean does not drift.
+    rate = solution.order_rate(torch.tensor(solution.mean, dtype=torch.float64))
+    assert float(rate) == pytest.approx(demand, abs=1e-14)
 
 
 def test_equilibrium_solves_its_equations_to_second_order() -> None:

@@ -46,7 +46,14 @@ from tests.instances import MEAN_TARGET, MEAN_TARGET_GAME, batched_problem
 from tests.oracles import linear_quadratic_equilibrium
 from tools.operations import MemoryRecorder, OperationRecorder
 
-__all__ = ["chunks", "column", "convergence", "figure", "launches"]
+__all__ = [
+    "chunks",
+    "column",
+    "convergence",
+    "figure",
+    "launches",
+    "observed_orders",
+]
 
 _MEAN_WEIGHTS = (-2.0, -1.0, 0.0, 0.5, 1.0)
 _GAME = replace(MEAN_TARGET, horizon=2.0, steps=10, size=57)
@@ -260,17 +267,18 @@ def _refinement(size: int, steps: int) -> dict[str, Any]:
     }
 
 
-def convergence() -> dict[str, Any]:
-    r"""Measure the errors against the closed form under grid refinement.
+def observed_orders(rows: list[dict[str, Any]]) -> dict[str, list[float]]:
+    r"""Return the observed orders of convergence between successive grids.
+
+    Args:
+        rows: One record per grid, from the coarsest to the finest, each
+            with its `spacing` and its `errors` by quantity.
 
     Returns:
-        The horizon, the interval of the grid and the bulk where the value
-        and the order rate are compared, one row per grid, and per quantity
-        the observed orders $\log(e_k / e_{k+1}) / \log(h_k / h_{k+1})$
-        between successive grids.
+        Per quantity the orders $\log(e_k / e_{k+1}) / \log(h_k / h_{k+1})$,
+        rounded to two decimals.
     """
-    rows = [_refinement(size, steps) for size, steps in _REFINEMENTS]
-    orders = {
+    return {
         name: [
             round(
                 math.log(coarse["errors"][name] / fine["errors"][name])
@@ -281,6 +289,18 @@ def convergence() -> dict[str, Any]:
         ]
         for name in rows[0]["errors"]
     }
+
+
+def convergence() -> dict[str, Any]:
+    r"""Measure the errors against the closed form under grid refinement.
+
+    Returns:
+        The horizon, the interval of the grid and the bulk where the value
+        and the order rate are compared, one row per grid, and per quantity
+        the observed orders $\log(e_k / e_{k+1}) / \log(h_k / h_{k+1})$
+        between successive grids.
+    """
+    rows = [_refinement(size, steps) for size, steps in _REFINEMENTS]
     grid = MEAN_TARGET.grid
     return {
         "horizon": MEAN_TARGET.horizon,
@@ -288,7 +308,7 @@ def convergence() -> dict[str, Any]:
         "upper": grid.upper,
         "bulk": list(_BULK),
         "rows": rows,
-        "orders": orders,
+        "orders": observed_orders(rows),
     }
 
 

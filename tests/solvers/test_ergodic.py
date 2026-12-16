@@ -3,7 +3,9 @@
 The reference is the discrete ergodic system, assembled here with dense
 matrices from the operators of `meanflux.numerics`, together with the
 invariants of the stationary density: mass one, a nonnegative sign and a
-relative value of mean zero.
+relative value of mean zero. On the mean-target linear-quadratic game the
+solution converges at first order to the closed form of `tests/oracles.py`,
+whose stationary density is that of an Ornstein-Uhlenbeck process.
 """
 
 from dataclasses import replace
@@ -27,16 +29,24 @@ from meanflux import (
 )
 from meanflux.numerics import midpoint, one_sided_differences, upwind_generator
 from tests.fixture_types import HostSyncCounter, OperationCounter
-from tests.instances import CONGESTION, INSTANCES, Instance
+from tests.instances import (
+    CONGESTION,
+    ERGODIC_MEAN_TARGET_GAME,
+    INSTANCES,
+    MEAN_TARGET,
+    Instance,
+)
+from tests.oracles import ergodic_linear_quadratic_equilibrium
 from tests.strategies import EXAMPLES, instances
 from tests.tolerances import rounding_tolerance
 
-# Tensor operations of one Newton iteration of each stage on the uncoupled
-# game of `uncoupled_problem`, pinned (see
-# `test_operation_count_per_iteration_is_fixed`). The forward-mode derivatives
-# of PyTorch 2.2, the declared floor, create eight more zero tensors per
-# iteration than those of PyTorch 2.15, where the count was measured.
-OPERATIONS_PER_ITERATION = 655 if torch.__version__.startswith("2.2.") else 647
+# ATen operations of one Newton iteration of each stage on the uncoupled game
+# of `uncoupled_problem`, pinned (see
+# `test_operation_count_per_iteration_is_fixed`), measured on PyTorch 2.2, 2.15
+# and 2.16 alike. Through PyTorch 2.15 the forward-mode derivative of the
+# Jacobian also dispatches 52 `prims::mul` and `prims::add` operations, which
+# PyTorch 2.16 does not, so the pin leaves the `prims` namespace out.
+OPERATIONS_PER_ITERATION = 486
 
 # Newton iterations of the HJB stage on the uncoupled game, with the
 # coupled stage converged at its start.
@@ -47,6 +57,10 @@ UNROLLED: dict[str, Any] = {"max_iter": 2, "tol": 1e-300, "check_interval": 5}
 
 # Largest equation of the solutions of the tests, solved to 1e-11.
 SOLVED = 1e-9
+
+# Weights of the mean in the coupling of the closed-form tests: monotone,
+# the reference game, and herding.
+MEAN_WEIGHTS = (-1.0, 0.5, 1.0)
 
 
 def congestion_problem(
@@ -139,15 +153,98 @@ def test_solution_solves_the_discrete_system(instance: Instance) -> None:
     assert_stationary_density(problem, result, torch.float64)
 
 
-@settings(max_examples=EXAMPLES)
-@given(instance=instances())
-def test_random_games_reach_a_stationary_density(instance: Instance) -> None:
-    problem = instance.ergodic_problem()
+def closed_form_errors(size: int) -> list[dict[str, float]]:
+    """Solve the mean-target game for every weight at once, return the errors."""
+    game = replace(MEAN_TARGET, size=size)
+    base = game.ergodic_problem()
+    weights = torch.tensor(MEAN_WEIGHTS, dtype=torch.float64).unsqueeze(-1)
+    problem = ErgodicProblem(
+        hamiltonian=base.hamiltonian,
+        grid=base.grid,
+        demand=base.demand,
+        volatility=base.volatility,
+        coupling_cost=MeanTargetCouplingCost(
+            ERGODIC_MEAN_TARGET_GAME["coupling_deviation_cost"],
+            weights,
+            dtype=torch.float64,
+        ),
+    )
 
     result = ErgodicSolver(tol=1e-11).solve(problem)
 
+    assert bool(result.status.converged.all())
+    points = game.grid.points(dtype=torch.float64)
+    return [
+        ergodic_linear_quadratic_equilibrium(
+            **{**ERGODIC_MEAN_TARGET_GAME, "mean_weight": weight}
+        ).errors(
+            result.value[index, 0],
+            result.density[index, 0],
+            result.order_rate[index, 0],
+            result.ergodic_constant[index, 0],
+            points=points,
+            spacing=game.grid.spacing,
+        )
+        for index, weight in enumerate(MEAN_WEIGHTS)
+    ]
+
+
+def test_solution_converges_to_the_ornstein_uhlenbeck_equilibrium_at_first_order() -> (
+    None
+):
+    coarse, fine = closed_form_errors(101), closed_form_errors(201)
+
+    for before, after in zip(coarse, fine, strict=True):
+        assert after["density"] < 0.04
+        assert after["ergodic_constant"] < 0.03
+        for name in ("value", "order_rate", "ergodic_constant", "variance", "density"):
+            assert 1.7 < before[name] / after[name] < 2.3
+        # The mean converges faster than first order, about fourth order at
+        # theta = -1, and to rounding at theta = 1/2, where the grid is
+        # symmetric about the mean.
+        assert before["mean"] < 1e-3
+        assert after["mean"] < 1e-4
+
+
+# The couplings drawn are monotone, where the equilibrium is unique. On a
+# herding coupling Newton's method can stop at a local minimum of the
+# residual (D186), so herding is tested on the named games. The default
+# tolerance stays above the rounding floor of the residual, at most 4e-10
+# in 2000 draws.
+@settings(max_examples=EXAMPLES)
+@given(instance=instances(monotone=True))
+def test_random_monotone_games_reach_a_stationary_density(instance: Instance) -> None:
+    problem = instance.ergodic_problem()
+
+    result = ErgodicSolver().solve(problem)
+
     assert bool(result.status.converged)
     assert_stationary_density(problem, result, torch.float64)
+
+
+# A drawn herding game where Newton's method stops at a local minimum of the
+# residual (D186). The coupling is not monotone, and the best response to a
+# frozen mean has a kink where it comes closest to the mean, short of it.
+# Strict, so a solver that converges on it fails here, and the game then
+# joins the named ones.
+HERDING_WITHOUT_DEMAND = Instance(
+    name="herding_without_demand",
+    hamiltonian="order_rate",
+    costs=(1.0, 1.0, 1.0),
+    demand=0.0,
+    volatility=1.0,
+    initial_mean=0.0,
+    initial_variance=0.0,
+    coupling=(1.0, 1.0),
+    size=11,
+)
+
+
+@pytest.mark.xfail(strict=True, reason="Newton's method stalls on herding (D186)")
+def test_a_herding_game_without_demand_reaches_a_stationary_density() -> None:
+    result = ErgodicSolver(tol=1e-9).solve(HERDING_WITHOUT_DEMAND.ergodic_problem())
+
+    assert bool(result.status.converged)
 
 
 @pytest.mark.parametrize(
@@ -420,10 +517,10 @@ def test_solve_has_no_synchronising_operator_on_a_gpu() -> None:
 
 @pytest.mark.gpu
 @pytest.mark.parametrize(("size", "scenarios"), [(81, 16), (201, 16)])
-def test_peak_memory_of_a_solve_stays_within_eight_jacobians(
+def test_peak_memory_of_a_solve_stays_within_sixteen_jacobians(
     size: int, scenarios: int
 ) -> None:
-    # Measured 7.2 and 7.1 Jacobians of (2 Nx + 2)^2 entries per scenario,
+    # Measured 15.1 and 15.2 Jacobians of (Nx + 1)^2 entries per scenario,
     # most of them the Jacobian-vector products of the equations.
     options: dict[str, Any] = {"dtype": torch.float64, "device": "cuda"}
     costs = torch.linspace(0.5, 4.0, scenarios, **options)
@@ -441,8 +538,8 @@ def test_peak_memory_of_a_solve_stays_within_eight_jacobians(
     ErgodicSolver(max_iter=1, tol=1e-300, check_interval=2).solve(problem)
     torch.cuda.synchronize()
 
-    jacobian = 8 * scenarios * (2 * size + 2) ** 2
-    assert torch.cuda.max_memory_allocated() - before <= 8 * jacobian
+    jacobian = 8 * scenarios * (size + 1) ** 2
+    assert torch.cuda.max_memory_allocated() - before <= 16 * jacobian
 
 
 def test_operation_count_per_iteration_is_fixed(
@@ -455,7 +552,7 @@ def test_operation_count_per_iteration_is_fixed(
             ErgodicSolver(max_iter=max_iter, tol=1e-300, check_interval=5).solve(
                 problem
             )
-        counts.append(len(operations))
+        counts.append(sum(name.startswith("aten::") for name in operations))
 
     # One more iteration of the HJB stage and of the coupled stage: a
     # Jacobian, a dense solve, the line search and the freezing each. Shapes
