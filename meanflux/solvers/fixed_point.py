@@ -110,7 +110,7 @@ from typing import Literal
 import torch
 from torch import nn
 
-from meanflux.core._transforms import transform_active
+from meanflux.core._cuda_graphs import capturable, capture_block
 from meanflux.core._validation import positive_float, validate_count
 from meanflux.core.convergence import ConvergenceStatus
 from meanflux.core.finite_horizon import FiniteHorizonProblem, FiniteHorizonResult
@@ -361,8 +361,21 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
         for start in range(0, self.max_iter, self.check_interval):
             count = min(self.check_interval, self.max_iter - start)
             full = count == self.check_interval
-            if graph is None and full and start > 0 and self._captures(*state[:2]):
-                graph = self._capture(scheme, iteration, state, status)
+            if (
+                graph is None
+                and full
+                and start > 0
+                and self.cuda_graph
+                and capturable(*state[:2])
+            ):
+                graph = capture_block(
+                    iteration,
+                    lambda *state: scheme.residual(*state[:2]),
+                    state,
+                    status,
+                    count=self.check_interval,
+                    tol=self.tol,
+                )
             if graph is not None and full:
                 graph.replay()
             else:
@@ -399,52 +412,6 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
             scheme.gap(value, density),
             relaxation,
         )
-
-    def _captures(self, value: torch.Tensor, density: torch.Tensor) -> bool:
-        """Tell from metadata whether the iterations can be captured.
-
-        A graph replays kernels only, so it is not used when autograd records
-        the iterations or a `torch.func` transform wraps them.
-        """
-        return (
-            self.cuda_graph
-            and value.is_cuda
-            and not (value.requires_grad or density.requires_grad)
-            and not transform_active()
-        )
-
-    def _capture(
-        self,
-        scheme: "_Scheme",
-        iteration: _Iteration,
-        state: _State,
-        status: ConvergenceStatus,
-    ) -> torch.cuda.CUDAGraph:
-        """Capture one block of iterations that updates its state in place.
-
-        The state of the iteration and the three fields of the status are
-        each the output of an eager iteration, so no two of them share
-        memory and those iterations warmed up every kernel of the block.
-        Each captured iteration writes the next state into the state before
-        the residual, so that the old pair is not alive next to the new
-        one, and then the next status. The capture runs no work, so the
-        state is unchanged on return, and every replay advances it by one
-        block. A checkpoint follows every replay and waits for it, so the
-        graph and its memory pool are released after their last use.
-        """
-        fields = ("converged", "num_iterations", "residual")
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            for _ in range(self.check_interval):
-                next_state = iteration(*state, status)
-                for tensor, next_tensor in zip(state, next_state, strict=True):
-                    tensor.copy_(next_tensor)
-                del next_state, next_tensor
-                updated = status.update(scheme.residual(*state[:2]), tol=self.tol)
-                for name in fields:
-                    getattr(status, name).copy_(getattr(updated, name))
-                del updated
-        return graph
 
 
 @dataclass(frozen=True)

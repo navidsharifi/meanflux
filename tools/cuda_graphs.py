@@ -10,17 +10,21 @@ tunes the level rule of captured solves with this module.
 The tridiagonal solver picks fewer reduction levels when it is captured
 (`meanflux.numerics.solve_tridiagonal`), so a replay rounds differently from
 an eager call. `as_if_captured` makes the eager call take the same choices,
-which makes the two equal bit for bit.
+which makes the two equal bit for bit. `GraphSpy` counts the captures and
+the replays of a solver that captures its own graphs.
 """
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 from unittest.mock import patch
 
 import torch
 
-__all__ = ["as_if_captured", "capture"]
+if TYPE_CHECKING:
+    import pytest
+
+__all__ = ["GraphSpy", "as_if_captured", "capture"]
 
 _OutputT = TypeVar("_OutputT")
 
@@ -58,3 +62,42 @@ def as_if_captured() -> AbstractContextManager[Any]:
     is how MeanFlux asks whether it is being captured.
     """
     return patch.object(torch.cuda, "is_current_stream_capturing", return_value=True)
+
+
+class GraphSpy:
+    """Count the captures and replays of CUDA graphs, and the device syncs.
+
+    Args:
+        monkeypatch: The fixture of the test, which restores `torch.cuda`
+            when the test ends.
+
+    Attributes:
+        captures: Number of calls of `torch.cuda.CUDAGraph.capture_begin`.
+        replays: Number of calls of `torch.cuda.CUDAGraph.replay`.
+        synchronizations: Number of calls of `torch.cuda.synchronize`.
+    """
+
+    def __init__(self, monkeypatch: "pytest.MonkeyPatch") -> None:
+        """Wrap the counted calls of `torch.cuda`."""
+        self.captures = self.replays = self.synchronizations = 0
+        capture_begin = torch.cuda.CUDAGraph.capture_begin
+        replay = torch.cuda.CUDAGraph.replay
+        synchronize = torch.cuda.synchronize
+
+        def counted_capture(
+            graph: torch.cuda.CUDAGraph, *args: Any, **kwargs: Any
+        ) -> Any:
+            self.captures += 1
+            return capture_begin(graph, *args, **kwargs)
+
+        def counted_replay(graph: torch.cuda.CUDAGraph) -> Any:
+            self.replays += 1
+            return replay(graph)
+
+        def counted_synchronize(*args: Any, **kwargs: Any) -> Any:
+            self.synchronizations += 1
+            return synchronize(*args, **kwargs)
+
+        monkeypatch.setattr(torch.cuda.CUDAGraph, "capture_begin", counted_capture)
+        monkeypatch.setattr(torch.cuda.CUDAGraph, "replay", counted_replay)
+        monkeypatch.setattr(torch.cuda, "synchronize", counted_synchronize)

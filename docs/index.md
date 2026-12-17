@@ -136,8 +136,8 @@ Every figure on this site is drawn in the browser from data that
     that stops on its tolerance replays the iterations between two host
     reads from one graph. `ErgodicSolver` solves the stationary
     game by Newton's method on the value, the stationary density and the
-    ergodic constant. Both stop on the residual of the discrete system and
-    freeze each scenario once it converges.
+    ergodic constant, and takes the same option. Both stop on the residual
+    of the discrete system and freeze each scenario once it converges.
 
     [:octicons-arrow-right-24: `meanflux.solvers`](api/solvers.md)
 

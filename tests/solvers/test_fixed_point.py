@@ -35,7 +35,7 @@ from tests.instances import (
 from tests.oracles import linear_quadratic_equilibrium
 from tests.strategies import EXAMPLES, instances, replay
 from tests.tolerances import rounding_tolerance
-from tools.cuda_graphs import as_if_captured, capture
+from tools.cuda_graphs import GraphSpy, as_if_captured, capture
 from tools.operations import MemoryRecorder
 
 GAME = MEAN_TARGET_GAME
@@ -727,35 +727,6 @@ def assert_equal_results(found: Any, expected: Any) -> None:
         assert torch.equal(getattr(found, name), getattr(expected, name))
     for name in ("converged", "num_iterations", "residual"):
         assert torch.equal(getattr(found.status, name), getattr(expected.status, name))
-
-
-class GraphSpy:
-    """Count the captures and replays of CUDA graphs, and the device syncs."""
-
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Wrap the counted calls of `torch.cuda`."""
-        self.captures = self.replays = self.synchronizations = 0
-        capture_begin = torch.cuda.CUDAGraph.capture_begin
-        replay = torch.cuda.CUDAGraph.replay
-        synchronize = torch.cuda.synchronize
-
-        def counted_capture(
-            graph: torch.cuda.CUDAGraph, *args: Any, **kwargs: Any
-        ) -> Any:
-            self.captures += 1
-            return capture_begin(graph, *args, **kwargs)
-
-        def counted_replay(graph: torch.cuda.CUDAGraph) -> Any:
-            self.replays += 1
-            return replay(graph)
-
-        def counted_synchronize(*args: Any, **kwargs: Any) -> Any:
-            self.synchronizations += 1
-            return synchronize(*args, **kwargs)
-
-        monkeypatch.setattr(torch.cuda.CUDAGraph, "capture_begin", counted_capture)
-        monkeypatch.setattr(torch.cuda.CUDAGraph, "replay", counted_replay)
-        monkeypatch.setattr(torch.cuda, "synchronize", counted_synchronize)
 
 
 def scenarios_problem(device: str = "cpu") -> FiniteHorizonProblem:

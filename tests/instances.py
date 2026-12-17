@@ -298,6 +298,21 @@ $a = 5.72$. The residual has a local minimum there, and policy iteration
 passes it (D194).
 """
 
+UPPER_END = Instance(
+    name="upper_end",
+    hamiltonian="linear_quadratic",
+    costs=(1.0, 0.2, 7.5),
+    demand=0.0,
+    volatility=0.4,
+    initial_mean=7.0,
+    initial_variance=0.1,
+    coupling=(1.0, 0.5),
+)
+"""A game whose mass stays at the reflecting upper end of the grid.
+
+There is no demand, and the target of the firms is near the upper end.
+"""
+
 INSTANCES = (
     MEAN_TARGET,
     # kappa * theta = -4: monotone, but the plain fixed-point iteration
@@ -324,18 +339,7 @@ INSTANCES = (
         initial_variance=0.25,
     ),
     replace(MEAN_TARGET, name="point_mass", initial_variance=0.0),
-    # Without demand and with a target near the upper end, the mass stays
-    # at the reflecting end of the grid.
-    Instance(
-        name="upper_end",
-        hamiltonian="linear_quadratic",
-        costs=(1.0, 0.2, 7.5),
-        demand=0.0,
-        volatility=0.4,
-        initial_mean=7.0,
-        initial_variance=0.1,
-        coupling=(1.0, 0.5),
-    ),
+    UPPER_END,
     # The model of the proposal with a local coupling of the density,
     # strictly monotone, which spreads the firms over inventory levels.
     CONGESTION,

@@ -59,12 +59,47 @@ the largest absolute value of the equations of each stage and freezes
 converged scenarios with `meanflux.core.ConvergenceStatus`, so a batched
 solve returns what each scenario returns alone.
 
-The Jacobian has $(N_x + 1)^2$ entries per scenario. Building it holds
-about 15 such matrices at its peak, which for 201 grid points is about
-5 MB per scenario in float64. The dense solve costs
-$O(N_x^3)$ operations per scenario and iteration, which suits grids of a
-few hundred points. Gradients flow through every step of the unrolled
-iteration.
+For a given density $m$ the Jacobian of the HJB equations and the
+normalisation needs no differentiation. It is the bordered matrix
+
+$$
+\partial_z R(z; m) =
+\begin{pmatrix} -A_u & 1 \\ h \, 1^\top & 0 \end{pmatrix} ,
+$$
+
+since the derivatives of the numerical Hamiltonian are the upwind drifts.
+The rows of $A_u$ sum to zero, so a step $\delta u$ is fixed up to a
+constant, and it is found with $\delta u_k = 0$ at one point $k$. Without
+row and column $k$ the matrix $-A_u$ is nonsingular and tridiagonal, and
+two solves with `meanflux.numerics.solve_tridiagonal`, for the equations
+and for the vector of ones, give $\delta u$ as a function of
+$\delta \lambda$. Equation $k$ then gives $\delta \lambda$, and the
+normalisation gives the constant. The inverse of the reduced matrix holds
+the expected times before the controlled chain first reaches point $k$
+(Norris, 1997, Section 3.3), which grow exponentially with the distance
+when the drift points away from $k$. The point is therefore the mode of
+the stationary density of the policy. The HJB stage of the start and the
+policy iteration below take their steps this way, at a cost linear in
+$N_x$ and without a matrix.
+
+The Jacobian of the coupled equations has $(N_x + 1)^2$ entries per
+scenario, since the coupling cost of a point depends on the value at every
+point through $m(u)$. Building it holds about 15 such matrices at its
+peak, which for 201 grid points is about 5 MB per scenario in float64. The
+dense solve costs $O(N_x^3)$ operations per scenario and iteration, which
+suits grids of a few hundred points. Gradients flow through every step of
+the unrolled iteration.
+
+On a GPU a solve on a few hundred points is bound by kernel launches.
+Between two host reads of the flags an iteration of any stage has no Python
+branch on tensor values, the dense solve and the line search included, so
+with `cuda_graph` the solver captures one block of `check_interval`
+iterations of each stage as a CUDA graph and replays it, one launch per
+block, as `meanflux.FixedPointSolver` does. The graph reads and writes the
+unknowns, their equations and the status in place. A capture costs about as
+much host time as the eager block it stands for, so a stage gains from its
+third block on. Under capture the tridiagonal solver picks its own number of
+reduction levels, so the result differs from the eager one by rounding only.
 
 Newton's method converges from this start on the monotone couplings of the
 test suite. A herding coupling is not monotone, and there the merit
@@ -114,6 +149,7 @@ from functools import partial
 import torch
 import torch.nn.functional as F
 
+from meanflux.core._cuda_graphs import capturable, capture_block
 from meanflux.core._transforms import vmap_active
 from meanflux.core._validation import positive_float, validate_count
 from meanflux.core.convergence import ConvergenceStatus
@@ -121,6 +157,7 @@ from meanflux.core.ergodic import ErgodicProblem, ErgodicResult
 from meanflux.core.precision import working_dtype
 from meanflux.core.solver_base import Solver
 from meanflux.numerics.operators import one_sided_differences, upwind_generator
+from meanflux.numerics.tridiagonal import solve_tridiagonal
 
 __all__ = ["ErgodicSolver"]
 
@@ -130,6 +167,8 @@ _STEP_LENGTHS = 10
 _ARMIJO = 1e-4
 
 _Residual = Callable[[torch.Tensor], torch.Tensor]
+# A direction maps the unknowns and their equations to a Newton direction.
+_Direction = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 # A step maps the unknowns and their equations to the next ones.
 _Step = Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
 
@@ -140,10 +179,11 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
     The algorithm of the module description, in three stages: the HJB
     stage of the start, Newton's method on the coupled equations, and
     policy iteration for the scenarios that Newton's method leaves
-    unsolved. The solver holds Python options only. One iteration of any
-    stage builds and factorises a dense Jacobian per scenario, so by
-    default the solver reads the convergence flags on the host after every
-    iteration, one synchronisation each.
+    unsolved. The solver holds Python options only. One iteration of
+    Newton's method on the coupled equations builds and factorises a dense
+    Jacobian per scenario, and the other two stages solve a bordered
+    tridiagonal system. By default the solver reads the convergence flags
+    on the host after every iteration, one synchronisation each.
 
     The policy iteration is skipped when a host read has shown that
     Newton's method solved every scenario. Without such a read, inside
@@ -161,9 +201,20 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
         tol: Positive tolerance on the residual of the discrete system.
         check_interval: Number of iterations between two host reads of the
             convergence flags, at least 1. The result does not depend on it.
+        cuda_graph: Whether each stage captures the `check_interval`
+            iterations between two checkpoints once as a CUDA graph and
+            replays it for every later full block. The first block of a
+            stage runs eagerly, as the warm-up that PyTorch asks for before
+            a capture, and so does a last block shorter than
+            `check_interval`. The graph is used on a CUDA device only, and
+            not when autograd records the solve or a `torch.func` transform
+            wraps it. The solver then runs eagerly, so the option never
+            changes what a solve can do. The result equals the eager one up
+            to rounding (see the module description).
 
     Raises:
-        TypeError: If an option is not a Python number of the right kind.
+        TypeError: If an option is not a Python number or bool of the right
+            kind.
         ValueError: If an option is out of range.
 
     Example:
@@ -189,21 +240,31 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
     """
 
     def __init__(
-        self, *, max_iter: int = 100, tol: float = 1e-8, check_interval: int = 1
+        self,
+        *,
+        max_iter: int = 100,
+        tol: float = 1e-8,
+        check_interval: int = 1,
+        cuda_graph: bool = False,
     ) -> None:
         """Check and store the options."""
         super().__init__()
         validate_count(max_iter, "max_iter", minimum=1)
         validate_count(check_interval, "check_interval", minimum=1)
+        if not isinstance(cuda_graph, bool):
+            raise TypeError(
+                f"Expected cuda_graph to be a bool, got {type(cuda_graph).__name__}."
+            )
         self.max_iter = max_iter
         self.tol = positive_float(tol, "tol")
         self.check_interval = check_interval
+        self.cuda_graph = cuda_graph
 
     def extra_repr(self) -> str:
         """Show the options."""
         return (
             f"max_iter={self.max_iter}, tol={self.tol}, "
-            f"check_interval={self.check_interval}"
+            f"check_interval={self.check_interval}, cuda_graph={self.cuda_graph}"
         )
 
     def forward(self, problem: ErgodicProblem) -> ErgodicResult:
@@ -229,9 +290,13 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
         system = _System.of(problem)
         uniform = system.uniform_density()
         start, _, _ = self._newton(
-            lambda unknowns: system.hjb(unknowns, uniform), system.zero_value()
+            lambda unknowns: system.hjb(unknowns, uniform),
+            system.hjb_direction,
+            system.zero_value(),
         )
-        unknowns, status, solved = self._newton(system.equations, start)
+        unknowns, status, solved = self._newton(
+            system.equations, partial(_direction, system.equations), start
+        )
         if not solved:
             unknowns, status = self._policy_iteration(system, start, unknowns, status)
         size = problem.grid.size
@@ -246,11 +311,11 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
         )
 
     def _newton(
-        self, residual: _Residual, unknowns: torch.Tensor
+        self, residual: _Residual, direction: _Direction, unknowns: torch.Tensor
     ) -> tuple[torch.Tensor, ConvergenceStatus, bool]:
         """Run damped Newton iterations on `residual` from `unknowns`."""
         return self._iterate(
-            partial(_damped_step, residual), unknowns, residual(unknowns)
+            partial(_damped_step, residual, direction), unknowns, residual(unknowns)
         )
 
     def _policy_iteration(
@@ -294,18 +359,45 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
     ) -> tuple[torch.Tensor, ConvergenceStatus, bool]:
         """Iterate `step` from `unknowns`, where the equations are `equations`.
 
+        The iterations run in blocks of `check_interval`, each followed by a
+        checkpoint. With `cuda_graph`, the second full block is captured and
+        every later full block is a replay of that graph.
+
         Returns:
             The last iterate, its status, and whether a host read has shown
             that every scenario converged.
         """
         status = ConvergenceStatus.start(_size(equations), tol=self.tol)
+        advance = partial(_advance, step)
         solved = False
-        for iteration in range(self.max_iter):
-            next_unknowns, next_equations = step(unknowns, equations)
-            unknowns = status.freeze(unknowns, next_unknowns)
-            equations = status.freeze(equations, next_equations)
-            status = status.update(_size(equations), tol=self.tol)
-            solved = status.should_stop(iteration, check_interval=self.check_interval)
+        graph: torch.cuda.CUDAGraph | None = None
+        for start in range(0, self.max_iter, self.check_interval):
+            count = min(self.check_interval, self.max_iter - start)
+            full = count == self.check_interval
+            if (
+                graph is None
+                and full
+                and start > 0
+                and self.cuda_graph
+                and capturable(unknowns)
+            ):
+                graph = capture_block(
+                    advance,
+                    _residual,
+                    (unknowns, equations),
+                    status,
+                    count=self.check_interval,
+                    tol=self.tol,
+                )
+            if graph is not None and full:
+                graph.replay()
+            else:
+                for _ in range(count):
+                    unknowns, equations = advance(unknowns, equations, status)
+                    status = status.update(_residual(unknowns, equations), tol=self.tol)
+            solved = status.should_stop(
+                start + count - 1, check_interval=self.check_interval
+            )
             if solved:
                 break
         return unknowns, status, solved
@@ -376,6 +468,57 @@ class _System:
         )
         return rate
 
+    def hjb_direction(
+        self, unknowns: torch.Tensor, equations: torch.Tensor
+    ) -> torch.Tensor:
+        r"""Return the Newton direction of the HJB equations for a given density.
+
+        The bordered tridiagonal solve of the module description. The
+        direction does not depend on the density that the coupling cost
+        reads, which enters through `equations` only.
+
+        Args:
+            unknowns: $(u, \lambda)$, shape `(*batch, 1, Nx + 1)`.
+            equations: The HJB equations and the normalisation at
+                `unknowns`, of the same shape.
+
+        Returns:
+            The direction $-J^{-1} R$, of the same shape.
+        """
+        grid = self.problem.grid
+        forward, backward = one_sided_differences(
+            unknowns[..., :-1], spacing=grid.spacing
+        )
+        upward, downward = self.problem.hamiltonian.upwind_drifts(
+            forward, backward, self.demand
+        )
+        lower, diagonal, upper = upwind_generator(
+            upward, downward, self.diffusion, spacing=grid.spacing
+        )
+        mode = _log_density(lower, upper).argmax(dim=-1, keepdim=True)
+        points = torch.arange(grid.size, device=unknowns.device)
+        held = points == mode
+        hjb, normalisation = -equations[..., :-1], -equations[..., -1:]
+        solutions = solve_tridiagonal(
+            torch.where(held, 0.0, -lower),
+            torch.where(held, 1.0, -diagonal),
+            torch.where(held, 0.0, -upper),
+            torch.where(held, 0.0, torch.stack([hjb, torch.ones_like(hjb)])),
+        )
+        # Equation k reads lower_k dv_{k-1} + upper_k dv_{k+1} = dlambda - hjb_k.
+        rates = torch.where(held, lower, 0.0), torch.where(held, upper, 0.0)
+        flux = (
+            rates[0] * F.pad(solutions[..., :-1], (1, 0))
+            + rates[1] * F.pad(solutions[..., 1:], (0, 1))
+        ).sum(dim=-1, keepdim=True)
+        at_mode = torch.where(held, hjb, 0.0).sum(dim=-1, keepdim=True)
+        constant = (at_mode + flux[0]) / (1.0 + flux[1])
+        relative = solutions[0] - constant * solutions[1]
+        shift = normalisation / (grid.spacing * grid.size) - relative.mean(
+            dim=-1, keepdim=True
+        )
+        return torch.cat([relative + shift, constant], dim=-1)
+
     def _hjb(
         self, unknowns: torch.Tensor, density: torch.Tensor | None
     ) -> torch.Tensor:
@@ -423,15 +566,48 @@ class _System:
         lower, _, upper = upwind_generator(
             upward, downward, self.diffusion, spacing=spacing
         )
-        ratios = torch.log(upper[..., :-1]) - torch.log(lower[..., 1:])
-        potential = F.pad(ratios.cumsum(dim=-1), (1, 0))
-        weights = torch.exp(potential - potential.amax(dim=-1, keepdim=True))
+        log_density = _log_density(lower, upper)
+        weights = torch.exp(log_density - log_density.amax(dim=-1, keepdim=True))
         return weights / (spacing * weights.sum(dim=-1, keepdim=True))
+
+
+def _log_density(lower: torch.Tensor, upper: torch.Tensor) -> torch.Tensor:
+    r"""Return the logarithm of the stationary density, up to a constant shift.
+
+    Detailed balance gives $m_{j+1} / m_j = a_j / b_{j+1}$, with the rates
+    $a$ on the super-diagonal and $b$ on the sub-diagonal of the generator.
+    The logarithms of the ratios are summed from the lower end.
+    """
+    ratios = torch.log(upper[..., :-1]) - torch.log(lower[..., 1:])
+    return F.pad(ratios.cumsum(dim=-1), (1, 0))
 
 
 def _size(equations: torch.Tensor) -> torch.Tensor:
     """Return the largest absolute equation per scenario."""
     return equations.abs().amax(dim=(-2, -1))
+
+
+def _residual(unknowns: torch.Tensor, equations: torch.Tensor) -> torch.Tensor:
+    """Return the residual of the state of an iteration, the size of its equations."""
+    return _size(equations)
+
+
+def _advance(
+    step: _Step,
+    unknowns: torch.Tensor,
+    equations: torch.Tensor,
+    status: ConvergenceStatus,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Take one step of the scenarios that have not converged.
+
+    Returns:
+        The next unknowns and their equations.
+    """
+    next_unknowns, next_equations = step(unknowns, equations)
+    return (
+        status.freeze(unknowns, next_unknowns),
+        status.freeze(equations, next_equations),
+    )
 
 
 def _jacobian(residual: _Residual, unknowns: torch.Tensor) -> torch.Tensor:
@@ -471,7 +647,10 @@ def _direction(
 
 
 def _damped_step(
-    residual: _Residual, unknowns: torch.Tensor, equations: torch.Tensor
+    residual: _Residual,
+    direction_of: _Direction,
+    unknowns: torch.Tensor,
+    equations: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return the Newton step shortened by the line search, and its equations.
 
@@ -479,7 +658,7 @@ def _damped_step(
     the choice per scenario is gathered from it. The lengths are made on the
     device, since copying them from the host would synchronise.
     """
-    direction = _direction(residual, unknowns, equations)
+    direction = direction_of(unknowns, equations)
     powers = torch.arange(_STEP_LENGTHS, dtype=unknowns.dtype, device=unknowns.device)
     lengths = powers.neg().exp2().reshape(-1, *(1,) * unknowns.dim())
     candidates = unknowns + lengths * direction
@@ -508,9 +687,5 @@ def _policy_step(
     frozen at the stationary density of their policy, and the full step is
     taken.
     """
-    density = system.stationary_density(unknowns[..., :-1])
-    direction = _direction(
-        lambda point: system.hjb(point, density), unknowns, equations
-    )
-    step = unknowns + direction
+    step = unknowns + system.hjb_direction(unknowns, equations)
     return step, system.equations(step)
