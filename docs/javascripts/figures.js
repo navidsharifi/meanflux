@@ -847,7 +847,10 @@
 
   function table(container, header, rows, label) {
     container.classList.add("mf-figure--plain");
-    const wrapper = html("div", { class: "md-typeset__table" }, container);
+    // The two wrappers the theme puts around a Markdown table, so a table
+    // wider than the screen scrolls sideways and the page keeps its width.
+    const scroll = html("div", { class: "md-typeset__scrollwrap" }, container);
+    const wrapper = html("div", { class: "md-typeset__table" }, scroll);
     const element = html("table", { "aria-label": label }, wrapper);
     const head = html("tr", {}, html("thead", {}, element));
     header.forEach((cell) => html("th", {}, head, cell));

@@ -50,6 +50,16 @@
   stroke: currentcolor;
 }
 
+/* Display equations. KaTeX's auto-render wraps each one in an inline span,
+   which the rules of the theme for the children of div.arithmatex (side
+   padding, auto margins) do not reach. As a block as wide as its equation,
+   a narrow equation stays centred, and a wide one starts at the padding
+   and scrolls sideways to its last symbol. */
+.md-typeset div.arithmatex > span {
+  display: block;
+  width: min-content;
+}
+
 /* Home page hero. */
 .md-typeset .hero {
   text-align: center;
@@ -521,6 +531,11 @@
   border: none;
   background: none;
   font-size: inherit;
+}
+
+/* A Python name in a table stays on one line. The table scrolls instead. */
+.md-typeset .mf-figure--plain td code {
+  white-space: nowrap;
 }
 
 .md-typeset .mf-legend--toggles {
