@@ -53,6 +53,9 @@ dev = [
   "twine>=5",
   # Test-only reference solvers (tests/oracles.py). Never a runtime dependency.
   "scipy>=1.11",
+  # Reads the GitHub Actions workflows in tests/test_workflows.py.
+  "pyyaml>=6",
+  "types-PyYAML>=6",
 ]
 # The site figures are drawn in the browser from data that `tools.figures`
 # computes with MeanFlux, so the documentation needs no plotting library.
