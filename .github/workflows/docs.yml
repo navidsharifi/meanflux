@@ -13,19 +13,20 @@ concurrency:
   group: pages
   cancel-in-progress: false
 
+# The site is built and uploaded in one job and deployed in a second job that
+# needs the first. `deploy-pages` then starts after the artifact is complete,
+# so it cannot list the artifacts before the upload is visible, which failed
+# the deploy of #52. The artifact name carries the attempt of the build: a
+# re-run of all jobs uploads under a new name, and a re-run of the failed
+# deploy reads the name that the successful build reported.
 jobs:
-  deploy:
-    # GitHub Pages on a free plan needs a public repository, so the job is
+  build:
+    # GitHub Pages on a free plan needs a public repository, so the jobs are
     # skipped, not failed, while the repository is private.
     if: ${{ !github.event.repository.private }}
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
     runs-on: ubuntu-latest
+    outputs:
+      artifact: ${{ steps.artifact.outputs.name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,18 +38,35 @@ jobs:
       - run: python -m pip install -U pip
       - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
       - run: python -m pip install -e ".[docs]"
-      - name: Configure GitHub Pages
-        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
-        with:
-          enablement: true
       # The figures of the site are drawn in the browser from data that
       # MeanFlux computes here.
       - run: python -m tools.figures
       - run: zensical build --clean
+      - name: Name the artifact after the attempt
+        id: artifact
+        run: echo "name=github-pages-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
       - name: Upload GitHub Pages artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: site
+          name: ${{ steps.artifact.outputs.name }}
+
+  deploy:
+    needs: build
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      pages: write
+      id-token: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+        with:
+          enablement: true
       - name: Deploy GitHub Pages
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        with:
+          artifact_name: ${{ needs.build.outputs.artifact }}
