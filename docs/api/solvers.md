@@ -24,8 +24,10 @@ counts the iterations that bring the residual of the discrete system
 below 10<sup>&minus;10</sup>, and a cross marks a solve that did not get
 there in 60. The plain iteration (&omega;&nbsp;=&nbsp;1) diverges for
 &theta;&nbsp;=&nbsp;&minus;2, where each firm moves strongly away from the
-mean of its peers, and damping repairs it. On the right the solved mean
-follows the closed form. The gap is the first-order error of the scheme at
+mean of its peers, and damping repairs it. In the last column
+<code>acceleration="aitken"</code> chooses the relaxation of every scenario
+and iteration by Aitken's rule, from the plain first step, and needs no
+tuning. On the right the solved mean follows the closed form. The gap is the first-order error of the scheme at
 &Delta;t&nbsp;=&nbsp;0.2 and halves when the grids are refined, as the
 <a href="../formulations.md#convergence-to-the-exact-equilibrium">convergence
 figure</a> shows. Choose

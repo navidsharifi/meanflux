@@ -5,6 +5,7 @@ coupling figure, over the horizon 2. For each relaxation $\omega$ one
 batched solve covers every weight $\theta$ of the mean, and the figure
 records how many iterations each scenario needed to bring the residual of
 the discrete system below $10^{-10}$, or that it did not within the budget.
+A last solve chooses the relaxation of every scenario by Aitken's rule.
 For each $\theta$ it also records the mean inventory of the solved density
 next to the mean of the closed form of `tests.oracles`.
 
@@ -30,7 +31,7 @@ successive grids, the drift of the mass and the smallest density.
 import itertools
 import math
 from dataclasses import replace
-from typing import Any
+from typing import Any, Literal
 
 import torch
 
@@ -78,19 +79,24 @@ def _problem() -> FiniteHorizonProblem:
     )
 
 
-def column(relaxation: float) -> dict[str, Any]:
+def column(
+    relaxation: float, *, acceleration: Literal["aitken"] | None = None
+) -> dict[str, Any]:
     r"""Solve every scenario with one relaxation.
 
     Args:
-        relaxation: Relaxation $\omega$ of the solver.
+        relaxation: Relaxation $\omega$ of the solver, that of the first
+            iteration with an acceleration.
+        acceleration: Acceleration of the solver.
 
     Returns:
-        $\omega$, and per weight of the mean whether the solve converged,
-        its number of iterations, its final residual and the mean
-        inventory at every time point.
+        $\omega$, the acceleration, and per weight of the mean whether the
+        solve converged, its number of iterations, its final residual and
+        the mean inventory at every time point.
     """
     result = FixedPointSolver(
         relaxation=relaxation,
+        acceleration=acceleration,
         max_iter=_MAX_ITER,
         tol=_TOL,
         newton_iterations=_NEWTON_ITERATIONS,
@@ -101,6 +107,7 @@ def column(relaxation: float) -> dict[str, Any]:
     status = result.status
     return {
         "relaxation": relaxation,
+        "acceleration": acceleration,
         "converged": status.converged.tolist(),
         "iterations": status.num_iterations.tolist(),
         "residual": [float(f"{value:.2e}") for value in status.residual.tolist()],
@@ -338,7 +345,8 @@ def figure() -> dict[str, Any]:
 
     Returns:
         The time points, the weights of the mean, the options of the solver,
-        one column per relaxation, the exact mean per weight, the
+        one column per relaxation and one for Aitken's rule, the exact mean
+        per weight, the
         operations of one iteration by part (`launches`), and the memory and
         operations of a solve in chunks (`chunks`), and the errors under
         grid refinement (`convergence`).
@@ -359,7 +367,10 @@ def figure() -> dict[str, Any]:
         "mean_weights": list(_MEAN_WEIGHTS),
         "tol": _TOL,
         "max_iter": _MAX_ITER,
-        "columns": [column(relaxation) for relaxation in _RELAXATIONS],
+        "columns": [
+            *(column(relaxation) for relaxation in _RELAXATIONS),
+            column(1.0, acceleration="aitken"),
+        ],
         "exact_mean": [[round(value, _DIGITS) for value in row] for row in exact],
         "launches": launches(),
         "chunks": chunks(),
