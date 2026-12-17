@@ -78,6 +78,27 @@ number of reduction levels, which is tuned for replays. A replay therefore
 differs from the eager solve by rounding only. The benchmarks of the
 repository time the eager solve and its replay side by side.
 
+A solve that stops on its tolerance reads the flags on the host at every
+checkpoint, so it cannot be captured whole. With `cuda_graph=True` the
+solver captures the `check_interval` iterations between two checkpoints
+once and replays them for every later block, which brings the speed-up of
+the replay to convergent solves.
+
+```python
+solver = FixedPointSolver(tol=1e-10, cuda_graph=True)
+result = solver.solve(problem.to("cuda"))
+```
+
+The first block runs eagerly and serves as the warm-up of the capture. The
+graph then reads and writes the value, the density and the convergence
+status in place, so the peak of allocated memory stays that of the eager
+solve, and the host reads the flags once per block as before. A capture
+costs about as much host time as the eager block it stands for, so the
+graph pays off from its second replay on. The solver runs eagerly on the CPU, when
+autograd records the solve and inside `torch.func` transforms, so the
+option is safe to leave on. Each chunk of a chunked solve captures its own
+graph.
+
 ## Large scenario sets
 
 At its peak a solve holds about 12.5 trajectories of shape

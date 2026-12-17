@@ -718,6 +718,220 @@ def test_a_captured_solve_replays_the_eager_solve_on_new_data() -> None:
     assert torch.equal(captured.status.residual, expected.status.residual)
 
 
+# Graph capture inside the solver (`cuda_graph=True`).
+
+
+def assert_equal_results(found: Any, expected: Any) -> None:
+    """Assert that two results agree bit for bit, the status included."""
+    for name in ("value", "density", "order_rate"):
+        assert torch.equal(getattr(found, name), getattr(expected, name))
+    for name in ("converged", "num_iterations", "residual"):
+        assert torch.equal(getattr(found.status, name), getattr(expected.status, name))
+
+
+class GraphSpy:
+    """Count the captures and replays of CUDA graphs, and the device syncs."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Wrap the counted calls of `torch.cuda`."""
+        self.captures = self.replays = self.synchronizations = 0
+        capture_begin = torch.cuda.CUDAGraph.capture_begin
+        replay = torch.cuda.CUDAGraph.replay
+        synchronize = torch.cuda.synchronize
+
+        def counted_capture(
+            graph: torch.cuda.CUDAGraph, *args: Any, **kwargs: Any
+        ) -> Any:
+            self.captures += 1
+            return capture_begin(graph, *args, **kwargs)
+
+        def counted_replay(graph: torch.cuda.CUDAGraph) -> Any:
+            self.replays += 1
+            return replay(graph)
+
+        def counted_synchronize(*args: Any, **kwargs: Any) -> Any:
+            self.synchronizations += 1
+            return synchronize(*args, **kwargs)
+
+        monkeypatch.setattr(torch.cuda.CUDAGraph, "capture_begin", counted_capture)
+        monkeypatch.setattr(torch.cuda.CUDAGraph, "replay", counted_replay)
+        monkeypatch.setattr(torch.cuda, "synchronize", counted_synchronize)
+
+
+def scenarios_problem(device: str = "cpu") -> FiniteHorizonProblem:
+    """Return the game with five mean weights, which converge at different steps."""
+    weights = torch.linspace(-1.0, 0.8, 5, dtype=torch.float64, device=device)[:, None]
+    return game_problem(device=device, mean_weight=weights)
+
+
+def test_cuda_graph_off_a_gpu_is_the_eager_solve(
+    operation_counter: OperationCounter,
+) -> None:
+    problem = scenarios_problem()
+    options: dict[str, Any] = {"tol": 1e-10, "check_interval": 2}
+
+    with operation_counter() as eager_operations:
+        expected = FixedPointSolver(**options).solve(problem)
+    with operation_counter() as graph_operations:
+        found = FixedPointSolver(**options, cuda_graph=True).solve(problem)
+
+    assert_equal_results(found, expected)
+    assert graph_operations == eager_operations
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("check_interval", "max_iter"),
+    [(1, 60), (3, 60), (4, 10), (2, 3)],
+)
+def test_a_graph_solve_equals_the_eager_solve_bit_for_bit(
+    check_interval: int, max_iter: int
+) -> None:
+    # (4, 10) ends with an eager block of two iterations, and (2, 3) has one
+    # full block only, so it never captures.
+    problem = scenarios_problem("cuda")
+    options: dict[str, Any] = {
+        "tol": 1e-10,
+        "check_interval": check_interval,
+        "max_iter": max_iter,
+    }
+
+    with as_if_captured():
+        expected = FixedPointSolver(**options).solve(problem)
+        found = FixedPointSolver(**options, cuda_graph=True).solve(problem)
+
+    assert_equal_results(found, expected)
+
+
+@pytest.mark.gpu
+def test_a_graph_solve_differs_from_the_eager_solve_by_rounding_only() -> None:
+    problem = scenarios_problem("cuda")
+
+    expected = FixedPointSolver(tol=1e-10).solve(problem)
+    found = FixedPointSolver(tol=1e-10, cuda_graph=True).solve(problem)
+
+    assert bool(found.status.converged.all())
+    assert torch.equal(found.status.num_iterations, expected.status.num_iterations)
+    for name in ("value", "density", "order_rate"):
+        torch.testing.assert_close(
+            getattr(found, name),
+            getattr(expected, name),
+            rtol=0.0,
+            atol=rounding_tolerance(torch.float64),
+        )
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("max_iter", "replays"),
+    # Blocks of two: eager, captured and replayed, replayed, eager for the
+    # remainder. A solve of one block never captures.
+    [(7, 2), (6, 2), (4, 1), (2, 0)],
+)
+def test_one_graph_is_captured_and_replayed_for_every_later_full_block(
+    monkeypatch: pytest.MonkeyPatch,
+    host_sync_counter: HostSyncCounter,
+    max_iter: int,
+    replays: int,
+) -> None:
+    problem = scenarios_problem("cuda")
+    solver = FixedPointSolver(
+        tol=1e-300, max_iter=max_iter, check_interval=2, cuda_graph=True
+    )
+    spy = GraphSpy(monkeypatch)
+
+    with host_sync_counter() as syncs:
+        solver.solve(problem)
+
+    assert (spy.captures, spy.replays) == (int(replays > 0), replays)
+    # One host read per checkpoint, as in an eager solve, and the one device
+    # synchronisation of `torch.cuda.graph` per capture.
+    assert syncs == ["__bool__"] * (max_iter // 2)
+    assert spy.synchronizations == spy.captures
+
+
+@pytest.mark.gpu
+def test_a_solve_recorded_by_autograd_runs_eagerly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def problem() -> FiniteHorizonProblem:
+        demand = nn.Parameter(torch.tensor(0.5, dtype=torch.float64, device="cuda"))
+        return game_problem(device="cuda", demand=demand)
+
+    solver = FixedPointSolver(tol=1e-300, max_iter=4, check_interval=1)
+    graphed = FixedPointSolver(
+        tol=1e-300, max_iter=4, check_interval=1, cuda_graph=True
+    )
+    recorded, expected = problem(), problem()
+    spy = GraphSpy(monkeypatch)
+
+    graphed.solve(recorded).density.sum().backward()
+    solver.solve(expected).density.sum().backward()
+    assert spy.captures == 0
+    found, reference = recorded.demand.grad, expected.demand.grad
+    assert found is not None
+    assert reference is not None
+    assert torch.equal(found, reference)
+
+    with torch.no_grad():
+        graphed.solve(recorded)
+    assert spy.captures == 1
+
+
+@pytest.mark.gpu
+def test_vmap_of_a_graph_solve_runs_eagerly(monkeypatch: pytest.MonkeyPatch) -> None:
+    demands = torch.tensor([0.3, 0.6], dtype=torch.float64, device="cuda")
+    solver = FixedPointSolver(tol=1e-300, max_iter=4, check_interval=1, cuda_graph=True)
+    spy = GraphSpy(monkeypatch)
+
+    def density(demand: torch.Tensor) -> torch.Tensor:
+        return solver.solve(game_problem(device="cuda", demand=demand)).density
+
+    found = torch.func.vmap(density)(demands)
+
+    assert spy.captures == 0
+    expected = solver.solve(game_problem(device="cuda", demand=demands[:, None]))
+    torch.testing.assert_close(
+        found, expected.density, rtol=0.0, atol=rounding_tolerance(torch.float64)
+    )
+
+
+@pytest.mark.gpu
+def test_a_chunked_graph_solve_equals_the_chunked_eager_solve(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    problem = scenarios_problem("cuda")
+    options: dict[str, Any] = {"tol": 1e-10, "chunk_size": 2}
+
+    with as_if_captured():
+        expected = FixedPointSolver(**options).solve(problem)
+        spy = GraphSpy(monkeypatch)
+        found = FixedPointSolver(**options, cuda_graph=True).solve(problem)
+
+    assert_equal_results(found, expected)
+    # Five scenarios in chunks of two: each chunk captures its own graph.
+    assert spy.captures == 3
+
+
+@pytest.mark.gpu
+def test_a_graph_solve_allocates_no_more_than_the_eager_solve() -> None:
+    problem = memory_problem(64, 10).to("cuda")
+    options: dict[str, Any] = {"tol": 1e-300, "max_iter": 3, "check_interval": 1}
+    peaks = []
+    for cuda_graph in (False, True):
+        solver = FixedPointSolver(**options, cuda_graph=cuda_graph)
+        torch.cuda.synchronize()
+        baseline = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        result = solver.solve(problem)
+        torch.cuda.synchronize()
+        peaks.append(torch.cuda.max_memory_allocated() - baseline)
+        del result
+        assert torch.cuda.memory_allocated() == baseline
+
+    assert peaks[1] <= peaks[0]
+
+
 def memory_problem(scenarios: int, steps: int) -> FiniteHorizonProblem:
     """Return the game on 201 points with one scenario per mean weight."""
     return game_problem(
@@ -825,6 +1039,7 @@ def test_each_chunk_costs_one_solve_and_three_copies(
         ({"newton_iterations": 0}, ValueError, "newton_iterations"),
         ({"chunk_size": 0}, ValueError, "chunk_size"),
         ({"chunk_size": 2.0}, TypeError, "chunk_size"),
+        ({"cuda_graph": 1}, TypeError, "cuda_graph"),
     ],
 )
 def test_options_are_validated(
@@ -842,6 +1057,8 @@ def test_a_problem_of_another_type_is_rejected() -> None:
 def test_repr_shows_the_options() -> None:
     assert repr(FixedPointSolver(relaxation=0.5, max_iter=7)) == (
         "FixedPointSolver(relaxation=0.5, max_iter=7, tol=1e-08, check_interval=1, "
-        "newton_iterations=4, chunk_size=None)"
+        "newton_iterations=4, chunk_size=None, cuda_graph=False)"
     )
-    assert repr(FixedPointSolver(chunk_size=64)).endswith("chunk_size=64)")
+    assert repr(FixedPointSolver(chunk_size=64, cuda_graph=True)).endswith(
+        "chunk_size=64, cuda_graph=True)"
+    )

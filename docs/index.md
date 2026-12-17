@@ -131,7 +131,9 @@ Every figure on this site is drawn in the browser from data that
     `FixedPointSolver` computes the equilibrium of a finite-horizon game by
     a damped fixed-point iteration on the density. A solve with a fixed
     number of iterations reads nothing back from the GPU and can be
-    captured whole in a CUDA graph. `ErgodicSolver` solves the stationary
+    captured whole in a CUDA graph, and with `cuda_graph=True` a solve
+    that stops on its tolerance replays the iterations between two host
+    reads from one graph. `ErgodicSolver` solves the stationary
     game by Newton's method on the value, the stationary density and the
     ergodic constant. Both stop on the residual of the discrete system and
     freeze each scenario once it converges.

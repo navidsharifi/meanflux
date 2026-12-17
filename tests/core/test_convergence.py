@@ -297,3 +297,21 @@ def test_the_fallback_walk_is_used_without_get_interpreter_stack(
     assert not _transforms.vmap_active()
     # The walk pushes every layer back, so the transform finished normally.
     assert torch.equal(result, torch.arange(3.0) * 2)
+
+
+def test_every_kind_of_transform_is_detected() -> None:
+    from meanflux.core import _transforms
+
+    seen: list[tuple[bool, bool]] = []
+
+    def record(value: torch.Tensor) -> torch.Tensor:
+        seen.append((_transforms.transform_active(), _transforms.vmap_active()))
+        return value * value
+
+    point = torch.tensor(1.5, dtype=torch.float64)
+    torch.func.grad(record)(point)
+    torch.func.jvp(record, (point,), (torch.ones_like(point),))
+    torch.func.vmap(record)(point.expand(2))
+
+    assert not _transforms.transform_active()
+    assert seen == [(True, False), (True, False), (True, True)]
