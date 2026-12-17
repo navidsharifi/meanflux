@@ -1,4 +1,4 @@
-r"""Newton's method for the ergodic mean field game.
+r"""Newton's method and policy iteration for the ergodic mean field game.
 
 The discrete ergodic system of `meanflux.core.ErgodicProblem` is the
 stationary form of the scheme of Achdou and Capuzzo-Dolcetta (2010) that
@@ -64,9 +64,30 @@ about 15 such matrices at its peak, which for 201 grid points is about
 5 MB per scenario in float64. The dense solve costs
 $O(N_x^3)$ operations per scenario and iteration, which suits grids of a
 few hundred points. Gradients flow through every step of the unrolled
-iteration. Newton's method converges from this start on the monotone
-couplings of the test suite. On a herding coupling, which is not
-monotone, it can stop at a local minimum of the residual.
+iteration.
+
+Newton's method converges from this start on the monotone couplings of the
+test suite. A herding coupling is not monotone, and there the merit
+function can have a local minimum at a kink of the numerical Hamiltonian,
+short of the equilibrium, where no step along the Newton direction lowers
+it. A scenario that Newton's method leaves unsolved is therefore solved
+again from the same start by the policy iteration of Cacace, Camilli and
+Goffi (2021). With the policy and the stationary density $m^k = m(u^k)$ of
+the iterate, it solves the HJB equation linearised at $u^k$ with the
+coupling cost frozen at $m^k$,
+
+$$
+z^{k+1} = z^k - \big(\partial_z R(z^k; m^k)\big)^{-1} R(z^k; m^k) ,
+$$
+
+where $R(z; m)$ denotes the HJB equations and the normalisation for a
+given density. This is the Newton step without the derivative of the
+coupling cost through $m(u)$. It takes the full step and uses no merit
+function, so a kink does not stop it, and it converges at a linear rate.
+It solves every herding game of the test suite that stops Newton's
+method. On a strongly monotone coupling it can diverge, which is why
+Newton's method runs first and keeps every scenario it solves. A scenario
+that neither method solves is returned from Newton's method.
 
 References:
     Y. Achdou and I. Capuzzo-Dolcetta (2010). Mean field games: numerical
@@ -76,6 +97,10 @@ References:
     for Howard's algorithm. *SIAM Journal on Numerical Analysis*, 47(4),
     3001-3026.
 
+    S. Cacace, F. Camilli and A. Goffi (2021). A policy iteration method for
+    mean field games. *ESAIM: Control, Optimisation and Calculus of
+    Variations*, 27, 85.
+
     J. R. Norris (1997). *Markov Chains*. Cambridge University Press.
 
     J. Nocedal and S. J. Wright (2006). *Numerical Optimization*, 2nd
@@ -84,6 +109,7 @@ References:
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 import torch.nn.functional as F
@@ -104,24 +130,34 @@ _STEP_LENGTHS = 10
 _ARMIJO = 1e-4
 
 _Residual = Callable[[torch.Tensor], torch.Tensor]
+# A step maps the unknowns and their equations to the next ones.
+_Step = Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
 
 
 class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
     r"""Newton's method on the value, the stationary density and the ergodic constant.
 
-    The algorithm of the module description. The solver holds Python
-    options only. One Newton iteration builds and factorises a dense
-    Jacobian per scenario, so by default it reads the convergence flags on
-    the host after every iteration, one synchronisation each, in the HJB
-    stage of the start and in the coupled stage.
+    The algorithm of the module description, in three stages: the HJB
+    stage of the start, Newton's method on the coupled equations, and
+    policy iteration for the scenarios that Newton's method leaves
+    unsolved. The solver holds Python options only. One iteration of any
+    stage builds and factorises a dense Jacobian per scenario, so by
+    default the solver reads the convergence flags on the host after every
+    iteration, one synchronisation each.
 
-    A scenario that has not converged after `max_iter` iterations of the
-    coupled stage is returned as it is, with `status.converged` false. The
-    status counts the iterations of the coupled stage.
+    The policy iteration is skipped when a host read has shown that
+    Newton's method solved every scenario. Without such a read, inside
+    `torch.func.vmap` or with `check_interval` above `max_iter`, it runs
+    its `max_iter` iterations on frozen scenarios, which changes no result.
+
+    A scenario that no stage has solved after `max_iter` iterations each is
+    returned from Newton's method as it is, with `status.converged` false.
+    The status counts the iterations of Newton's method on the coupled
+    equations, plus those of the policy iteration for a scenario that
+    reached it.
 
     Args:
-        max_iter: Maximum number of Newton iterations of each stage, at
-            least 1.
+        max_iter: Maximum number of iterations of each stage, at least 1.
         tol: Positive tolerance on the residual of the discrete system.
         check_interval: Number of iterations between two host reads of the
             convergence flags, at least 1. The result does not depend on it.
@@ -180,7 +216,7 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
             The value function, the stationary density and the order rate,
             shape `(*batch, 1, Nx)`, the ergodic constant, shape
             `(*batch, 1)`, all in the dtype of the problem, and the
-            convergence status of the coupled stage per scenario.
+            convergence status per scenario.
 
         Raises:
             TypeError: If `problem` is not an `ErgodicProblem`.
@@ -192,10 +228,12 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
             )
         system = _System.of(problem)
         uniform = system.uniform_density()
-        start, _ = self._newton(
+        start, _, _ = self._newton(
             lambda unknowns: system.hjb(unknowns, uniform), system.zero_value()
         )
-        unknowns, status = self._newton(system.equations, start)
+        unknowns, status, solved = self._newton(system.equations, start)
+        if not solved:
+            unknowns, status = self._policy_iteration(system, start, unknowns, status)
         size = problem.grid.size
         value = unknowns[..., :size]
         dtype = problem.demand.dtype
@@ -209,18 +247,68 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
 
     def _newton(
         self, residual: _Residual, unknowns: torch.Tensor
-    ) -> tuple[torch.Tensor, ConvergenceStatus]:
+    ) -> tuple[torch.Tensor, ConvergenceStatus, bool]:
         """Run damped Newton iterations on `residual` from `unknowns`."""
-        equations = residual(unknowns)
+        return self._iterate(
+            partial(_damped_step, residual), unknowns, residual(unknowns)
+        )
+
+    def _policy_iteration(
+        self,
+        system: "_System",
+        start: torch.Tensor,
+        unknowns: torch.Tensor,
+        status: ConvergenceStatus,
+    ) -> tuple[torch.Tensor, ConvergenceStatus]:
+        """Solve again, from `start`, the scenarios Newton's method left unsolved.
+
+        A scenario that `status` reports as converged enters at its solution
+        and stays frozen there. The others enter at `start`, and take the
+        policy iterate only if it converges.
+
+        Args:
+            system: The discrete system.
+            start: Start of Newton's method, shape `(*batch, 1, Nx + 1)`.
+            unknowns: Last iterate of Newton's method, of the same shape.
+            status: Status of Newton's method.
+
+        Returns:
+            The unknowns and the status of the two stages together.
+        """
+        initial = status.freeze(unknowns, start)
+        iterate, policy, _ = self._iterate(
+            partial(_policy_step, system), initial, system.equations(initial)
+        )
+        solved = policy.converged
+        return (
+            torch.where(solved[..., None, None], iterate, unknowns),
+            ConvergenceStatus(
+                converged=solved,
+                num_iterations=status.num_iterations + policy.num_iterations,
+                residual=torch.where(solved, policy.residual, status.residual),
+            ),
+        )
+
+    def _iterate(
+        self, step: _Step, unknowns: torch.Tensor, equations: torch.Tensor
+    ) -> tuple[torch.Tensor, ConvergenceStatus, bool]:
+        """Iterate `step` from `unknowns`, where the equations are `equations`.
+
+        Returns:
+            The last iterate, its status, and whether a host read has shown
+            that every scenario converged.
+        """
         status = ConvergenceStatus.start(_size(equations), tol=self.tol)
+        solved = False
         for iteration in range(self.max_iter):
-            step, step_equations = _damped_step(residual, unknowns, equations)
-            unknowns = status.freeze(unknowns, step)
-            equations = status.freeze(equations, step_equations)
+            next_unknowns, next_equations = step(unknowns, equations)
+            unknowns = status.freeze(unknowns, next_unknowns)
+            equations = status.freeze(equations, next_equations)
             status = status.update(_size(equations), tol=self.tol)
-            if status.should_stop(iteration, check_interval=self.check_interval):
+            solved = status.should_stop(iteration, check_interval=self.check_interval)
+            if solved:
                 break
-        return unknowns, status
+        return unknowns, status, solved
 
 
 @dataclass(frozen=True)
@@ -409,3 +497,20 @@ def _damped_step(
         candidates.gather(0, index.expand(1, *unknowns.shape)).squeeze(0),
         candidate_equations.gather(0, index.expand(1, *equations.shape)).squeeze(0),
     )
+
+
+def _policy_step(
+    system: _System, unknowns: torch.Tensor, equations: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the policy iterate after `unknowns`, and its equations.
+
+    The HJB equation is linearised at `unknowns` with the coupling cost
+    frozen at the stationary density of their policy, and the full step is
+    taken.
+    """
+    density = system.stationary_density(unknowns[..., :-1])
+    direction = _direction(
+        lambda point: system.hjb(point, density), unknowns, equations
+    )
+    step = unknowns + direction
+    return step, system.equations(step)

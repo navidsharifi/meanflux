@@ -7,7 +7,9 @@ iteration does not solve, a herding coupling that is not monotone, an
 uncoupled control problem, a start in backlog where the kinks of the
 order-rate Hamiltonian are active, a point mass, a local coupling of the
 density at a moderate and at a large cost and at a point mass, mass at a
-reflecting end, and transport that dominates diffusion, also on a coarse grid.
+reflecting end, transport that dominates diffusion, also on a coarse grid,
+and a herding game without demand whose residual has a local minimum at a
+kink of the numerical Hamiltonian.
 `tests/solvers/test_properties.py` replays them as explicit Hypothesis
 examples, so a regression in one of these regimes fails on every run rather
 than only when a random draw finds it. A new regime that breaks a solver is added here.
@@ -276,6 +278,26 @@ CONGESTION = Instance(
 )
 """The order-rate game with a `LocalCouplingCost`, which has no closed form."""
 
+HERDING_WITHOUT_DEMAND = Instance(
+    name="herding_without_demand",
+    hamiltonian="order_rate",
+    costs=(1.0, 1.0, 1.0),
+    demand=0.0,
+    volatility=1.0,
+    initial_mean=0.0,
+    initial_variance=0.0,
+    coupling=(1.0, 1.0),
+    size=11,
+)
+"""A herding game where Newton's method of `ErgodicSolver` stops at a kink.
+
+Without demand the order rate is zero above the target of the firms, and
+the best response to a frozen mean $a$ has a mean $M(a)$ with a kinked local
+minimum of $M(a) - a = 0.11$ at $a = 4.3$, short of the equilibrium at
+$a = 5.72$. The residual has a local minimum there, and policy iteration
+passes it (D194).
+"""
+
 INSTANCES = (
     MEAN_TARGET,
     # kappa * theta = -4: monotone, but the plain fixed-point iteration
@@ -348,6 +370,7 @@ INSTANCES = (
         coupling=(1.81, -1.0),
         size=11,
     ),
+    HERDING_WITHOUT_DEMAND,
 )
 """Hand-picked regimes, replayed by every property of the solvers."""
 

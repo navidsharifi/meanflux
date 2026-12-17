@@ -32,6 +32,7 @@ from tests.fixture_types import HostSyncCounter, OperationCounter
 from tests.instances import (
     CONGESTION,
     ERGODIC_MEAN_TARGET_GAME,
+    HERDING_WITHOUT_DEMAND,
     INSTANCES,
     MEAN_TARGET,
     Instance,
@@ -40,17 +41,24 @@ from tests.oracles import ergodic_linear_quadratic_equilibrium
 from tests.strategies import EXAMPLES, instances
 from tests.tolerances import rounding_tolerance
 
-# ATen operations of one Newton iteration of each stage on the uncoupled game
-# of `uncoupled_problem`, pinned (see
-# `test_operation_count_per_iteration_is_fixed`), measured on PyTorch 2.2, 2.15
-# and 2.16 alike. Through PyTorch 2.15 the forward-mode derivative of the
-# Jacobian also dispatches 52 `prims::mul` and `prims::add` operations, which
+# ATen operations of one iteration of each stage on the uncoupled game of
+# `uncoupled_problem`, pinned (see
+# `test_operation_count_per_iteration_is_fixed`): 243 for a Newton iteration
+# of the HJB stage and of the coupled stage each, and 269 for a policy
+# iteration. Through PyTorch 2.15 the forward-mode derivative of the
+# Jacobian also dispatches `prims::mul` and `prims::add` operations, which
 # PyTorch 2.16 does not, so the pin leaves the `prims` namespace out.
-OPERATIONS_PER_ITERATION = 486
+OPERATIONS_PER_ITERATION = 755
 
 # Newton iterations of the HJB stage on the uncoupled game, with the
 # coupled stage converged at its start.
 HJB_ITERATIONS = 12
+
+# On the herding game without demand, Newton's method of the HJB stage
+# takes this many iterations, and policy iteration this many to 1e-9, after
+# Newton's method on the coupled equations has used its budget.
+HERDING_HJB_ITERATIONS = 7
+POLICY_ITERATIONS = 12
 
 # A solve with a fixed number of iterations: the flags are never read.
 UNROLLED: dict[str, Any] = {"max_iter": 2, "tol": 1e-300, "check_interval": 5}
@@ -78,6 +86,23 @@ def congestion_problem(
         demand=problem.demand,
         volatility=problem.volatility,
         coupling_cost=LocalCouplingCost(congestion_cost, **options),
+    )
+
+
+def herding_problem(
+    mean_weight: torch.Tensor | float = 1.0,
+    deviation_cost: torch.Tensor | float = 1.0,
+) -> ErgodicProblem:
+    """Return the herding game without demand with the given mean-target coupling."""
+    problem = HERDING_WITHOUT_DEMAND.ergodic_problem()
+    return ErgodicProblem(
+        hamiltonian=problem.hamiltonian,
+        grid=problem.grid,
+        demand=problem.demand,
+        volatility=problem.volatility,
+        coupling_cost=MeanTargetCouplingCost(
+            deviation_cost, mean_weight, dtype=torch.float64
+        ),
     )
 
 
@@ -212,8 +237,8 @@ def test_solution_converges_to_the_ornstein_uhlenbeck_equilibrium_at_first_order
 # tolerance stays above the rounding floor of the residual, at most 4e-10
 # in 2000 draws.
 @settings(max_examples=EXAMPLES)
-@given(instance=instances(monotone=True))
-def test_random_monotone_games_reach_a_stationary_density(instance: Instance) -> None:
+@given(instance=instances())
+def test_random_games_reach_a_stationary_density(instance: Instance) -> None:
     problem = instance.ergodic_problem()
 
     result = ErgodicSolver().solve(problem)
@@ -222,29 +247,95 @@ def test_random_monotone_games_reach_a_stationary_density(instance: Instance) ->
     assert_stationary_density(problem, result, torch.float64)
 
 
-# A drawn herding game where Newton's method stops at a local minimum of the
-# residual (D186). The coupling is not monotone, and the best response to a
-# frozen mean has a kink where it comes closest to the mean, short of it.
-# Strict, so a solver that converges on it fails here, and the game then
-# joins the named ones.
-HERDING_WITHOUT_DEMAND = Instance(
-    name="herding_without_demand",
-    hamiltonian="order_rate",
-    costs=(1.0, 1.0, 1.0),
-    demand=0.0,
-    volatility=1.0,
-    initial_mean=0.0,
-    initial_variance=0.0,
-    coupling=(1.0, 1.0),
-    size=11,
-)
+# Newton's method and policy iteration.
 
 
-@pytest.mark.xfail(strict=True, reason="Newton's method stalls on herding (D186)")
-def test_a_herding_game_without_demand_reaches_a_stationary_density() -> None:
-    result = ErgodicSolver(tol=1e-9).solve(HERDING_WITHOUT_DEMAND.ergodic_problem())
+def test_policy_iteration_solves_a_herding_game_that_stops_newton() -> None:
+    problem = HERDING_WITHOUT_DEMAND.ergodic_problem()
+    solver = ErgodicSolver(max_iter=20, tol=1e-9)
+
+    result = solver.solve(problem)
 
     assert bool(result.status.converged)
+    assert int(result.status.num_iterations) == solver.max_iter + POLICY_ITERATIONS
+    hjb, fokker_planck = equations(problem, result)
+    assert float(hjb.abs().max()) <= 1e-9
+    assert float(fokker_planck.abs().max()) <= 1e-9
+    assert_stationary_density(problem, result, torch.float64)
+
+
+def test_a_game_that_no_stage_solves_is_reported_with_its_residual() -> None:
+    problem = HERDING_WITHOUT_DEMAND.ergodic_problem()
+    solver = ErgodicSolver(max_iter=POLICY_ITERATIONS - 2, tol=1e-9)
+
+    result = solver.solve(problem)
+
+    assert not bool(result.status.converged)
+    assert int(result.status.num_iterations) == 2 * solver.max_iter
+    # The residual is that of the returned iterate, which solves no equation.
+    hjb, _ = equations(problem, result)
+    assert float(result.status.residual) > 1.0
+    torch.testing.assert_close(
+        result.status.residual, hjb.abs().amax(dim=(-2, -1)), rtol=1e-12, atol=0.0
+    )
+    assert_stationary_density(problem, result, torch.float64)
+
+
+def test_each_scenario_of_a_batch_is_solved_by_its_own_stage() -> None:
+    # A monotone coupling, which Newton's method solves, next to two herding
+    # ones, which it hands to policy iteration.
+    weights = torch.tensor([[-1.0], [0.5], [1.0]], dtype=torch.float64)
+    solver = ErgodicSolver(max_iter=30, tol=1e-11)
+
+    batched = solver.solve(herding_problem(weights))
+
+    assert bool(batched.status.converged.all())
+    by_policy_iteration = batched.status.num_iterations > solver.max_iter
+    assert by_policy_iteration.tolist() == [False, True, True]
+    for index, weight in enumerate(weights):
+        alone = solver.solve(herding_problem(weight))
+        for name in ("value", "density", "order_rate", "ergodic_constant"):
+            torch.testing.assert_close(
+                getattr(batched, name)[index],
+                getattr(alone, name),
+                rtol=0.0,
+                atol=rounding_tolerance(torch.float64),
+            )
+        assert int(batched.status.num_iterations[index]) == int(
+            alone.status.num_iterations
+        )
+
+
+def test_vmap_of_a_solve_with_policy_iteration_equals_the_batched_solve() -> None:
+    weights = torch.tensor([[-1.0], [0.5], [1.0]], dtype=torch.float64)
+    solver = ErgodicSolver(max_iter=30, tol=1e-11)
+
+    def solve(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        result = solver.solve(herding_problem(weight))
+        return result.density, result.ergodic_constant
+
+    density, constant = torch.func.vmap(solve)(weights)
+    batched = solver.solve(herding_problem(weights))
+
+    tolerance = rounding_tolerance(torch.float64)
+    torch.testing.assert_close(density, batched.density, rtol=0.0, atol=tolerance)
+    torch.testing.assert_close(
+        constant, batched.ergodic_constant, rtol=0.0, atol=tolerance
+    )
+
+
+def test_result_of_policy_iteration_does_not_depend_on_check_interval() -> None:
+    weights = torch.tensor([[-1.0], [1.0]], dtype=torch.float64)
+    problem = herding_problem(weights)
+
+    every = ErgodicSolver(max_iter=30, tol=1e-11, check_interval=1).solve(problem)
+    rarely = ErgodicSolver(max_iter=30, tol=1e-11, check_interval=4).solve(problem)
+    never = ErgodicSolver(max_iter=30, tol=1e-11, check_interval=31).solve(problem)
+
+    for other in (rarely, never):
+        for name in ("value", "density", "order_rate", "ergodic_constant"):
+            assert torch.equal(getattr(every, name), getattr(other, name))
+        assert torch.equal(every.status.num_iterations, other.status.num_iterations)
 
 
 @pytest.mark.parametrize(
@@ -374,8 +465,9 @@ def test_result_does_not_depend_on_check_interval() -> None:
 def test_an_unconverged_solve_is_reported_and_returned() -> None:
     result = ErgodicSolver(max_iter=1, tol=1e-11).solve(congestion_problem(8.0))
 
+    # One iteration of Newton's method and one of policy iteration.
     assert not bool(result.status.converged)
-    assert int(result.status.num_iterations) == 1
+    assert int(result.status.num_iterations) == 2
     assert float(result.status.residual) > 1e-11
     assert bool(result.density.isfinite().all())
 
@@ -397,6 +489,28 @@ def test_solve_preserves_device_and_dtype(
     assert result.ergodic_constant.dtype == dtype
     assert result.status.residual.device.type == device.type
     reference = ErgodicSolver(tol=1e-11).solve(congestion_problem())
+    # Float32 is checked against float64 with an upper bound only.
+    error = (result.ergodic_constant.double().cpu() - reference.ergodic_constant).abs()
+    assert float(error) <= (1e-9 if dtype == torch.float64 else 1e-3)
+
+
+def test_policy_iteration_preserves_device_and_dtype(
+    device: torch.device, dtype: torch.dtype
+) -> None:
+    problem = HERDING_WITHOUT_DEMAND.ergodic_problem(dtype=dtype, device=device.type)
+    solver = ErgodicSolver(max_iter=30, tol=1e-10 if dtype == torch.float64 else 1e-3)
+
+    result = solver.solve(problem)
+
+    assert bool(result.status.converged)
+    assert int(result.status.num_iterations) > solver.max_iter
+    for tensor in (result.value, result.density, result.order_rate):
+        assert tensor.shape == (1, HERDING_WITHOUT_DEMAND.size)
+        assert tensor.device.type == device.type
+        assert tensor.dtype == dtype
+    assert result.ergodic_constant.dtype == dtype
+    assert result.status.num_iterations.device.type == device.type
+    reference = ErgodicSolver(tol=1e-11).solve(HERDING_WITHOUT_DEMAND.ergodic_problem())
     # Float32 is checked against float64 with an upper bound only.
     error = (result.ergodic_constant.double().cpu() - reference.ergodic_constant).abs()
     assert float(error) <= (1e-9 if dtype == torch.float64 else 1e-3)
@@ -478,6 +592,24 @@ def test_gradient_of_a_converged_solve_matches_finite_differences() -> None:
     torch.testing.assert_close(cost.grad, difference, rtol=1e-6, atol=0.0)
 
 
+def test_gradient_through_policy_iteration_matches_finite_differences() -> None:
+    cost = nn.Parameter(torch.tensor([1.0], dtype=torch.float64))
+    solver = ErgodicSolver(max_iter=60, tol=1e-12)
+    result = solver.solve(herding_problem(deviation_cost=cost))
+    result.ergodic_constant.sum().backward()
+
+    step = 1e-5
+    above, below = (
+        solver.solve(herding_problem(deviation_cost=1.0 + sign * step)).ergodic_constant
+        for sign in (1.0, -1.0)
+    )
+    difference = (above - below) / (2 * step)
+
+    assert int(result.status.num_iterations) > solver.max_iter
+    assert cost.grad is not None
+    torch.testing.assert_close(cost.grad, difference, rtol=1e-6, atol=0.0)
+
+
 # Budgets.
 
 
@@ -496,6 +628,25 @@ def test_host_syncs_are_one_per_checkpoint(host_sync_counter: HostSyncCounter) -
     assert int(result.status.num_iterations) == 0
     assert every == ["__bool__"] * (HJB_ITERATIONS + 1)
     assert rarely == ["__bool__"] * (HJB_ITERATIONS // 4 + 1)
+    assert never == []
+
+
+def test_host_syncs_with_policy_iteration_are_one_per_checkpoint(
+    host_sync_counter: HostSyncCounter,
+) -> None:
+    problem = HERDING_WITHOUT_DEMAND.ergodic_problem()
+    solver = ErgodicSolver(max_iter=20, tol=1e-9)
+
+    with host_sync_counter() as every:
+        result = solver.solve(problem)
+    with host_sync_counter() as never:
+        ErgodicSolver(max_iter=20, tol=1e-9, check_interval=21).solve(problem)
+
+    # Newton's method uses its budget, and policy iteration stops at the
+    # checkpoint where it has converged.
+    assert bool(result.status.converged)
+    reads = HERDING_HJB_ITERATIONS + solver.max_iter + POLICY_ITERATIONS
+    assert every == ["__bool__"] * reads
     assert never == []
 
 
@@ -554,9 +705,9 @@ def test_operation_count_per_iteration_is_fixed(
             )
         counts.append(sum(name.startswith("aten::") for name in operations))
 
-    # One more iteration of the HJB stage and of the coupled stage: a
-    # Jacobian, a dense solve, the line search and the freezing each. Shapes
-    # fix the count.
+    # One more iteration of the HJB stage, of the coupled stage and of the
+    # policy iteration: a Jacobian, a dense solve and the freezing each, and
+    # the line search in the first two. Shapes fix the count.
     assert counts[1] - counts[0] == OPERATIONS_PER_ITERATION
 
 
