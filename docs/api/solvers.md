@@ -14,7 +14,7 @@ also available from the package root.
 | Solver | Problem | Algorithm |
 | --- | --- | --- |
 | `FixedPointSolver` | `FiniteHorizonProblem` | damped fixed-point iteration on the density trajectory |
-| `ErgodicSolver` | `ErgodicProblem` | Newton's method on the value, the stationary density and the ergodic constant |
+| `ErgodicSolver` | `ErgodicProblem` | Newton's method on the value, the stationary density and the ergodic constant, then policy iteration for the scenarios it leaves unsolved |
 
 <div class="mf-figure" data-figure="solvers" data-src="../../assets/figures/solvers.json"></div>
 <p class="mf-caption"><code>FixedPointSolver</code> on the mean-target game
@@ -161,7 +161,16 @@ shows.
 | Stage | Unknowns | Equations |
 | --- | --- | --- |
 | Start | $(u, \lambda)$ | HJB equation with the coupling cost at the uniform density, by Newton's method (Howard's policy iteration) |
-| Coupled | $(u, \lambda)$ | HJB equation with the coupling cost at the stationary density $m(u)$ of the policy, by damped Newton iterations until the residual is below `tol` |
+| Newton | $(u, \lambda)$ | HJB equation with the coupling cost at the stationary density $m(u)$ of the policy, by damped Newton iterations until the residual is below `tol` |
+| Policy iteration | $(u, \lambda)$ | HJB equation linearised at the iterate, with the coupling cost frozen at the stationary density of its policy, full steps from the same start, only for the scenarios that Newton's method leaves unsolved |
+
+A herding coupling is not monotone. The residual can then have a local
+minimum at a kink of the numerical Hamiltonian, where no step along the
+Newton direction lowers it, and Newton's method stops short of the
+equilibrium. The policy iteration of Cacace, Camilli and Goffi (2021) uses
+no merit function and passes such a point at a linear rate. On a strongly
+monotone coupling it can diverge, so Newton's method runs first and keeps
+every scenario it solves. The status counts the iterations of both stages.
 
 | Cost per iteration and scenario | Size |
 | --- | --- |
