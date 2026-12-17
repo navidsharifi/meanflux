@@ -8,6 +8,11 @@ available, where the same solve captured in a CUDA graph is timed too. The
 same solve in chunks of 16 scenarios measures the cost of chunking. On the
 GPU, four iterations with a host read after each are timed eagerly and with
 `cuda_graph=True`, where the solver captures one iteration and replays it.
+
+The workload of `ErgodicSolver` is two iterations of each of its three
+stages on the congestion game with 16 scenarios on 201 grid points, again
+without a host read. On the GPU, four iterations of each stage with a host
+read after each are timed eagerly and with `cuda_graph=True`.
 """
 
 from typing import Any
@@ -16,11 +21,15 @@ import pytest
 import torch
 
 from meanflux import (
+    ErgodicProblem,
+    ErgodicSolver,
     FiniteHorizonProblem,
     FixedPointSolver,
     Grid,
     LinearQuadraticHamiltonian,
+    LocalCouplingCost,
     MeanTargetCouplingCost,
+    OrderRateHamiltonian,
     TimeGrid,
 )
 from meanflux.numerics import midpoint
@@ -98,3 +107,41 @@ def test_fixed_point_solver_with_host_reads(
     result = guarded_benchmark(lambda: solver.solve(problem), host_syncs=4)
 
     assert result.density.shape == (SCENARIOS, 1, STEPS + 1, GRID)
+
+
+ERGODIC_SCENARIOS = 16
+
+
+def congestion_problem(device: str) -> ErgodicProblem:
+    """Return the ergodic game of the workload, one scenario per congestion cost."""
+    costs = torch.linspace(0.5, 4.0, ERGODIC_SCENARIOS, dtype=torch.float64)[:, None]
+    return ErgodicProblem(
+        hamiltonian=OrderRateHamiltonian(1.0, 0.5, 4.0, dtype=torch.float64),
+        grid=Grid(lower=-6.0, upper=8.0, size=GRID),
+        demand=0.8,
+        volatility=0.5,
+        coupling_cost=LocalCouplingCost(costs),
+    ).to(device)
+
+
+def test_ergodic_solver(guarded_benchmark: GuardedBenchmark) -> None:
+    problem = congestion_problem(DEVICE)
+    solver = ErgodicSolver(max_iter=2, tol=1e-300, check_interval=5)
+
+    result = guarded_benchmark(lambda: solver.solve(problem), host_syncs=0)
+
+    assert result.density.shape == (ERGODIC_SCENARIOS, 1, GRID)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("cuda_graph", [False, True], ids=["eager", "graph"])
+def test_ergodic_solver_with_host_reads(
+    guarded_benchmark: GuardedBenchmark, cuda_graph: bool
+) -> None:
+    problem = congestion_problem("cuda")
+    solver = ErgodicSolver(**CHECKED, cuda_graph=cuda_graph)
+
+    # Four checkpoints in each of the three stages.
+    result = guarded_benchmark(lambda: solver.solve(problem), host_syncs=12)
+
+    assert result.density.shape == (ERGODIC_SCENARIOS, 1, GRID)

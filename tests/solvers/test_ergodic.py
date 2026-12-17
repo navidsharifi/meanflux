@@ -35,20 +35,22 @@ from tests.instances import (
     HERDING_WITHOUT_DEMAND,
     INSTANCES,
     MEAN_TARGET,
+    UPPER_END,
     Instance,
 )
 from tests.oracles import ergodic_linear_quadratic_equilibrium
 from tests.strategies import EXAMPLES, instances
 from tests.tolerances import rounding_tolerance
+from tools.cuda_graphs import GraphSpy, as_if_captured
 
 # ATen operations of one iteration of each stage on the uncoupled game of
 # `uncoupled_problem`, pinned (see
-# `test_operation_count_per_iteration_is_fixed`): 243 for a Newton iteration
-# of the HJB stage and of the coupled stage each, and 269 for a policy
+# `test_operation_count_per_iteration_is_fixed`): 232 for a Newton iteration
+# of the HJB stage, 243 for one of the coupled stage, and 210 for a policy
 # iteration. Through PyTorch 2.15 the forward-mode derivative of the
 # Jacobian also dispatches `prims::mul` and `prims::add` operations, which
 # PyTorch 2.16 does not, so the pin leaves the `prims` namespace out.
-OPERATIONS_PER_ITERATION = 755
+OPERATIONS_PER_ITERATION = 685
 
 # Newton iterations of the HJB stage on the uncoupled game, with the
 # coupled stage converged at its start.
@@ -348,6 +350,33 @@ def test_a_game_without_coupling_is_solved_by_the_start(instance: Instance) -> N
 
     assert bool(result.status.converged)
     assert int(result.status.num_iterations) == 0
+
+
+# The bordered tridiagonal solve of the HJB stage holds the step at the mode
+# of the stationary density. The mode is in the interior of the grid in the
+# first game and near its upper end in the second one, about 390 points from
+# the first point, where the reduced matrix of that point is ill-conditioned.
+@pytest.mark.parametrize(
+    "instance",
+    [
+        replace(CONGESTION, coupling=None, size=401),
+        replace(UPPER_END, coupling=None, volatility=0.1, size=401),
+    ],
+    ids=lambda item: item.name,
+)
+def test_the_start_solves_a_game_without_coupling_on_a_fine_grid(
+    instance: Instance,
+) -> None:
+    problem = instance.ergodic_problem()
+
+    result = ErgodicSolver(tol=1e-9).solve(problem)
+
+    assert bool(result.status.converged)
+    assert int(result.status.num_iterations) == 0
+    hjb, fokker_planck = equations(problem, result)
+    assert float(hjb.abs().max()) <= 1e-9
+    assert float(fokker_planck.abs().max()) <= 1e-9
+    assert_stationary_density(problem, result, torch.float64)
 
 
 def test_local_coupling_of_zero_cost_gives_the_uncoupled_solution() -> None:
@@ -706,9 +735,198 @@ def test_operation_count_per_iteration_is_fixed(
         counts.append(sum(name.startswith("aten::") for name in operations))
 
     # One more iteration of the HJB stage, of the coupled stage and of the
-    # policy iteration: a Jacobian, a dense solve and the freezing each, and
-    # the line search in the first two. Shapes fix the count.
+    # policy iteration. The coupled stage builds a Jacobian and solves a
+    # dense system, the other two solve a bordered tridiagonal system, and
+    # the first two search along the direction. Shapes fix the count.
     assert counts[1] - counts[0] == OPERATIONS_PER_ITERATION
+
+
+# Graph capture inside the solver (`cuda_graph=True`).
+
+RESULT_FIELDS = ("value", "density", "order_rate", "ergodic_constant")
+
+
+def assert_equal_results(found: ErgodicResult, expected: ErgodicResult) -> None:
+    """Assert that two results agree bit for bit, the status included."""
+    for name in RESULT_FIELDS:
+        assert torch.equal(getattr(found, name), getattr(expected, name))
+    for name in ("converged", "num_iterations", "residual"):
+        assert torch.equal(getattr(found.status, name), getattr(expected.status, name))
+
+
+def scenarios_problem(device: str = "cpu") -> ErgodicProblem:
+    """Return the game with three congestion costs, solved in different iterations."""
+    costs = torch.tensor([[0.5], [2.0], [8.0]], dtype=torch.float64, device=device)
+    return congestion_problem(costs, device=device)
+
+
+def test_cuda_graph_off_a_gpu_is_the_eager_solve(
+    operation_counter: OperationCounter,
+) -> None:
+    problem = scenarios_problem()
+    options: dict[str, Any] = {"tol": 1e-10, "check_interval": 2}
+
+    with operation_counter() as eager_operations:
+        expected = ErgodicSolver(**options).solve(problem)
+    with operation_counter() as graph_operations:
+        found = ErgodicSolver(**options, cuda_graph=True).solve(problem)
+
+    assert_equal_results(found, expected)
+    assert graph_operations == eager_operations
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("check_interval", "max_iter"),
+    [(1, 60), (3, 60), (4, 10), (2, 3)],
+)
+def test_a_graph_solve_equals_the_eager_solve_bit_for_bit(
+    check_interval: int, max_iter: int
+) -> None:
+    # (4, 10) ends every stage with an eager block of two iterations, and
+    # (2, 3) has one full block only, so it never captures.
+    problem = scenarios_problem("cuda")
+    options: dict[str, Any] = {
+        "tol": 1e-10,
+        "check_interval": check_interval,
+        "max_iter": max_iter,
+    }
+
+    with as_if_captured():
+        expected = ErgodicSolver(**options).solve(problem)
+        found = ErgodicSolver(**options, cuda_graph=True).solve(problem)
+
+    assert_equal_results(found, expected)
+
+
+@pytest.mark.gpu
+def test_a_graph_solve_with_policy_iteration_equals_the_eager_solve() -> None:
+    problem = HERDING_WITHOUT_DEMAND.ergodic_problem(device="cuda")
+    options: dict[str, Any] = {"max_iter": 20, "tol": 1e-9}
+
+    with as_if_captured():
+        expected = ErgodicSolver(**options).solve(problem)
+        found = ErgodicSolver(**options, cuda_graph=True).solve(problem)
+
+    assert bool(found.status.converged)
+    assert int(found.status.num_iterations) == 20 + POLICY_ITERATIONS
+    assert_equal_results(found, expected)
+
+
+@pytest.mark.gpu
+def test_a_graph_solve_differs_from_the_eager_solve_by_rounding_only() -> None:
+    problem = scenarios_problem("cuda")
+
+    expected = ErgodicSolver(tol=1e-10).solve(problem)
+    found = ErgodicSolver(tol=1e-10, cuda_graph=True).solve(problem)
+
+    assert bool(found.status.converged.all())
+    assert torch.equal(found.status.num_iterations, expected.status.num_iterations)
+    for name in RESULT_FIELDS:
+        torch.testing.assert_close(
+            getattr(found, name),
+            getattr(expected, name),
+            rtol=0.0,
+            atol=rounding_tolerance(torch.float64),
+        )
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("max_iter", "replays"),
+    # Blocks of two: eager, captured and replayed, replayed, eager for the
+    # remainder. A stage of one block never captures.
+    [(7, 2), (6, 2), (4, 1), (2, 0)],
+)
+def test_each_stage_captures_one_graph_and_replays_it_for_every_later_full_block(
+    monkeypatch: pytest.MonkeyPatch,
+    host_sync_counter: HostSyncCounter,
+    max_iter: int,
+    replays: int,
+) -> None:
+    problem = scenarios_problem("cuda")
+    solver = ErgodicSolver(
+        tol=1e-300, max_iter=max_iter, check_interval=2, cuda_graph=True
+    )
+    spy = GraphSpy(monkeypatch)
+
+    with host_sync_counter() as syncs:
+        solver.solve(problem)
+
+    # The HJB stage, Newton's method and policy iteration each use their
+    # budget, since the tolerance is never reached.
+    assert (spy.captures, spy.replays) == (3 * int(replays > 0), 3 * replays)
+    # One host read per checkpoint, as in an eager solve, and the one device
+    # synchronisation of `torch.cuda.graph` per capture.
+    assert syncs == ["__bool__"] * (3 * (max_iter // 2))
+    assert spy.synchronizations == spy.captures
+
+
+@pytest.mark.gpu
+def test_a_solve_recorded_by_autograd_runs_eagerly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def problem() -> ErgodicProblem:
+        cost = nn.Parameter(torch.tensor(2.0, dtype=torch.float64, device="cuda"))
+        return congestion_problem(cost, device="cuda")
+
+    options: dict[str, Any] = {"tol": 1e-300, "max_iter": 4, "check_interval": 1}
+    recorded, expected = problem(), problem()
+    spy = GraphSpy(monkeypatch)
+
+    ErgodicSolver(**options, cuda_graph=True).solve(
+        recorded
+    ).density.square().sum().backward()
+    ErgodicSolver(**options).solve(expected).density.square().sum().backward()
+    assert spy.captures == 0
+    found = next(recorded.parameters()).grad
+    reference = next(expected.parameters()).grad
+    assert found is not None
+    assert reference is not None
+    assert torch.equal(found, reference)
+
+    with torch.no_grad():
+        ErgodicSolver(**options, cuda_graph=True).solve(recorded)
+    assert spy.captures == 3
+
+
+@pytest.mark.gpu
+def test_vmap_of_a_graph_solve_runs_eagerly(monkeypatch: pytest.MonkeyPatch) -> None:
+    costs = torch.tensor([0.5, 2.0], dtype=torch.float64, device="cuda")
+    solver = ErgodicSolver(tol=1e-300, max_iter=4, check_interval=1, cuda_graph=True)
+    spy = GraphSpy(monkeypatch)
+
+    def density(cost: torch.Tensor) -> torch.Tensor:
+        return solver.solve(congestion_problem(cost, device="cuda")).density
+
+    found = torch.func.vmap(density)(costs)
+
+    assert spy.captures == 0
+    expected = ErgodicSolver(tol=1e-300, max_iter=4).solve(
+        congestion_problem(costs[:, None], device="cuda")
+    )
+    torch.testing.assert_close(
+        found, expected.density, rtol=0.0, atol=rounding_tolerance(torch.float64)
+    )
+
+
+@pytest.mark.gpu
+def test_a_graph_solve_allocates_no_more_than_the_eager_solve() -> None:
+    problem = scenarios_problem("cuda")
+    options: dict[str, Any] = {"tol": 1e-300, "max_iter": 3, "check_interval": 1}
+    peaks = []
+    for cuda_graph in (False, True):
+        solver = ErgodicSolver(**options, cuda_graph=cuda_graph)
+        torch.cuda.synchronize()
+        baseline = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        result = solver.solve(problem)
+        torch.cuda.synchronize()
+        peaks.append(torch.cuda.max_memory_allocated() - baseline)
+        del result
+        assert torch.cuda.memory_allocated() == baseline
+
+    assert peaks[1] <= peaks[0]
 
 
 # Options.
@@ -717,6 +935,7 @@ def test_operation_count_per_iteration_is_fixed(
 @pytest.mark.parametrize(
     ("options", "error", "match"),
     [
+        ({"cuda_graph": 1}, TypeError, "cuda_graph"),
         ({"max_iter": 0}, ValueError, "max_iter"),
         ({"max_iter": 2.0}, TypeError, "max_iter"),
         ({"tol": 0.0}, ValueError, "tol"),
@@ -739,5 +958,6 @@ def test_a_problem_of_another_type_is_rejected() -> None:
 
 def test_repr_shows_the_options() -> None:
     assert repr(ErgodicSolver(max_iter=7)) == (
-        "ErgodicSolver(max_iter=7, tol=1e-08, check_interval=1)"
+        "ErgodicSolver(max_iter=7, tol=1e-08, check_interval=1, cuda_graph=False)"
     )
+    assert repr(ErgodicSolver(cuda_graph=True)).endswith("cuda_graph=True)")

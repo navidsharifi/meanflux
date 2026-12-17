@@ -152,19 +152,23 @@ every CI runner.
 the stationary density of a policy follows from detailed balance,
 $m_{i+1} / m_i = a_i / b_{i+1}$ with the rates $a$ up and $b$ down, which
 is positive and of mass one for every iterate. The density is eliminated
-this way, and each Newton iteration builds the Jacobian of the HJB
-equations in $(u, \lambda)$ by forward-mode differentiation and solves it
-densely, batched over the scenarios, with a line search on the residual.
+this way, and each Newton iteration on the coupled equations builds the
+Jacobian of the HJB equations in $(u, \lambda)$ by forward-mode
+differentiation and solves it densely, batched over the scenarios, with a
+line search on the residual. For a given density the Jacobian is the
+generator bordered by the ergodic constant and the normalisation, so the
+start and the policy iteration solve it with two tridiagonal solves, with
+the step held at the mode of the stationary density.
 On the linear-quadratic game it converges at first order in $h$ to the
 Ornstein-Uhlenbeck equilibrium, as the
 [convergence figure](../formulations.md#convergence-to-the-exact-equilibrium)
 shows.
 
-| Stage | Unknowns | Equations |
+| Stage | Equations | Linear system |
 | --- | --- | --- |
-| Start | $(u, \lambda)$ | HJB equation with the coupling cost at the uniform density, by Newton's method (Howard's policy iteration) |
-| Newton | $(u, \lambda)$ | HJB equation with the coupling cost at the stationary density $m(u)$ of the policy, by damped Newton iterations until the residual is below `tol` |
-| Policy iteration | $(u, \lambda)$ | HJB equation linearised at the iterate, with the coupling cost frozen at the stationary density of its policy, full steps from the same start, only for the scenarios that Newton's method leaves unsolved |
+| Start | HJB equation with the coupling cost at the uniform density, by Newton's method (Howard's policy iteration) | bordered tridiagonal |
+| Newton | HJB equation with the coupling cost at the stationary density $m(u)$ of the policy, by damped Newton iterations until the residual is below `tol` | dense |
+| Policy iteration | HJB equation linearised at the iterate, with the coupling cost frozen at the stationary density of its policy, full steps from the same start, only for the scenarios that Newton's method leaves unsolved | bordered tridiagonal |
 
 A herding coupling is not monotone. The residual can then have a local
 minimum at a kink of the numerical Hamiltonian, where no step along the
@@ -176,9 +180,21 @@ every scenario it solves. The status counts the iterations of both stages.
 
 | Cost per iteration and scenario | Size |
 | --- | --- |
-| Jacobian | $(N_x + 1)^2$ entries, at most 16 such matrices at the peak |
-| Dense solve | $O(N_x^3)$ operations |
+| Bordered tridiagonal solve (start, policy iteration) | $O(N_x)$ operations, no matrix |
+| Jacobian (Newton) | $(N_x + 1)^2$ entries, at most 16 such matrices at the peak |
+| Dense solve (Newton) | $O(N_x^3)$ operations |
 | Host reads | one per checkpoint, none inside an iteration |
+
+No iteration of any stage branches in Python on tensor values, the dense
+solve and the line search included. With `cuda_graph=True` each stage
+therefore captures the iterations between two checkpoints once as a CUDA
+graph and replays them, as `FixedPointSolver` does, and the result differs
+from the eager one by rounding only.
+
+```python
+solver = ErgodicSolver(tol=1e-10, cuda_graph=True)
+result = solver.solve(problem.to("cuda"))
+```
 
 <div class="mf-figure" data-figure="ergodic" data-src="../../assets/figures/ergodic.json"></div>
 <p class="mf-caption">The stationary density and the ergodic constant of

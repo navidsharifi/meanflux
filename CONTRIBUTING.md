@@ -107,8 +107,11 @@ checked by the linter or by `tests/test_architecture.py`.
   a CUDA graph. A GPU test captures it with `tools.cuda_graphs.capture`,
   changes the data in place, and compares the replay with the eager solve
   run under `as_if_captured`, which must agree bit for bit. A solver that
-  captures its own blocks of iterations (`cuda_graph=True`) is compared
-  with its eager solve in the same way.
+  captures its own blocks of iterations (`cuda_graph=True`) does it with
+  `capture_block` of `meanflux/core/_cuda_graphs.py` and is compared with
+  its eager solve in the same way. Code that runs on a GPU only is not
+  covered on the hosted runners, so run the suite once with
+  `CUDA_VISIBLE_DEVICES=-1` and read its coverage before a pull request.
 - The peak memory of a solver is pinned in trajectories with
   `tools.operations.MemoryRecorder`, which counts the storage of the
   tensors a block allocates on any device, so the budget holds on the CPU
