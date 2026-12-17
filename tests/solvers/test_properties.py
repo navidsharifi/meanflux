@@ -33,6 +33,10 @@ SOLVERS: dict[str, Solver[Any, FiniteHorizonResult]] = {
     "FixedPointSolver-chunks": FixedPointSolver(
         relaxation=0.5, max_iter=2, tol=1e-300, newton_iterations=8, chunk_size=2
     ),
+    # Three iterations, so two relaxations come from Aitken's rule.
+    "FixedPointSolver-aitken": FixedPointSolver(
+        acceleration="aitken", max_iter=3, tol=1e-300, newton_iterations=8
+    ),
 }
 """Every finite-horizon solver, with a fixed number of iterations, by name."""
 

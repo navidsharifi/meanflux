@@ -1788,6 +1788,16 @@
   /* Solvers: damped fixed-point iteration on the mean-target game.      */
   /* ------------------------------------------------------------------ */
 
+  /** Name of a column of the solver figure: its relaxation, or the rule that chooses it. */
+  function relaxationLabel(column) {
+    return column.acceleration === "aitken" ? "Aitken" : String(column.relaxation);
+  }
+
+  /** The relaxation of a column in words, for a tooltip or a caption line. */
+  function relaxationPhrase(column) {
+    return column.acceleration === "aitken" ? "ω by Aitken's rule" : `ω = ${column.relaxation}`;
+  }
+
   /** Index of the relaxation that converged in the fewest iterations, or -1. */
   function fastestColumn(columns, row) {
     let best = -1;
@@ -1824,7 +1834,7 @@
       title.textContent = `iterations to residual ${formatResidual(data.tol)}`;
       columns.forEach((column, j) => {
         const label = svg("text", { x: l + (j + 0.5) * cellWidth, y: height - b + 16, class: "mf-axis-label", "text-anchor": "middle" }, chart);
-        label.textContent = String(column.relaxation);
+        label.textContent = relaxationLabel(column);
       });
       const axis = svg("text", { x: (l + width - r) / 2, y: height - 4, class: "mf-axis-label", "text-anchor": "middle" }, chart);
       axis.textContent = "relaxation ω";
@@ -1842,7 +1852,7 @@
           for (const element of [cell, text]) {
             element.addEventListener("click", () => select(i));
             element.addEventListener("pointermove", (event) =>
-              tip.show([`θ = ${weight}, ω = ${column.relaxation}`, converged ? `converged in ${column.iterations[i]} iterations` : `not converged in ${data.max_iter}`, `residual ${formatResidual(column.residual[i])}`], event.clientX, event.clientY)
+              tip.show([`θ = ${weight}, ${relaxationPhrase(column)}`, converged ? `converged in ${column.iterations[i]} iterations` : `not converged in ${data.max_iter}`, `residual ${formatResidual(column.residual[i])}`], event.clientX, event.clientY)
             );
             element.addEventListener("pointerleave", () => tip.hide());
           }
@@ -1901,7 +1911,7 @@
       if (best < 0) lines.push(`no relaxation converged in ${data.max_iter} iterations`);
       else {
         const gap = Math.max(...columns[best].mean[chosen].map((value, k) => Math.abs(value - exact[k])));
-        lines.push(`fastest: ω = ${columns[best].relaxation} in ${columns[best].iterations[chosen]} iterations`, `largest gap to the closed form ${format(gap, 3)}`);
+        lines.push(`fastest: ${relaxationPhrase(columns[best])} in ${columns[best].iterations[chosen]} iterations`, `largest gap to the closed form ${format(gap, 3)}`);
       }
       facts.replaceChildren(...lines.map((text) => html("span", {}, null, text)));
     }
@@ -2260,6 +2270,8 @@
       formatSeconds,
       formatResidual,
       fastestColumn,
+      relaxationLabel,
+      relaxationPhrase,
       shares,
       chunkTradeOff,
       finestOrders,

@@ -1022,6 +1022,283 @@ def test_each_chunk_costs_one_solve_and_three_copies(
     assert len(chunked) == scenarios * (len(alone) + 3) + 6
 
 
+# Aitken's rule.
+
+# Operations of one iteration with Aitken's rule on the uncoupled game: 19
+# more than a plain iteration, for the gap, the two inner products of the
+# rule and its bounds.
+AITKEN_OPERATIONS_PER_ITERATION = OPERATIONS_PER_ITERATION + 19
+
+
+@pytest.mark.parametrize(
+    ("congestion_cost", "size", "steps"),
+    [
+        (8.0, 41, 8),
+        (32.0, 41, 8),
+        pytest.param(8.0, 81, 20, marks=pytest.mark.slow),
+    ],
+)
+def test_aitken_solves_a_strong_congestion_without_a_tuned_relaxation(
+    congestion_cost: float, size: int, steps: int
+) -> None:
+    # The fixed relaxation that these games need falls from 0.5 to 0.25 and
+    # to 0.1 (D173). The rule starts from the plain iteration.
+    game = replace(CONGESTION, coupling=congestion_cost, size=size, steps=steps)
+    problem = game.problem()
+    solver = FixedPointSolver(
+        acceleration="aitken", max_iter=60, tol=1e-9, newton_iterations=6
+    )
+
+    result = solver.solve(problem)
+
+    assert bool(result.status.converged)
+    mass = midpoint(result.density, spacing=problem.grid.spacing)
+    torch.testing.assert_close(
+        mass, torch.ones_like(mass), rtol=0.0, atol=rounding_tolerance(torch.float64)
+    )
+    assert bool((result.density >= 0.0).all())
+
+
+def test_aitken_reaches_the_equilibrium_of_a_fixed_relaxation_sooner() -> None:
+    problem = CONGESTION.problem()
+    options: dict[str, Any] = {"tol": 1e-10, "max_iter": 100, "newton_iterations": 6}
+
+    damped = FixedPointSolver(relaxation=0.5, **options).solve(problem)
+    aitken = FixedPointSolver(acceleration="aitken", **options).solve(problem)
+
+    assert bool(damped.status.converged)
+    assert bool(aitken.status.converged)
+    assert int(aitken.status.num_iterations) < int(damped.status.num_iterations)
+    for field in ("value", "density", "order_rate"):
+        torch.testing.assert_close(
+            getattr(aitken, field), getattr(damped, field), rtol=0.0, atol=1e-8
+        )
+
+
+def test_aitken_solves_a_game_without_coupling_in_two_iterations() -> None:
+    # The response does not depend on the density, so the gap shrinks by
+    # 1 - omega in the first step and the rule returns the relaxation 1.
+    problem = uncoupled_problem()
+    reference = FixedPointSolver(tol=1e-11).solve(problem)
+
+    damped = FixedPointSolver(relaxation=0.25, tol=1e-11, max_iter=2).solve(problem)
+    aitken = FixedPointSolver(
+        relaxation=0.25, acceleration="aitken", tol=1e-11, max_iter=2
+    ).solve(problem)
+
+    assert not bool(damped.status.converged)
+    assert bool(aitken.status.converged)
+    assert int(aitken.status.num_iterations) == 2
+    torch.testing.assert_close(aitken.density, reference.density, rtol=0.0, atol=1e-12)
+
+
+def test_aitken_keeps_its_relaxation_once_the_gap_stops_changing() -> None:
+    # From the plain first step the gap of the uncoupled game is exactly
+    # zero, and so is its change in every later iteration.
+    problem = uncoupled_problem()
+    options: dict[str, Any] = {"max_iter": 5, "tol": 1e-300, "check_interval": 6}
+
+    plain = FixedPointSolver(**options).solve(problem)
+    aitken = FixedPointSolver(acceleration="aitken", **options).solve(problem)
+
+    assert_equal_results(aitken, plain)
+
+
+def test_batched_solve_with_aitken_equals_looped_solves() -> None:
+    weights = torch.tensor([[-2.0], [0.0], [1.0]], dtype=torch.float64)
+    solver = FixedPointSolver(acceleration="aitken", tol=1e-10)
+    batched = solver.solve(game_problem(mean_weight=weights))
+
+    assert bool(batched.status.converged.all())
+    counts = set()
+    for scenario in range(3):
+        single = solver.solve(game_problem(mean_weight=float(weights[scenario])))
+        for name in ("value", "density", "order_rate"):
+            torch.testing.assert_close(
+                getattr(batched, name)[scenario],
+                getattr(single, name),
+                rtol=0.0,
+                atol=rounding_tolerance(torch.float64),
+            )
+        assert batched.status.num_iterations[scenario] == single.status.num_iterations
+        counts.add(int(single.status.num_iterations))
+    # Each scenario has its own relaxation and converges at its own iteration.
+    assert len(counts) > 1
+
+
+def test_result_with_aitken_does_not_depend_on_check_interval() -> None:
+    weights = torch.tensor([[-2.0], [1.0]], dtype=torch.float64)
+    problem = game_problem(mean_weight=weights)
+
+    every = FixedPointSolver(acceleration="aitken", tol=1e-10).solve(problem)
+    rarely = FixedPointSolver(acceleration="aitken", tol=1e-10, check_interval=7).solve(
+        problem
+    )
+
+    for name in ("value", "density", "order_rate"):
+        assert torch.equal(getattr(every, name), getattr(rarely, name))
+    assert torch.equal(every.status.num_iterations, rarely.status.num_iterations)
+
+
+def test_chunked_solve_with_aitken_equals_the_solve_of_the_whole_batch() -> None:
+    problem = mixed_batch_problem()
+    options: dict[str, Any] = {"acceleration": "aitken", "tol": 1e-10}
+
+    whole = FixedPointSolver(**options).solve(problem)
+    chunked = FixedPointSolver(**options, chunk_size=4).solve(problem)
+
+    assert bool(whole.status.converged.all())
+    for name in ("value", "density", "order_rate"):
+        torch.testing.assert_close(
+            getattr(chunked, name),
+            getattr(whole, name),
+            rtol=0.0,
+            atol=rounding_tolerance(torch.float64),
+        )
+    assert torch.equal(chunked.status.num_iterations, whole.status.num_iterations)
+
+
+def test_vmap_of_a_solve_with_aitken_equals_the_batched_solve() -> None:
+    weights = torch.tensor([[-2.0], [0.0], [1.0]], dtype=torch.float64)
+    solver = FixedPointSolver(acceleration="aitken", max_iter=6, tol=1e-300)
+
+    def solve(weight: torch.Tensor) -> torch.Tensor:
+        return solver.solve(game_problem(mean_weight=weight)).density
+
+    density = torch.func.vmap(solve)(weights)
+    batched = solver.solve(game_problem(mean_weight=weights)).density
+
+    torch.testing.assert_close(
+        density, batched, rtol=0.0, atol=rounding_tolerance(torch.float64)
+    )
+
+
+def test_solve_with_aitken_preserves_device_and_dtype(
+    device: torch.device, dtype: torch.dtype
+) -> None:
+    problem = game_problem(dtype=dtype, device=device.type, mean_weight=-2.0)
+    tol = 1e-10 if dtype == torch.float64 else 1e-3
+
+    result = FixedPointSolver(acceleration="aitken", tol=tol).solve(problem)
+
+    assert bool(result.status.converged)
+    for tensor in (result.value, result.density, result.order_rate):
+        assert tensor.shape == (1, 11, GRID.size)
+        assert tensor.device.type == device.type
+        assert tensor.dtype == dtype
+    assert result.status.residual.device.type == device.type
+
+
+@pytest.mark.slow
+def test_gradients_of_an_unrolled_solve_with_aitken_are_correct() -> None:
+    grid = Grid(lower=-2.5, upper=2.5, size=6)
+    points = grid.points(dtype=torch.float64)
+    density = torch.exp(-0.5 * (points - 0.4) ** 2)
+    inputs = tuple(
+        torch.tensor(value, dtype=torch.float64).requires_grad_()
+        for value in (
+            *([cost] for cost in GRADIENT_COSTS["order_rate"]),
+            [0.5],
+            [0.6],
+            [2.0],
+            [-1.5],
+            (density / midpoint(density, spacing=grid.spacing)).tolist(),
+            (0.1 * (points - 0.3) ** 2).tolist(),
+        )
+    )
+
+    def solve(*tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        *costs, demand, volatility, deviation_cost, mean_weight, initial, terminal = (
+            tensors
+        )
+        problem = FiniteHorizonProblem(
+            hamiltonian=OrderRateHamiltonian(*costs),
+            grid=grid,
+            time_grid=TimeGrid(horizon=0.5, steps=2),
+            demand=demand,
+            volatility=volatility,
+            initial_density=initial,
+            terminal_cost=terminal,
+            coupling_cost=MeanTargetCouplingCost(deviation_cost, mean_weight),
+        )
+        # Three iterations, so two relaxations come from the rule.
+        result = FixedPointSolver(
+            acceleration="aitken", max_iter=3, tol=1e-300, newton_iterations=2
+        ).solve(problem)
+        return result.value, result.density, result.order_rate
+
+    assert gradcheck(solve, inputs)
+    assert gradgradcheck(solve, inputs)
+
+
+def test_host_syncs_with_aitken_are_one_per_checkpoint(
+    host_sync_counter: HostSyncCounter,
+) -> None:
+    problem = game_problem(mean_weight=-2.0)
+
+    with host_sync_counter() as every:
+        result = FixedPointSolver(acceleration="aitken", tol=1e-10).solve(problem)
+    with host_sync_counter() as never:
+        FixedPointSolver(acceleration="aitken", max_iter=2, check_interval=5).solve(
+            problem
+        )
+
+    assert bool(result.status.converged)
+    assert every == ["__bool__"] * int(result.status.num_iterations)
+    assert never == []
+
+
+def test_operation_count_per_iteration_with_aitken_is_fixed(
+    operation_counter: OperationCounter,
+) -> None:
+    problem = uncoupled_problem()
+    counts = []
+    for max_iter in (1, 2):
+        with operation_counter() as operations:
+            FixedPointSolver(
+                acceleration="aitken", max_iter=max_iter, tol=1e-300, check_interval=5
+            ).solve(problem)
+        counts.append(len(operations))
+
+    assert counts[1] - counts[0] == AITKEN_OPERATIONS_PER_ITERATION
+
+
+@pytest.mark.parametrize(("scenarios", "steps"), [(64, 10), (16, 40)])
+def test_peak_memory_of_a_solve_with_aitken_stays_within_thirteen_and_a_half(
+    scenarios: int, steps: int
+) -> None:
+    # Measured 12.1 and 12.8 trajectories, one more than the plain solve:
+    # the gap, which the state carries next to the pair.
+    problem = memory_problem(scenarios, steps)
+
+    with MemoryRecorder() as memory:
+        FixedPointSolver(acceleration="aitken", **ONE_ITERATION).solve(problem)
+
+    trajectory = 8 * scenarios * (steps + 1) * problem.grid.size
+    assert memory.max_memory_allocated <= 13.5 * trajectory
+    assert memory.memory_allocated == 0
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(("check_interval", "max_iter"), [(1, 40), (3, 40), (4, 10)])
+def test_a_graph_solve_with_aitken_equals_the_eager_solve_bit_for_bit(
+    check_interval: int, max_iter: int
+) -> None:
+    problem = scenarios_problem("cuda")
+    options: dict[str, Any] = {
+        "acceleration": "aitken",
+        "tol": 1e-10,
+        "check_interval": check_interval,
+        "max_iter": max_iter,
+    }
+
+    with as_if_captured():
+        expected = FixedPointSolver(**options).solve(problem)
+        found = FixedPointSolver(**options, cuda_graph=True).solve(problem)
+
+    assert_equal_results(found, expected)
+
+
 # Options.
 
 
@@ -1040,6 +1317,8 @@ def test_each_chunk_costs_one_solve_and_three_copies(
         ({"chunk_size": 0}, ValueError, "chunk_size"),
         ({"chunk_size": 2.0}, TypeError, "chunk_size"),
         ({"cuda_graph": 1}, TypeError, "cuda_graph"),
+        ({"acceleration": True}, TypeError, "acceleration"),
+        ({"acceleration": "anderson"}, ValueError, "None or 'aitken'"),
     ],
 )
 def test_options_are_validated(
@@ -1056,9 +1335,10 @@ def test_a_problem_of_another_type_is_rejected() -> None:
 
 def test_repr_shows_the_options() -> None:
     assert repr(FixedPointSolver(relaxation=0.5, max_iter=7)) == (
-        "FixedPointSolver(relaxation=0.5, max_iter=7, tol=1e-08, check_interval=1, "
-        "newton_iterations=4, chunk_size=None, cuda_graph=False)"
+        "FixedPointSolver(relaxation=0.5, acceleration=None, max_iter=7, tol=1e-08, "
+        "check_interval=1, newton_iterations=4, chunk_size=None, cuda_graph=False)"
     )
+    assert "acceleration='aitken'" in repr(FixedPointSolver(acceleration="aitken"))
     assert repr(FixedPointSolver(chunk_size=64, cuda_graph=True)).endswith(
         "chunk_size=64, cuda_graph=True)"
     )

@@ -129,7 +129,8 @@ Every figure on this site is drawn in the browser from data that
     ---
 
     `FixedPointSolver` computes the equilibrium of a finite-horizon game by
-    a damped fixed-point iteration on the density. A solve with a fixed
+    a damped fixed-point iteration on the density, with a fixed relaxation
+    or one chosen per scenario by Aitken's rule. A solve with a fixed
     number of iterations reads nothing back from the GPU and can be
     captured whole in a CUDA graph, and with `cuda_graph=True` a solve
     that stops on its tolerance replays the iterations between two host

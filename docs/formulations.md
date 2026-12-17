@@ -319,6 +319,19 @@ which is the Picard iteration for $\omega = 1$ and a damped iteration for
 $\omega < 1$[^12]. It stops when the largest residual of the discrete HJB
 and FP equations, at the pair $(u_k, m_k)$, falls below a tolerance.
 
+The relaxation that a game needs depends on its coupling cost and on the
+grids. With `acceleration="aitken"` the solver chooses it for every
+scenario and iteration by Aitken's $\Delta^2$ rule[^19], from the gaps
+$r_k = \Phi(m_k) - m_k$ before and after a step,
+
+$$
+\omega_{k+1} = - \omega_k \,
+\frac{\langle r_k , \, r_{k+1} - r_k \rangle}{\lVert r_{k+1} - r_k \rVert^2} ,
+$$
+
+kept in $[10^{-2}, 1]$, so that every iterate remains a convex combination
+of densities.
+
 ## Convergence to the exact equilibrium
 
 The implicit Euler steps and the one-sided differences have a truncation
@@ -404,3 +417,4 @@ so the stockout threshold $x = 0$ need not be a grid point.
 [^16]: J. R. Norris (1997). *Markov Chains*, Section 3.5. Cambridge University Press.
 [^17]: P. Cardaliaguet, J.-M. Lasry, P.-L. Lions and A. Porretta (2012). Long time average of mean field games. *Networks and Heterogeneous Media*, 7(2), 279-301.
 [^18]: M. Bardi (2012). Explicit solutions of some linear-quadratic mean field games. *Networks and Heterogeneous Media*, 7(2), 243-261.
+[^19]: B. M. Irons and R. C. Tuck (1969). A version of the Aitken accelerator for computer iteration. *International Journal for Numerical Methods in Engineering*, 1(3), 275-277. The form used here is the dynamic relaxation of U. Küttler and W. A. Wall (2008). Fixed-point fluid-structure interaction solvers with dynamic relaxation. *Computational Mechanics*, 43, 61-72.

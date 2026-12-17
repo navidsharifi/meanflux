@@ -459,7 +459,7 @@ def test_ergodic_solves_converge_to_the_closed_form_at_first_order(
 
 @pytest.fixture(scope="module")
 def solver_figure() -> dict[str, Any]:
-    """Return the solver figure with the plain iteration only, one solve.
+    """Return the solver figure with the plain iteration and Aitken's rule.
 
     The chunked solves run in one and in two chunks only, and the grid is
     refined once.
@@ -475,11 +475,13 @@ def test_solver_figure_holds_one_column_per_relaxation(
     solver_figure: dict[str, Any],
 ) -> None:
     weights = solver_figure["mean_weights"]
-    (column,) = solver_figure["columns"]
+    column, aitken = solver_figure["columns"]
 
     assert weights == [-2.0, -1.0, 0.0, 0.5, 1.0]
     assert solver_figure["times"][-1] == pytest.approx(2.0)
     assert column["relaxation"] == 1.0
+    assert column["acceleration"] is None
+    assert aitken["acceleration"] == "aitken"
     for key in ("converged", "iterations", "residual", "mean"):
         assert len(column[key]) == len(weights)
     for mean, exact in zip(column["mean"], solver_figure["exact_mean"], strict=True):
@@ -490,7 +492,7 @@ def test_solver_figure_holds_one_column_per_relaxation(
 def test_plain_iteration_diverges_only_for_the_strongly_monotone_weight(
     solver_figure: dict[str, Any],
 ) -> None:
-    (column,) = solver_figure["columns"]
+    column, _ = solver_figure["columns"]
     tol = solver_figure["tol"]
 
     assert column["converged"] == [False, True, True, True, True]
@@ -820,6 +822,44 @@ def test_browser_helpers_lay_out_trees_and_sweeps(tmp_path: Path) -> None:
     assert density == pytest.approx(1.0 / math.sqrt(2.0 * math.pi * 0.25))
     assert nearest == [0, 0, 3, 2, 4]
     assert covered == pytest.approx([0.0, 0.0, 0.15, 0.5, 0.5])
+
+
+def test_aitken_rule_converges_for_every_weight_of_the_solver_figure(
+    solver_figure: dict[str, Any],
+) -> None:
+    plain, aitken = solver_figure["columns"]
+
+    # The weight that the plain iteration does not solve included, and in
+    # fewer iterations over the five weights.
+    assert aitken["converged"] == [True] * 5
+    assert not plain["converged"][0]
+    assert sum(aitken["iterations"]) < sum(plain["iterations"])
+    for mean, exact in zip(aitken["mean"], solver_figure["exact_mean"], strict=True):
+        # First order in a time step of 0.2.
+        assert max(abs(a - b) for a, b in zip(mean, exact, strict=True)) < 0.2
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_browser_helper_names_a_column_by_its_relaxation_or_its_rule() -> None:
+    columns = [
+        {"relaxation": 0.75, "acceleration": None},
+        {"relaxation": 1.0, "acceleration": "aitken"},
+    ]
+    check = f"""
+    const figures = require({json.dumps(str(SCRIPT))});
+    const columns = {json.dumps(columns)};
+    const names = [figures.relaxationLabel, figures.relaxationPhrase];
+    console.log(JSON.stringify(names.map((name) => columns.map(name))));
+    """
+
+    result = subprocess.run(
+        ["node", "-e", check], capture_output=True, encoding="utf-8", check=True
+    )
+
+    assert json.loads(result.stdout) == [
+        ["0.75", "Aitken"],
+        ["ω = 0.75", "ω by Aitken's rule"],
+    ]
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")

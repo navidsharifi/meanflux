@@ -17,6 +17,27 @@ plain Picard iteration. A smaller $\omega$ damps the iteration, which
 helps when $\Phi$ is not a contraction, for example when the coupling cost
 is not monotone and firms herd towards their peers.
 
+The relaxation that a game needs depends on its coupling cost and on the
+grids. For a strong local coupling it shrinks as the congestion cost grows
+and as the grids are refined. With `acceleration="aitken"` the solver
+chooses it for every scenario and iteration by Aitken's $\Delta^2$ rule in
+the vector form of Irons and Tuck (1969), the dynamic relaxation of
+Küttler and Wall (2008). With the gap $r_k = \Phi(m_k) - m_k$ of the
+iterate, the update $m_{k+1} = m_k + \omega_k r_k$ is followed by
+
+$$
+\omega_{k+1} = - \omega_k \,
+\frac{\langle r_k , \, r_{k+1} - r_k \rangle}{\lVert r_{k+1} - r_k \rVert^2} ,
+$$
+
+the relaxation that would cancel the gap if $\Phi$ were affine along the
+last step, with the inner product over the nodes, the time points and the
+grid of one scenario. The value is kept in $[10^{-2}, 1]$, so every
+iterate is a convex combination of densities and stays a nonnegative
+density of mass one. The first iteration uses `relaxation`. The rule
+needs no residual evaluation of its own and one more trajectory of
+memory, the gap.
+
 The discrete system is that of Achdou and Capuzzo-Dolcetta (2010). The HJB
 step from $t_{n+1}$ to $t_n$ reads the coupling cost at the density of the
 later time,
@@ -71,10 +92,20 @@ References:
     Y. Achdou and M. Laurière (2020). Mean field games and applications:
     numerical aspects. In *Mean Field Games*, Lecture Notes in Mathematics
     2281, 249-307. Springer.
+
+    B. M. Irons and R. C. Tuck (1969). A version of the Aitken accelerator
+    for computer iteration. *International Journal for Numerical Methods in
+    Engineering*, 1(3), 275-277.
+
+    U. Küttler and W. A. Wall (2008). Fixed-point fluid-structure
+    interaction solvers with dynamic relaxation. *Computational Mechanics*,
+    43, 61-72.
 """
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
+from typing import Literal
 
 import torch
 from torch import nn
@@ -94,6 +125,15 @@ __all__ = ["FixedPointSolver"]
 # Dimensions of a time-first equation reduced to one residual per scenario:
 # time, node and grid.
 _REDUCED_DIMS = (0, -2, -1)
+# Dimensions of a trajectory that belong to one scenario: node, time and grid.
+_SCENARIO_DIMS = (-3, -2, -1)
+# Smallest relaxation that Aitken's rule may choose.
+_MIN_RELAXATION = 1e-2
+
+# An iteration maps its state and the status to the next state. The state
+# starts with the value function and the density.
+_State = tuple[torch.Tensor, ...]
+_Iteration = Callable[..., _State]
 
 
 class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
@@ -112,6 +152,11 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
     Args:
         relaxation: Weight $\omega \in (0, 1]$ of the new density in each
             update. 1 is the plain Picard iteration.
+        acceleration: `None` for the fixed `relaxation`, or `"aitken"` to
+            choose the relaxation of every scenario and iteration by
+            Aitken's rule (see the module description). The first iteration
+            then uses `relaxation`, and the later ones a value in
+            $[10^{-2}, 1]$.
         max_iter: Maximum number of iterations, at least 1.
         tol: Positive tolerance on the residual of the discrete system.
         check_interval: Number of iterations between two host reads of the
@@ -172,6 +217,7 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
         self,
         *,
         relaxation: float = 1.0,
+        acceleration: Literal["aitken"] | None = None,
         max_iter: int = 200,
         tol: float = 1e-8,
         check_interval: int = 1,
@@ -184,6 +230,15 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
         relaxation = positive_float(relaxation, "relaxation")
         if relaxation > 1.0:
             raise ValueError(f"Expected relaxation in (0, 1], got {relaxation}.")
+        if acceleration is not None and not isinstance(acceleration, str):
+            raise TypeError(
+                "Expected acceleration to be a str or None, "
+                f"got {type(acceleration).__name__}."
+            )
+        if acceleration not in (None, "aitken"):
+            raise ValueError(
+                f"Expected acceleration to be None or 'aitken', got {acceleration!r}."
+            )
         for name, count in (
             ("max_iter", max_iter),
             ("check_interval", check_interval),
@@ -197,6 +252,7 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
                 f"Expected cuda_graph to be a bool, got {type(cuda_graph).__name__}."
             )
         self.relaxation = relaxation
+        self.acceleration = acceleration
         self.max_iter = max_iter
         self.tol = positive_float(tol, "tol")
         self.check_interval = check_interval
@@ -207,7 +263,8 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
     def extra_repr(self) -> str:
         """Show the options."""
         return (
-            f"relaxation={self.relaxation}, max_iter={self.max_iter}, "
+            f"relaxation={self.relaxation}, acceleration={self.acceleration!r}, "
+            f"max_iter={self.max_iter}, "
             f"tol={self.tol}, check_interval={self.check_interval}, "
             f"newton_iterations={self.newton_iterations}, "
             f"chunk_size={self.chunk_size}, cuda_graph={self.cuda_graph}"
@@ -298,32 +355,49 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
         density = scheme.initial.unsqueeze(-2).expand(scheme.trajectory_shape)
         value = scheme.hjb_sweep(scheme.cost(density))
         status = ConvergenceStatus.start(scheme.residual(value, density), tol=self.tol)
+        iteration, state = self._iteration(scheme, value, density)
+        del value, density
         graph: torch.cuda.CUDAGraph | None = None
         for start in range(0, self.max_iter, self.check_interval):
             count = min(self.check_interval, self.max_iter - start)
             full = count == self.check_interval
-            if graph is None and full and start > 0 and self._captures(value, density):
-                graph = self._capture(scheme, value, density, status)
+            if graph is None and full and start > 0 and self._captures(*state[:2]):
+                graph = self._capture(scheme, iteration, state, status)
             if graph is not None and full:
                 graph.replay()
             else:
                 for _ in range(count):
-                    value, density = scheme.iterate(
-                        value, density, status, relaxation=self.relaxation
-                    )
-                    status = status.update(
-                        scheme.residual(value, density), tol=self.tol
-                    )
+                    state = iteration(*state, status)
+                    status = status.update(scheme.residual(*state[:2]), tol=self.tol)
             if status.should_stop(
                 start + count - 1, check_interval=self.check_interval
             ):
                 break
+        value, density = state[:2]
         dtype = problem.initial_density.dtype
         return FiniteHorizonResult(
             value=value.to(dtype),
             density=density.to(dtype),
             order_rate=scheme.order_rate(value).to(dtype),
             status=status,
+        )
+
+    def _iteration(
+        self, scheme: "_Scheme", value: torch.Tensor, density: torch.Tensor
+    ) -> tuple[_Iteration, _State]:
+        """Return the iteration of the options and its state at the first pair.
+
+        The state is the pair, and with Aitken's rule also the gap of the
+        pair and the relaxation of each scenario.
+        """
+        if self.acceleration is None:
+            return partial(scheme.iterate, relaxation=self.relaxation), (value, density)
+        relaxation = value.new_full(value.shape[:-3], self.relaxation)
+        return scheme.iterate_with_aitken, (
+            value,
+            density,
+            scheme.gap(value, density),
+            relaxation,
         )
 
     def _captures(self, value: torch.Tensor, density: torch.Tensor) -> bool:
@@ -342,33 +416,31 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
     def _capture(
         self,
         scheme: "_Scheme",
-        value: torch.Tensor,
-        density: torch.Tensor,
+        iteration: _Iteration,
+        state: _State,
         status: ConvergenceStatus,
     ) -> torch.cuda.CUDAGraph:
         """Capture one block of iterations that updates its state in place.
 
-        The state is the pair and the three fields of the status, each the
-        output of an eager iteration, so no two of them share memory and
-        those iterations warmed up every kernel of the block. Each captured
-        iteration writes the next pair into the state before the residual,
-        so that the old pair is not alive next to the new one, and then the
-        next status. The capture runs no work, so the state is unchanged on
-        return, and every replay advances it by one block. A checkpoint
-        follows every replay and waits for it, so the graph and its memory
-        pool are released after their last use.
+        The state of the iteration and the three fields of the status are
+        each the output of an eager iteration, so no two of them share
+        memory and those iterations warmed up every kernel of the block.
+        Each captured iteration writes the next state into the state before
+        the residual, so that the old pair is not alive next to the new
+        one, and then the next status. The capture runs no work, so the
+        state is unchanged on return, and every replay advances it by one
+        block. A checkpoint follows every replay and waits for it, so the
+        graph and its memory pool are released after their last use.
         """
         fields = ("converged", "num_iterations", "residual")
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             for _ in range(self.check_interval):
-                next_value, next_density = scheme.iterate(
-                    value, density, status, relaxation=self.relaxation
-                )
-                value.copy_(next_value)
-                density.copy_(next_density)
-                del next_value, next_density
-                updated = status.update(scheme.residual(value, density), tol=self.tol)
+                next_state = iteration(*state, status)
+                for tensor, next_tensor in zip(state, next_state, strict=True):
+                    tensor.copy_(next_tensor)
+                del next_state, next_tensor
+                updated = status.update(scheme.residual(*state[:2]), tol=self.tol)
                 for name in fields:
                     getattr(status, name).copy_(getattr(updated, name))
                 del updated
@@ -494,6 +566,34 @@ class _Scheme:
             status.freeze(density, update),
         )
 
+    def gap(self, value: torch.Tensor, density: torch.Tensor) -> torch.Tensor:
+        r"""Return $\Phi(m) - m$, with `value` the HJB solution for `density`."""
+        return self.fokker_planck_sweep(value) - density
+
+    def iterate_with_aitken(
+        self,
+        value: torch.Tensor,
+        density: torch.Tensor,
+        gap: torch.Tensor,
+        relaxation: torch.Tensor,
+        status: ConvergenceStatus,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return the next pair, its gap and the relaxation of the next update.
+
+        The density moves along `gap` by the relaxation of each scenario,
+        shape `(*batch,)`, and Aitken's rule gives the next relaxation from
+        the gaps before and after. Converged scenarios keep their pair.
+        """
+        update = torch.addcmul(density, relaxation[..., None, None, None], gap)
+        next_value = self.hjb_sweep(self.cost(update))
+        next_gap = self.gap(next_value, update)
+        return (
+            status.freeze(value, next_value),
+            status.freeze(density, update),
+            next_gap,
+            _aitken_relaxation(gap, next_gap, relaxation),
+        )
+
     def residual(self, value: torch.Tensor, density: torch.Tensor) -> torch.Tensor:
         """Return the residual of the discrete system per scenario.
 
@@ -586,4 +686,36 @@ def _concatenate(
     """Concatenate one field of the statuses of the chunks into the batch shape."""
     return torch.cat([getattr(status, name) for status in statuses]).reshape(
         batch_shape
+    )
+
+
+def _aitken_relaxation(
+    previous: torch.Tensor, gap: torch.Tensor, relaxation: torch.Tensor
+) -> torch.Tensor:
+    r"""Return the relaxation of Aitken's rule per scenario.
+
+    $-\omega \langle r, r' - r \rangle / \lVert r' - r \rVert^2$ for the gaps $r$
+    before and $r'$ after a step of relaxation $\omega$, kept in
+    $[10^{-2}, 1]$. Where the gap did not change the relaxation is kept. The
+    bounds are applied through masks, so the derivative is that of the
+    branch taken.
+
+    Args:
+        previous: Gap before the step, shape `(*batch, V, Nt + 1, Nx)`.
+        gap: Gap after the step, of the same shape.
+        relaxation: Relaxation of the step, shape `(*batch,)`.
+
+    Returns:
+        The relaxation of the next step, shape `(*batch,)`.
+    """
+    change = gap - previous
+    projection = (previous * change).sum(dim=_SCENARIO_DIMS)
+    squared_norm = change.square().sum(dim=_SCENARIO_DIMS)
+    moved = squared_norm > 0.0
+    estimate = -relaxation * projection / torch.where(moved, squared_norm, 1.0)
+    estimate = torch.where(moved, estimate, relaxation)
+    return torch.where(
+        estimate > 1.0,
+        1.0,
+        torch.where(estimate >= _MIN_RELAXATION, estimate, _MIN_RELAXATION),
     )
