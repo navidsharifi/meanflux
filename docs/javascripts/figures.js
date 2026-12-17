@@ -1007,34 +1007,51 @@
     html("span", { class: "mf-key mf-key--default" }, legend, "default allocator");
     html("span", { class: "mf-key mf-key--fixed" }, legend, "fixed thresholds");
     const layout = html("div", { class: "mf-split" }, container);
-    const shapes = [...new Set(result.rows.map((row) => `${row.systems} × ${row.size}`))];
-    for (const [field, title, formatter] of [
-      ["faults", "minor page faults per solve", (value) => format(value, 0)],
-      ["milliseconds", "time per solve", (value) => formatSeconds(value / 1000)],
+    const group = (row) => `${row.label}: ${row.shape.join(" × ")}`;
+    const groups = [...new Set(result.rows.map(group))];
+    // Fault counts compare across routines, so they share one scale. Times
+    // differ by orders of magnitude, so each routine has its own.
+    for (const [field, title, formatter, shared] of [
+      ["faults", "minor page faults per solve", (value) => format(value, 0), true],
+      ["milliseconds", "time per solve", (value) => formatSeconds(value / 1000), false],
     ]) {
+      const largest = Math.max(...result.rows.map((row) => row[field]), 1e-12);
       const width = 340;
       const height = 230;
-      const [left, right, top, bottom] = [16, 16, 30, 40];
+      const [left, right, top, bottom] = [16, 16, 42, 52];
       const chart = svg("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": `${title} with the default allocator and with fixed thresholds`, class: "mf-svg" }, layout);
       const heading = svg("text", { x: width / 2, y: 14, class: "mf-axis-label", "text-anchor": "middle" }, chart);
       heading.textContent = title;
-      const band = (width - left - right) / shapes.length;
-      shapes.forEach((shape, index) => {
-        const rows = result.rows.filter((row) => `${row.systems} × ${row.size}` === shape);
-        const most = Math.max(...rows.map((row) => row[field]), 1e-12);
+      const band = (width - left - right) / groups.length;
+      groups.forEach((name, index) => {
+        const rows = result.rows.filter((row) => group(row) === name);
+        const most = shared ? largest : Math.max(...rows.map((row) => row[field]), 1e-12);
+        // Two labels at nearly the same height that are too wide for the
+        // distance between their bars would overlap, so the second one moves
+        // up by a line. Widths are estimated at 6.5 px per character.
+        let previous = null;
         rows.forEach((row, offset) => {
           const barHeight = ((height - top - bottom) * row[field]) / most;
           const barX = left + index * band + band * (0.18 + 0.33 * offset);
           svg("rect", { x: barX, y: height - bottom - barHeight, width: band * 0.3, height: barHeight, rx: 3, class: `mf-bar mf-bar--${row.setting}` }, chart);
-          const value = svg("text", { x: barX + band * 0.15, y: height - bottom - barHeight - 4, class: "mf-axis-label", "text-anchor": "middle" }, chart);
-          value.textContent = formatter(row[field]);
+          const text = formatter(row[field]);
+          let labelY = height - bottom - barHeight - 4;
+          const wide = previous && (6.5 * (text.length + previous.text.length)) / 2 + 2 > band * 0.33;
+          if (wide && Math.abs(labelY - previous.y) < 12) labelY = Math.min(labelY, previous.y) - 12;
+          previous = { text, y: labelY };
+          const value = svg("text", { x: barX + band * 0.15, y: labelY, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+          value.textContent = text;
         });
-        const label = svg("text", { x: left + (index + 0.5) * band, y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, chart);
-        label.textContent = shape;
+        const shape = svg("text", { x: left + (index + 0.5) * band, y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+        shape.textContent = rows[0].shape.join(" × ");
+        const routine = svg("text", { x: left + (index + 0.5) * band, y: height - bottom + 32, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+        routine.textContent = rows[0].label;
       });
     }
     const facts = html("div", { class: "mf-facts" }, container);
-    html("span", {}, facts, `median of ${result.processes} fresh processes per setting, ${result.solves} solves each`);
+    const solves = [...new Map(result.rows.map((row) => [row.label, row.solves])).entries()];
+    html("span", {}, facts, `median of ${result.processes} fresh processes per setting`);
+    solves.forEach(([label, count]) => html("span", {}, facts, `${count} ${label} solves each`));
   }
 
   /* ------------------------------------------------------------------ */

@@ -49,6 +49,21 @@ trajectories of one scenario, and each chunk stops on its own flags. The
 number of tensor operations grows with the number of chunks, so on a GPU
 the largest chunk that fits in memory is the fastest.
 
+On a GPU a small solve is bound by kernel launches. Between two host reads
+of the flags the iterations have no Python branch on tensor values, so with
+`cuda_graph` the solver captures one block of `check_interval` iterations
+as a CUDA graph and replays it, one launch per block. The graph reads and
+writes the pair and the status in place. Its private memory pool holds the
+temporaries of one block until the solve returns, and the peak of allocated
+memory stays that of the eager solve. A capture costs about as much host
+time as the eager block it stands for, so the graph pays off from its
+second replay on.
+`torch.cuda.graph` synchronises the device once per capture, right after a
+checkpoint has waited for it, and with `chunk_size` every chunk captures
+its own graph. Under capture the tridiagonal solver picks its own number
+of reduction levels, so the result differs from the eager one by rounding
+only.
+
 References:
     Y. Achdou and I. Capuzzo-Dolcetta (2010). Mean field games: numerical
     methods. *SIAM Journal on Numerical Analysis*, 48(3), 1136-1162.
@@ -64,6 +79,7 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
+from meanflux.core._transforms import transform_active
 from meanflux.core._validation import positive_float, validate_count
 from meanflux.core.convergence import ConvergenceStatus
 from meanflux.core.finite_horizon import FiniteHorizonProblem, FiniteHorizonResult
@@ -106,9 +122,19 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
             `None` to solve the whole batch at once. The result does not
             depend on it beyond rounding, and the convergence flags are read
             once per checkpoint of each chunk.
+        cuda_graph: Whether to capture the `check_interval` iterations
+            between two checkpoints once as a CUDA graph and replay it for
+            every later full block. The first block runs eagerly, as the warm-up
+            that PyTorch asks for before a capture, and so does a last block
+            shorter than `check_interval`. The graph is used on a CUDA device
+            only, and not when autograd records the solve or a `torch.func`
+            transform wraps it. The solver then runs eagerly, so the option
+            never changes what a solve can do. The result equals the eager
+            one up to rounding (see the module description).
 
     Raises:
-        TypeError: If an option is not a Python number of the right kind.
+        TypeError: If an option is not a Python number or bool of the right
+            kind.
         ValueError: If an option is out of range.
 
     Example:
@@ -151,6 +177,7 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
         check_interval: int = 1,
         newton_iterations: int = 4,
         chunk_size: int | None = None,
+        cuda_graph: bool = False,
     ) -> None:
         """Check and store the options."""
         super().__init__()
@@ -165,12 +192,17 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
             validate_count(count, name, minimum=1)
         if chunk_size is not None:
             validate_count(chunk_size, "chunk_size", minimum=1)
+        if not isinstance(cuda_graph, bool):
+            raise TypeError(
+                f"Expected cuda_graph to be a bool, got {type(cuda_graph).__name__}."
+            )
         self.relaxation = relaxation
         self.max_iter = max_iter
         self.tol = positive_float(tol, "tol")
         self.check_interval = check_interval
         self.newton_iterations = newton_iterations
         self.chunk_size = chunk_size
+        self.cuda_graph = cuda_graph
 
     def extra_repr(self) -> str:
         """Show the options."""
@@ -178,7 +210,7 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
             f"relaxation={self.relaxation}, max_iter={self.max_iter}, "
             f"tol={self.tol}, check_interval={self.check_interval}, "
             f"newton_iterations={self.newton_iterations}, "
-            f"chunk_size={self.chunk_size}"
+            f"chunk_size={self.chunk_size}, cuda_graph={self.cuda_graph}"
         )
 
     def forward(self, problem: FiniteHorizonProblem) -> FiniteHorizonResult:
@@ -256,17 +288,35 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
         )
 
     def _solve(self, problem: FiniteHorizonProblem) -> FiniteHorizonResult:
-        """Solve every scenario of `problem` at once."""
+        """Solve every scenario of `problem` at once.
+
+        The iterations run in blocks of `check_interval`, each followed by a
+        checkpoint. With `cuda_graph`, the second full block is captured and
+        every later full block is a replay of that graph.
+        """
         scheme = _Scheme.of(problem, newton_iterations=self.newton_iterations)
         density = scheme.initial.unsqueeze(-2).expand(scheme.trajectory_shape)
         value = scheme.hjb_sweep(scheme.cost(density))
         status = ConvergenceStatus.start(scheme.residual(value, density), tol=self.tol)
-        for iteration in range(self.max_iter):
-            value, density = scheme.iterate(
-                value, density, status, relaxation=self.relaxation
-            )
-            status = status.update(scheme.residual(value, density), tol=self.tol)
-            if status.should_stop(iteration, check_interval=self.check_interval):
+        graph: torch.cuda.CUDAGraph | None = None
+        for start in range(0, self.max_iter, self.check_interval):
+            count = min(self.check_interval, self.max_iter - start)
+            full = count == self.check_interval
+            if graph is None and full and start > 0 and self._captures(value, density):
+                graph = self._capture(scheme, value, density, status)
+            if graph is not None and full:
+                graph.replay()
+            else:
+                for _ in range(count):
+                    value, density = scheme.iterate(
+                        value, density, status, relaxation=self.relaxation
+                    )
+                    status = status.update(
+                        scheme.residual(value, density), tol=self.tol
+                    )
+            if status.should_stop(
+                start + count - 1, check_interval=self.check_interval
+            ):
                 break
         dtype = problem.initial_density.dtype
         return FiniteHorizonResult(
@@ -275,6 +325,54 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
             order_rate=scheme.order_rate(value).to(dtype),
             status=status,
         )
+
+    def _captures(self, value: torch.Tensor, density: torch.Tensor) -> bool:
+        """Tell from metadata whether the iterations can be captured.
+
+        A graph replays kernels only, so it is not used when autograd records
+        the iterations or a `torch.func` transform wraps them.
+        """
+        return (
+            self.cuda_graph
+            and value.is_cuda
+            and not (value.requires_grad or density.requires_grad)
+            and not transform_active()
+        )
+
+    def _capture(
+        self,
+        scheme: "_Scheme",
+        value: torch.Tensor,
+        density: torch.Tensor,
+        status: ConvergenceStatus,
+    ) -> torch.cuda.CUDAGraph:
+        """Capture one block of iterations that updates its state in place.
+
+        The state is the pair and the three fields of the status, each the
+        output of an eager iteration, so no two of them share memory and
+        those iterations warmed up every kernel of the block. Each captured
+        iteration writes the next pair into the state before the residual,
+        so that the old pair is not alive next to the new one, and then the
+        next status. The capture runs no work, so the state is unchanged on
+        return, and every replay advances it by one block. A checkpoint
+        follows every replay and waits for it, so the graph and its memory
+        pool are released after their last use.
+        """
+        fields = ("converged", "num_iterations", "residual")
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            for _ in range(self.check_interval):
+                next_value, next_density = scheme.iterate(
+                    value, density, status, relaxation=self.relaxation
+                )
+                value.copy_(next_value)
+                density.copy_(next_density)
+                del next_value, next_density
+                updated = status.update(scheme.residual(value, density), tol=self.tol)
+                for name in fields:
+                    getattr(status, name).copy_(getattr(updated, name))
+                del updated
+        return graph
 
 
 @dataclass(frozen=True)

@@ -57,8 +57,9 @@ def small_benchmarks(monkeypatch: pytest.MonkeyPatch) -> None:
         "_SAMPLES": 2,
         "_SAMPLE_SECONDS": 1e-4,
         "_ALLOCATOR_SHAPES": ((4, 17),),
+        "_ALLOCATOR_GAMES": ((3, 17, 2),),
         "_ALLOCATOR_PROCESSES": 1,
-        "_ALLOCATOR_SOLVES": 2,
+        "_ALLOCATOR_SOLVES": {"solve_tridiagonal": 2, "fixed_point": 1},
     }
     for name, value in smaller.items():
         monkeypatch.setattr(benchmarks, name, value)
@@ -660,7 +661,16 @@ def test_allocator_is_measured_on_linux_only(monkeypatch: pytest.MonkeyPatch) ->
 
     assert benchmarks.allocator() is None
     with pytest.raises(OSError, match="Windows"):
-        benchmarks.allocation_sample(4, 17, 2)
+        benchmarks.allocation_sample("solve_tridiagonal", (4, 17), 2)
+
+
+def test_allocation_sample_rejects_an_unknown_routine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    with pytest.raises(ValueError, match="ALLOCATOR_ROUTINES"):
+        benchmarks.allocation_sample("thomas", (4, 17), 2)
 
 
 @pytest.mark.usefixtures("small_benchmarks")
@@ -670,18 +680,31 @@ def test_allocator_compares_the_default_with_fixed_thresholds() -> None:
 
     assert result is not None
     assert result["thresholds"] == benchmarks.THRESHOLDS
-    assert [(row["systems"], row["setting"]) for row in result["rows"]] == [
-        (4, "default"),
-        (4, "fixed"),
+    assert [
+        (row["routine"], row["shape"], row["setting"], row["solves"])
+        for row in result["rows"]
+    ] == [
+        ("solve_tridiagonal", [4, 17], "default", 2),
+        ("solve_tridiagonal", [4, 17], "fixed", 2),
+        ("fixed_point", [3, 17, 2], "default", 1),
+        ("fixed_point", [3, 17, 2], "fixed", 1),
     ]
+    assert {row["label"] for row in result["rows"]} == set(
+        benchmarks.ALLOCATOR_ROUTINES.values()
+    )
     assert all(
         row["faults"] >= 0.0 and row["milliseconds"] > 0.0 for row in result["rows"]
     )
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="no resource module")
-def test_allocation_sample_counts_the_page_faults_of_each_solve() -> None:
-    sample = benchmarks.allocation_sample(4, 17, 3)
+@pytest.mark.parametrize(
+    ("routine", "shape"), [("solve_tridiagonal", (4, 17)), ("fixed_point", (3, 17, 2))]
+)
+def test_allocation_sample_counts_the_page_faults_of_each_solve(
+    routine: str, shape: tuple[int, ...]
+) -> None:
+    sample = benchmarks.allocation_sample(routine, shape, 3)
 
     assert sample["faults"] >= 0.0
     assert sample["milliseconds"] > 0.0

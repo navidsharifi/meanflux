@@ -106,7 +106,9 @@ checked by the linter or by `tests/test_architecture.py`.
   values, so a solve with a fixed number of iterations can be captured in
   a CUDA graph. A GPU test captures it with `tools.cuda_graphs.capture`,
   changes the data in place, and compares the replay with the eager solve
-  run under `as_if_captured`, which must agree bit for bit.
+  run under `as_if_captured`, which must agree bit for bit. A solver that
+  captures its own blocks of iterations (`cuda_graph=True`) is compared
+  with its eager solve in the same way.
 - The peak memory of a solver is pinned in trajectories with
   `tools.operations.MemoryRecorder`, which counts the storage of the
   tensors a block allocates on any device, so the budget holds on the CPU
@@ -175,11 +177,11 @@ pytest tests/benchmarks --benchmark-enable --benchmark-only --benchmark-compare
 ```
 
 On Linux, CPU timings also depend on the memory allocator. With its default
-thresholds glibc returns freed buffers to the operating system, and each
-solve then takes page faults for them again, which costs about a third of
-the time of a CPU solve and differs from one process to the next. The CI
-job fixes the thresholds, and a local comparison on Linux should do the
-same.
+thresholds glibc returns freed buffers to the operating system, and a
+solve can then take page faults for them again. How many depends on what
+the process freed before, so the count and the time differ from one
+process to the next. The CI job fixes the thresholds, and a local
+comparison on Linux should do the same.
 
 ```bash
 export MALLOC_TRIM_THRESHOLD_=1073741824 MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TOP_PAD_=268435456

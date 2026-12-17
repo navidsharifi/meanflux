@@ -47,6 +47,7 @@ from tests.oracles import linear_quadratic_equilibrium
 from tools.operations import MemoryRecorder, OperationRecorder
 
 __all__ = [
+    "benchmark_problem",
     "chunks",
     "column",
     "convergence",
@@ -114,12 +115,32 @@ def _operations(call: Any) -> int:
     return len(recorder.names)
 
 
-def _launch_problem() -> FiniteHorizonProblem:
-    """Return the workload of the solver benchmark, one scenario per weight."""
+def benchmark_problem(scenarios: int, *, size: int, steps: int) -> FiniteHorizonProblem:
+    """Return the mean-target game with one scenario per weight of the mean.
+
+    The weights are spread evenly over $[-1, 1]$. With 64 scenarios, 201
+    points and 10 steps it is the workload of the solver benchmark.
+
+    Args:
+        scenarios: Number of scenarios, at least 2.
+        size: Number of grid points.
+        steps: Number of time steps.
+
+    Returns:
+        The batched problem, of batch shape `(scenarios,)`, on the CPU.
+    """
     deviation_cost = MEAN_TARGET_GAME["coupling_deviation_cost"]
-    weights = torch.linspace(-1.0, 1.0, _LAUNCH_SCENARIOS).tolist()
+    weights = torch.linspace(-1.0, 1.0, scenarios).tolist()
+    game = replace(MEAN_TARGET, size=size, steps=steps)
     return batched_problem(
-        [replace(_LAUNCH_GAME, coupling=(deviation_cost, w)) for w in weights]
+        [replace(game, coupling=(deviation_cost, w)) for w in weights]
+    )
+
+
+def _launch_problem() -> FiniteHorizonProblem:
+    """Return the workload of the solver benchmark."""
+    return benchmark_problem(
+        _LAUNCH_SCENARIOS, size=_LAUNCH_GAME.size, steps=_LAUNCH_GAME.steps
     )
 
 

@@ -2,7 +2,8 @@
 
 PyTorch has no public query for whether code runs inside a `torch.func`
 transform. A solver needs one, because under `vmap` its convergence flags
-have no single value to read on the host. This module is the one place
+have no single value to read on the host, and it captures CUDA graphs
+only outside transforms. This module is the one place
 MeanFlux reads PyTorch's private interpreter stack, the design Optora ended
 up with, so a change in PyTorch is a fix here only.
 """
@@ -10,7 +11,7 @@ up with, so a change in PyTorch is a fix here only.
 from torch._C import _functorch
 from torch._C._functorch import TransformType
 
-__all__ = ["vmap_active"]
+__all__ = ["transform_active", "vmap_active"]
 
 
 def _active_transforms() -> list[TransformType]:
@@ -58,3 +59,8 @@ def _peek_interpreter_stack() -> _functorch.CInterpreter | None:
 def vmap_active() -> bool:
     """Return whether the caller runs inside a `torch.func.vmap`, at any level."""
     return TransformType.Vmap in _active_transforms()
+
+
+def transform_active() -> bool:
+    """Return whether the caller runs inside any `torch.func` transform."""
+    return bool(_active_transforms())

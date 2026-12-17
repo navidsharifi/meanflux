@@ -54,12 +54,16 @@ every MeanFlux routine works on whole slabs of the batch.</p>
 
 ## Allocator on Linux
 
-With its default thresholds, the glibc allocator returns the buffers of a
-solve to the operating system, and the next solve maps them again. The
-chart counts the minor page faults per solve in fresh processes, with the
-default allocator and with the fixed thresholds that the CI benchmark job
-sets. A buffer above 32 MiB, the largest threshold glibc accepts, is still
-mapped again for every solve.
+With its default thresholds, the glibc allocator returns freed memory to
+the operating system, and the next allocation maps it again, one minor page
+fault per page. The chart counts the faults per solve in fresh processes,
+with the default allocator and with the fixed thresholds that the CI
+benchmark job sets, for two tridiagonal solves and for a solve of
+`FixedPointSolver` on the workload of the solver benchmark. The time loop of
+the solver allocates and frees trajectories in every step, and with the
+default thresholds they come back as new pages. A tridiagonal solve takes
+its buffers from free heap memory that the process already touched, so it
+faults only when no such block is left.
 
 <div class="mf-figure" data-figure="benchmarks-allocator" data-src="../assets/figures/benchmarks.json"></div>
 

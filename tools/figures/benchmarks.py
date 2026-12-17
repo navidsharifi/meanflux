@@ -10,8 +10,9 @@ same as in `tests/benchmarks/`. The figure records
   points, with its exact count of tensor operations and host syncs,
 - the time of every routine as the number of systems grows and as the grid
   grows, next to a Thomas solve that loops over the rows in Python,
-- on Linux, the minor page faults and the time of a solve in fresh
-  processes, with the default glibc allocator and with fixed thresholds.
+- on Linux, the minor page faults and the time of a tridiagonal solve and
+  of a solve of `meanflux.FixedPointSolver` in fresh processes, with the
+  default glibc allocator and with fixed thresholds.
 
 The device is the CPU unless the environment variable
 `MEANFLUX_BENCHMARK_DEVICE` names another one, for example `cuda`.
@@ -27,7 +28,7 @@ import statistics
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -35,7 +36,7 @@ from typing import Any
 import torch
 
 import meanflux
-from meanflux import Grid
+from meanflux import FixedPointSolver, Grid
 from meanflux.numerics import (
     lower_partial_moment,
     midpoint,
@@ -44,9 +45,11 @@ from meanflux.numerics import (
     upwind_generator,
 )
 from tests.oracles import solve_thomas, upwind_coefficients
+from tools.figures.solvers import benchmark_problem
 from tools.operations import HostSyncRecorder, OperationRecorder
 
 __all__ = [
+    "ALLOCATOR_ROUTINES",
     "DEVICE_VARIABLE",
     "ROUTINES",
     "THRESHOLDS",
@@ -80,6 +83,12 @@ ROUTINES = {
 }
 """Every timed routine, by key, with the label the page shows."""
 
+ALLOCATOR_ROUTINES = {
+    "solve_tridiagonal": "tridiagonal",
+    "fixed_point": "fixed-point",
+}
+"""Routines of the allocator comparison, by key, with the label the page shows."""
+
 _ROOT = Path(__file__).resolve().parents[2]
 _SYSTEMS, _SIZE = 192, 401
 _STEP, _SPACING = 0.01, 0.2
@@ -88,8 +97,12 @@ _GRID_SIZES = (51, 101, 201, 401, 801, 1601, 3201)
 _SAMPLES = 7
 _SAMPLE_SECONDS = 2e-3
 _ALLOCATOR_SHAPES = ((192, 401), (6400, 401))
+# Scenarios, grid points and time steps of the solver benchmark, solved with
+# two iterations and no host read, as there.
+_ALLOCATOR_GAMES = ((64, 201, 10),)
+_ALLOCATOR_ITERATIONS = 2
 _ALLOCATOR_PROCESSES = 3
-_ALLOCATOR_SOLVES = 40
+_ALLOCATOR_SOLVES = {"solve_tridiagonal": 40, "fixed_point": 10}
 
 
 @dataclass(frozen=True)
@@ -283,15 +296,36 @@ def scaling(device: torch.device, *, axis: str) -> dict[str, Any]:
     }
 
 
-def allocation_sample(systems: int, size: int, solves: int) -> dict[str, float]:
+def _allocator_call(routine: str, shape: Sequence[int]) -> Callable[[], Any]:
+    """Return a CPU call of `routine` of `ALLOCATOR_ROUTINES` on `shape`."""
+    if routine == "solve_tridiagonal":
+        systems, size = shape
+        w = _workload(systems, size, torch.device("cpu"))
+        return lambda: solve_tridiagonal(w.lower, w.diagonal, w.upper, w.values)
+    if routine == "fixed_point":
+        scenarios, size, steps = shape
+        problem = benchmark_problem(scenarios, size=size, steps=steps)
+        solver = FixedPointSolver(
+            max_iter=_ALLOCATOR_ITERATIONS,
+            tol=1e-300,
+            check_interval=_ALLOCATOR_ITERATIONS + 1,
+        )
+        return lambda: solver.solve(problem)
+    raise ValueError(f"Expected a routine of ALLOCATOR_ROUTINES, got {routine!r}.")
+
+
+def allocation_sample(
+    routine: str, shape: Sequence[int], solves: int
+) -> dict[str, float]:
     """Count the page faults and time the solves of one fresh process.
 
     It runs in a child process started by `allocator`, so that the
     allocator settings of its environment apply from the start.
 
     Args:
-        systems: Number of systems.
-        size: Number of unknowns of each system.
+        routine: Key of `ALLOCATOR_ROUTINES`.
+        shape: Systems and unknowns of each system for `"solve_tridiagonal"`,
+            or scenarios, grid points and time steps for `"fixed_point"`.
         solves: Number of timed solves, after five for warm-up.
 
     Returns:
@@ -300,21 +334,21 @@ def allocation_sample(systems: int, size: int, solves: int) -> dict[str, float]:
 
     Raises:
         OSError: On Windows, which has no `resource` module.
+        ValueError: If `routine` is not a key of `ALLOCATOR_ROUTINES`.
     """
     if _platform() == "win32":
         raise OSError("Page faults are counted with `resource`, which Windows lacks.")
+    call = _allocator_call(routine, shape)
     # Imported by name, so that type checking on Windows, where the module
     # does not exist, still covers this function.
     resource = importlib.import_module("resource")
-
-    w = _workload(systems, size, torch.device("cpu"))
     for _ in range(5):
-        solve_tridiagonal(w.lower, w.diagonal, w.upper, w.values)
+        call()
     times = []
     before = resource.getrusage(resource.RUSAGE_SELF).ru_minflt
     for _ in range(solves):
         start = time.perf_counter()
-        solve_tridiagonal(w.lower, w.diagonal, w.upper, w.values)
+        call()
         times.append(time.perf_counter() - start)
     after = resource.getrusage(resource.RUSAGE_SELF).ru_minflt
     return {
@@ -323,7 +357,7 @@ def allocation_sample(systems: int, size: int, solves: int) -> dict[str, float]:
     }
 
 
-def _child(systems: int, size: int, *, fixed: bool) -> dict[str, float]:
+def _child(routine: str, shape: Sequence[int], *, fixed: bool) -> dict[str, float]:
     """Run `allocation_sample` in a fresh Python process."""
     environment = {
         name: value for name, value in os.environ.items() if name not in THRESHOLDS
@@ -333,7 +367,8 @@ def _child(systems: int, size: int, *, fixed: bool) -> dict[str, float]:
     script = (
         "import json\n"
         "from tools.figures.benchmarks import allocation_sample\n"
-        f"sample = allocation_sample({systems}, {size}, {_ALLOCATOR_SOLVES})\n"
+        f"sample = allocation_sample({routine!r}, {tuple(shape)!r}, "
+        f"{_ALLOCATOR_SOLVES[routine]})\n"
         "print(json.dumps(sample))\n"
     )
     result = subprocess.run(
@@ -351,29 +386,34 @@ def _child(systems: int, size: int, *, fixed: bool) -> dict[str, float]:
 def allocator() -> dict[str, Any] | None:
     """Compare the default glibc allocator with fixed thresholds.
 
-    Each setting runs in fresh processes, in alternation, and the median
-    over the processes is kept. Only Linux uses glibc, so on another
-    platform nothing is measured.
+    Each routine and shape runs in fresh processes, the two settings in
+    alternation, and the median over the processes is kept. Only Linux uses
+    glibc, so on another platform nothing is measured.
 
     Returns:
-        `None` off Linux. Otherwise the thresholds, the number of processes
-        and solves, and one row per shape and setting with the page faults
-        and the time per solve.
+        `None` off Linux. Otherwise the thresholds, the number of processes,
+        and one row per routine, shape and setting with the number of timed
+        solves, the page faults and the time per solve.
     """
     if not _platform().startswith("linux"):
         return None
+    workloads = [("solve_tridiagonal", shape) for shape in _ALLOCATOR_SHAPES] + [
+        ("fixed_point", shape) for shape in _ALLOCATOR_GAMES
+    ]
     rows = []
-    for systems, size in _ALLOCATOR_SHAPES:
+    for routine, shape in workloads:
         samples: dict[bool, list[dict[str, float]]] = {False: [], True: []}
         for _ in range(_ALLOCATOR_PROCESSES):
             for fixed in (False, True):
-                samples[fixed].append(_child(systems, size, fixed=fixed))
+                samples[fixed].append(_child(routine, shape, fixed=fixed))
         for fixed, runs in samples.items():
             rows.append(
                 {
-                    "systems": systems,
-                    "size": size,
+                    "routine": routine,
+                    "label": ALLOCATOR_ROUTINES[routine],
+                    "shape": list(shape),
                     "setting": "fixed" if fixed else "default",
+                    "solves": _ALLOCATOR_SOLVES[routine],
                     "faults": statistics.median(run["faults"] for run in runs),
                     "milliseconds": statistics.median(
                         run["milliseconds"] for run in runs
@@ -383,7 +423,6 @@ def allocator() -> dict[str, Any] | None:
     return {
         "thresholds": THRESHOLDS,
         "processes": _ALLOCATOR_PROCESSES,
-        "solves": _ALLOCATOR_SOLVES,
         "rows": rows,
     }
 
