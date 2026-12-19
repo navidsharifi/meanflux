@@ -1,13 +1,19 @@
-"""Data that every mean field game of one node holds.
+"""Data that every mean field game of the nodes of a supply chain holds.
 
 `_NodeProblem` is the private base of `meanflux.core.FiniteHorizonProblem`
 and `meanflux.core.ErgodicProblem`, in the way `torch.nn.modules.loss._Loss`
 serves the losses of PyTorch. It registers the Hamiltonian, the coupling
 cost, the grid, the demand and the volatility, checks the dtype, the
 device, the node dimension and the batch shape of every tensor, and
-flattens the batch for solves in chunks. A subclass adds its own functions
-on the grid through `_on_grid` and its own value checks through
-`_check_values`.
+flattens the batch for solves in chunks. A subclass sets its number of
+nodes through `num_nodes`, adds its own functions on the grid through
+`_on_grid`, its paths in time through `_paths` and its own value checks
+through `_check_values`.
+
+Three kinds of tensors carry the node dimension $V$. A coefficient per node
+has shape `(*batch, V)`, a path in time `(*batch, V, T)` with `T` one of
+`_path_lengths`, and a function on the grid `(*batch, V, Nx)` or `(Nx,)`.
+Each may also be a scalar, which broadcasts over every node.
 """
 
 import itertools
@@ -24,15 +30,16 @@ from meanflux.core._coefficients import (
 from meanflux.core.coupling_cost_base import CouplingCost
 from meanflux.core.grid import Grid
 from meanflux.core.hamiltonian_base import Hamiltonian
+from meanflux.core.network import SupplyNetwork
 
 _NUM_NODES = 1
 
 
 class _NodeProblem(nn.Module):
-    """Hamiltonian, coupling cost, grid, demand and volatility of one node.
+    """Hamiltonian, coupling cost, grid, demand and volatility of the nodes.
 
-    A subclass registers its own tensors after `__init__` and then calls
-    `_check`.
+    The base holds one node. A subclass registers its own tensors after
+    `__init__` and then calls `_check`.
     """
 
     demand: torch.Tensor
@@ -80,6 +87,11 @@ class _NodeProblem(nn.Module):
             register_coefficient(self, name, coefficient, device=device, dtype=dtype)
 
     @property
+    def num_nodes(self) -> int:
+        """Number of nodes `V`, one unless a subclass says otherwise."""
+        return _NUM_NODES
+
+    @property
     def batch_shape(self) -> torch.Size:
         """Broadcast batch shape of the tensors, the batch shape of a solve."""
         return torch.Size(torch.broadcast_shapes(*self._batch_shapes().values()))
@@ -91,6 +103,7 @@ class _NodeProblem(nn.Module):
         """
         return {
             **{name: tensor.shape[:-1] for name, tensor in self._per_node().items()},
+            **{name: tensor.shape[:-2] for name, tensor in self._paths().items()},
             **{name: tensor.shape[:-2] for name, tensor in self._on_grid().items()},
         }
 
@@ -107,7 +120,7 @@ class _NodeProblem(nn.Module):
         most one function on the grid per scenario.
         """
         batch_shape = self.batch_shape
-        tensors = self._per_node() | self._on_grid()
+        tensors = self._per_node() | self._paths() | self._on_grid()
         flattened = {}
         for name, shape in self._batch_shapes().items():
             if not shape:
@@ -125,14 +138,27 @@ class _NodeProblem(nn.Module):
         return f"grid={self.grid!r}"
 
     def _per_node(self) -> dict[str, torch.Tensor]:
-        """Return the coefficients per node, those of the submodules included."""
+        """Return the coefficients per node, those of the submodules included.
+
+        The network holds integer indices, not coefficients, and is left out.
+        """
         tensors = {"demand": self.demand, "volatility": self.volatility}
         for prefix, module in self.named_children():
+            if isinstance(module, SupplyNetwork):
+                continue
             for name, tensor in itertools.chain(
                 module.named_parameters(), module.named_buffers()
             ):
                 tensors[f"{prefix}.{name}"] = tensor
         return tensors
+
+    def _paths(self) -> dict[str, torch.Tensor]:
+        """Return the paths in time, none in the base."""
+        return {}
+
+    def _path_lengths(self) -> tuple[int, ...]:
+        """Return the sizes that the time dimension of a path may have."""
+        return (1,)
 
     def _on_grid(self) -> dict[str, torch.Tensor]:
         """Return the functions on the grid, none in the base."""
@@ -148,12 +174,25 @@ class _NodeProblem(nn.Module):
                 not match the node dimension or the grid, the batch shapes do
                 not broadcast, or, with `validate`, a value is out of range.
         """
-        per_node, on_grid = self._per_node(), self._on_grid()
-        check_dtype_and_device(per_node | on_grid)
+        per_node, paths, on_grid = self._per_node(), self._paths(), self._on_grid()
+        check_dtype_and_device(per_node | paths | on_grid)
+        nodes = self.num_nodes
         for name, tensor in per_node.items():
-            if tensor.dim() > 0 and tensor.shape[-1] != _NUM_NODES:
+            if tensor.dim() > 0 and tensor.shape[-1] != nodes:
                 raise ValueError(
-                    f"Expected {name} of shape (*batch, {_NUM_NODES}) or a scalar, "
+                    f"Expected {name} of shape (*batch, {nodes}) or a scalar, "
+                    f"got {tuple(tensor.shape)}."
+                )
+        lengths = self._path_lengths()
+        for name, tensor in paths.items():
+            if tensor.dim() > 0 and (
+                tensor.dim() < 2
+                or tensor.shape[-2] != nodes
+                or tensor.shape[-1] not in lengths
+            ):
+                expected = " or ".join(f"(*batch, {nodes}, {n})" for n in lengths)
+                raise ValueError(
+                    f"Expected {name} of shape {expected} or a scalar, "
                     f"got {tuple(tensor.shape)}."
                 )
         size = self.grid.size
@@ -162,10 +201,10 @@ class _NodeProblem(nn.Module):
             if (
                 tensor.dim() == 0
                 or shape[-1] != size
-                or (tensor.dim() > 1 and shape[-2] != _NUM_NODES)
+                or (tensor.dim() > 1 and shape[-2] != nodes)
             ):
                 raise ValueError(
-                    f"Expected {name} of shape (*batch, {_NUM_NODES}, {size}) or "
+                    f"Expected {name} of shape (*batch, {nodes}, {size}) or "
                     f"({size},), got {tuple(shape)}."
                 )
         try:
@@ -173,7 +212,7 @@ class _NodeProblem(nn.Module):
         except RuntimeError as error:
             raise ValueError(f"Batch shapes do not broadcast: {error}") from error
         if validate:
-            self._check_values(per_node | on_grid)
+            self._check_values(per_node | paths | on_grid)
 
     def _check_values(self, tensors: Mapping[str, torch.Tensor]) -> None:
         """Check the values of the tensors, which reads them on the host.

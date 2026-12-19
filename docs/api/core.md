@@ -65,18 +65,20 @@ and handles the dtypes, as `Hamiltonian` does for the running cost.
 
 ## Finite-horizon problem
 
-`FiniteHorizonProblem` holds the data of the mean field game of one node:
-the Hamiltonian, the grids, the demand, the volatility, the initial density,
-the terminal cost and an optional coupling cost. It is a `torch.nn.Module`, so `problem.to(device)`
+`FiniteHorizonProblem` holds the data of the mean field game of $V$ nodes:
+the Hamiltonian, the grids, the demand, the fill factor, the volatility,
+the initial density, the terminal cost, an optional coupling cost and an
+optional supply network. It is a `torch.nn.Module`, so `problem.to(device)`
 moves all of it and `problem.parameters()` lists the coefficients passed as
 `nn.Parameter`. A solver returns a `FiniteHorizonResult`, the value
 function, the density and the order rate at every time point.
 
 | Tensor | Shape |
 | --- | --- |
-| Coefficient per node (demand, volatility, costs) | `(*batch, 1)` or a scalar |
-| Function on the grid (initial density, terminal cost) | `(*batch, 1, Nx)` or `(Nx,)` |
-| Trajectory of the result | `(*batch, 1, Nt + 1, Nx)` |
+| Coefficient per node (volatility, costs) | `(*batch, V)` or a scalar |
+| Path in time (demand, fill factor) | `(*batch, V, 1)`, `(*batch, V, Nt + 1)` or a scalar |
+| Function on the grid (initial density, terminal cost) | `(*batch, V, Nx)` or `(Nx,)` |
+| Trajectory of the result | `(*batch, V, Nt + 1, Nx)` |
 
 ::: meanflux.core.finite_horizon
     options:

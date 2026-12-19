@@ -238,7 +238,7 @@ def batched_problem(
         hamiltonian=_HAMILTONIANS[first.hamiltonian](*costs),
         grid=first.grid,
         time_grid=first.time_grid,
-        demand=column([item.demand for item in instances]),
+        demand=column([item.demand for item in instances]).unsqueeze(-1),
         volatility=column([item.volatility for item in instances]),
         initial_density=torch.stack(
             [item.initial_density(**options) for item in instances]

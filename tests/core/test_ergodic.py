@@ -152,7 +152,12 @@ def test_holds_the_node_data_of_the_finite_horizon_problem() -> None:
     ergodic_names = set(problem().state_dict())
     finite_names = set(finite.state_dict())
 
-    assert finite_names - ergodic_names == {"initial_density", "terminal_cost"}
+    assert finite_names - ergodic_names == {
+        "fill_factor",
+        "initial_density",
+        "population_weight",
+        "terminal_cost",
+    }
     assert ergodic_names <= finite_names
 
 

@@ -260,7 +260,7 @@ def module_inputs_finite_horizon_problem(device: torch.device) -> list[ModuleInp
                     0.0,
                     device=device,
                 ),
-                demand=nn.Parameter(torch.full((2, 1), 2.0, device=device)),
+                demand=nn.Parameter(torch.full((2, 1, 1), 2.0, device=device)),
                 volatility=torch.full((1,), 0.5, device=device),
                 terminal_cost=torch.zeros(1, 9, device=device),
             ),
@@ -282,8 +282,10 @@ def module_inputs_finite_horizon_problem(device: torch.device) -> list[ModuleInp
                 LinearQuadraticHamiltonian(
                     *(parameter(value, device) for value in (1.0, 0.5, 0.5))
                 ),
-                demand=parameter(2.0, device),
+                demand=path(2.0, device),
                 volatility=parameter(0.5, device),
+                fill_factor=path(0.8, device),
+                population_weight=0.5,
                 terminal_cost=nn.Parameter(
                     torch.linspace(0.0, 1.0, 9, device=device).unsqueeze(0)
                 ),
@@ -298,10 +300,24 @@ def module_inputs_finite_horizon_problem(device: torch.device) -> list[ModuleInp
                 OrderRateHamiltonian(
                     *(parameter(value, device) for value in (1.0, 0.1, 1.0))
                 ),
-                demand=parameter(2.0, device),
+                demand=path(2.0, device),
                 volatility=parameter(0.5, device),
             ),
             desc="order-rate-parameters",
+        ),
+        ModuleInput(
+            lambda: FiniteHorizonProblem(
+                hamiltonian=OrderRateHamiltonian(1.0, 0.1, 1.0, device=device),
+                grid=grid,
+                time_grid=TimeGrid(horizon=1.0, steps=4),
+                demand=torch.full((3, 5), 2.0, device=device),
+                volatility=0.5,
+                initial_density=density.expand(3, -1).clone(),
+                fill_factor=torch.full((3, 1), 0.8, device=device),
+                network=SupplyNetwork([None, 0, 0], device=device),
+                population_weight=torch.full((3,), 0.5, device=device),
+            ),
+            desc="network",
         ),
     ]
 
@@ -309,6 +325,11 @@ def module_inputs_finite_horizon_problem(device: torch.device) -> list[ModuleInp
 def parameter(value: float, device: torch.device) -> nn.Parameter:
     """Return a coefficient of one node as a parameter of shape `(1,)`."""
     return nn.Parameter(torch.full((1,), value, device=device))
+
+
+def path(value: float, device: torch.device) -> nn.Parameter:
+    """Return a constant path of one node as a parameter of shape `(1, 1)`."""
+    return nn.Parameter(torch.full((1, 1), value, device=device))
 
 
 def module_inputs_fixed_point_solver(device: torch.device) -> list[ModuleInput]:

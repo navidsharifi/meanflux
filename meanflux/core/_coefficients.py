@@ -88,6 +88,7 @@ def check_values(
     positive: tuple[str, ...] = (),
     nonnegative: tuple[str, ...] = (),
     finite: tuple[str, ...] = (),
+    unit_interval: tuple[str, ...] = (),
 ) -> None:
     """Check that tensors are finite and in range, reading their values.
 
@@ -98,20 +99,24 @@ def check_values(
         positive: Names of the tensors that must be positive.
         nonnegative: Names of the tensors that must be nonnegative.
         finite: Names of the tensors that must only be finite.
+        unit_interval: Names of the tensors that must lie in $[0, 1]$.
 
     Raises:
         ValueError: If a value is out of range, infinite or `nan`.
     """
-    for names, lower, requirement in (
-        (positive, torch.gt, "finite and positive"),
-        (nonnegative, torch.ge, "finite and nonnegative"),
-        (finite, None, "finite"),
+    for names, lower, upper, requirement in (
+        (positive, torch.gt, None, "finite and positive"),
+        (nonnegative, torch.ge, None, "finite and nonnegative"),
+        (finite, None, None, "finite"),
+        (unit_interval, torch.ge, torch.le, "in [0, 1]"),
     ):
         for name in names:
             tensor = tensors[name]
             valid = torch.isfinite(tensor)
             if lower is not None:
                 valid = valid & lower(tensor, 0)
+            if upper is not None:
+                valid = valid & upper(tensor, 1)
             if not bool(valid.all()):
                 raise ValueError(f"Expected {name} to be {requirement}.")
 

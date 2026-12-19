@@ -47,7 +47,8 @@ $$
 + g\big((D^+ u^n)_i, (D^- u^n)_i\big) = \bar\ell_i + f_i(m^{n+1}) ,
 $$
 
-and the FP step is the adjoint of the HJB step linearised at $u^n$,
+where the numerical Hamiltonian $g$ reads the demand and the fill factor at
+$t_n$, and the FP step is the adjoint of the HJB step linearised at $u^n$,
 $(m^{n+1} - m^n) / \Delta t = A_n^\top m^{n+1}$. With this pairing the
 discrete system keeps the duality of the continuous one, which gives
 uniqueness for a monotone coupling and which the implicit gradients of
@@ -60,10 +61,12 @@ points and time steps, both in units per time. The residual needs no time
 loop, since it only applies operators, so it costs a few dozen tensor
 operations per iteration. Convergence is tracked per scenario with
 `meanflux.core.ConvergenceStatus`, and a converged scenario is frozen, so a
-batched solve returns what each scenario returns alone.
+batched solve returns what each scenario returns alone. The nodes of a
+problem are independent games solved side by side, and a problem with a
+`meanflux.SupplyNetwork` is rejected.
 
 A solve of $B$ scenarios holds at its peak about 12.5 trajectories of
-shape `(B, 1, Nt + 1, Nx)`. With `chunk_size` $c$ the solver flattens the
+shape `(B, V, Nt + 1, Nx)`. With `chunk_size` $c$ the solver flattens the
 batch and solves $c$ scenarios at a time, writing each chunk into the
 three output trajectories. The peak then falls to about $3 B + 12.5 c$
 trajectories of one scenario, and each chunk stops on its own flags. The
@@ -278,16 +281,23 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
 
         Returns:
             The value function, the density and the order rate at every time
-            point, shape `(*batch, 1, Nt + 1, Nx)` in the dtype of the
+            point, shape `(*batch, V, Nt + 1, Nx)` in the dtype of the
             problem, and the convergence status per scenario.
 
         Raises:
             TypeError: If `problem` is not a `FiniteHorizonProblem`.
+            ValueError: If `problem` has a network, whose couplings between
+                the nodes this solver does not compute.
         """
         if not isinstance(problem, FiniteHorizonProblem):
             raise TypeError(
                 "Expected problem to be a FiniteHorizonProblem, "
                 f"got {type(problem).__name__}."
+            )
+        if problem.network is not None:
+            raise ValueError(
+                "FixedPointSolver solves independent nodes, and the problem has "
+                "a network. Its orders and rationing are not computed here."
             )
         scenarios = problem.batch_shape.numel()
         if self.chunk_size is None or scenarios <= self.chunk_size:
@@ -418,16 +428,18 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
 class _Scheme:
     """Tensors and grids of one solve, in the working dtype.
 
-    Trajectories have shape `(*batch, 1, Nt + 1, Nx)`. Routines that work on
-    one time point take `(*batch, 1, Nx)`, so a computation over all time
+    Trajectories have shape `(*batch, V, Nt + 1, Nx)`. Routines that work on
+    one time point take `(*batch, V, Nx)`, so a computation over all time
     points at once moves the time dimension in front, where the per-node
-    coefficients broadcast against it.
+    coefficients broadcast against it. The demand and the fill factor are
+    held time first, shape `(T, *batch, V)` with `T` one or `Nt + 1`.
     """
 
     problem: FiniteHorizonProblem
     initial: torch.Tensor
     terminal: torch.Tensor
     demand: torch.Tensor
+    fill_factor: torch.Tensor
     diffusion: torch.Tensor
     running_cost: torch.Tensor
     newton_iterations: int
@@ -436,13 +448,14 @@ class _Scheme:
     def of(cls, problem: FiniteHorizonProblem, *, newton_iterations: int) -> "_Scheme":
         """Cast the data of `problem` to its working dtype."""
         work = working_dtype(problem.initial_density)
-        shape = (*problem.batch_shape, 1, problem.grid.size)
+        shape = (*problem.batch_shape, problem.num_nodes, problem.grid.size)
         volatility = problem.volatility.to(work)
         return cls(
             problem=problem,
             initial=problem.initial_density.to(work).expand(shape),
             terminal=problem.terminal_cost.to(work).expand(shape),
-            demand=problem.demand.to(work),
+            demand=_time_first(problem.demand.to(work)),
+            fill_factor=_time_first(problem.fill_factor.to(work)),
             diffusion=0.5 * volatility * volatility,
             running_cost=problem.hamiltonian.running_cost(problem.grid).to(work),
             newton_iterations=newton_iterations,
@@ -450,7 +463,7 @@ class _Scheme:
 
     @property
     def trajectory_shape(self) -> tuple[int, ...]:
-        """Shape `(*batch, 1, Nt + 1, Nx)` of a trajectory."""
+        """Shape `(*batch, V, Nt + 1, Nx)` of a trajectory."""
         *batch, nodes, size = self.initial.shape
         return (*batch, nodes, self.problem.time_grid.size, size)
 
@@ -488,10 +501,11 @@ class _Scheme:
                     values[-1],
                     cost[min(index, cost.shape[0] - 1)],
                     hamiltonian=self.problem.hamiltonian,
-                    demand=self.demand,
+                    demand=_at_step(self.demand, index),
                     diffusion=self.diffusion,
                     step_size=self.problem.time_grid.step_size,
                     spacing=self.problem.grid.spacing,
+                    fill_factor=_at_step(self.fill_factor, index),
                     newton_iterations=self.newton_iterations,
                 )
             )
@@ -506,10 +520,11 @@ class _Scheme:
                     densities[-1],
                     value[..., index, :],
                     hamiltonian=self.problem.hamiltonian,
-                    demand=self.demand,
+                    demand=_at_step(self.demand, index),
                     diffusion=self.diffusion,
                     step_size=self.problem.time_grid.step_size,
                     spacing=self.problem.grid.spacing,
+                    fill_factor=_at_step(self.fill_factor, index),
                 )
             )
         return torch.stack(densities, dim=-2)
@@ -581,10 +596,11 @@ class _Scheme:
         diffusion = self.diffusion.unsqueeze(-1)
         cost = self.cost(density)
         values = self.time_first(value)
+        steps = self.problem.time_grid.steps
         forward, backward = one_sided_differences(values[:-1], spacing=spacing)
         numerical, upward, downward = (
             self.problem.hamiltonian.numerical_hamiltonian_and_drifts(
-                forward, backward, self.demand
+                forward, backward, self.demand[:steps], self.fill_factor[:steps]
             )
         )
         # Reduced at once, so that the equation is freed before the generator.
@@ -623,7 +639,9 @@ class _Scheme:
         forward, backward = one_sided_differences(
             self.time_first(value), spacing=self.problem.grid.spacing
         )
-        rate = self.problem.hamiltonian.order_rate(0.5 * (forward + backward))
+        rate = self.problem.hamiltonian.order_rate(
+            0.5 * (forward + backward), self.fill_factor
+        )
         return self.time_last(rate)
 
 
@@ -645,6 +663,19 @@ class _ProblemAdapter(nn.Module):
     ) -> FiniteHorizonResult:
         """Return `function(problem)`."""
         return function(self.problem)
+
+
+def _time_first(path: torch.Tensor) -> torch.Tensor:
+    """Return a path with its time dimension in front, a scalar as shape `(1, 1)`."""
+    return path.reshape(1, 1) if path.dim() == 0 else path.movedim(-1, 0)
+
+
+def _at_step(path: torch.Tensor, index: int) -> torch.Tensor:
+    """Return the value of a time-first path at time point `index`.
+
+    A constant path has one time point, which serves every step.
+    """
+    return path[min(index, path.shape[0] - 1)]
 
 
 def _concatenate(
