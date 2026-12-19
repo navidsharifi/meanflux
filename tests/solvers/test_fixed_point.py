@@ -331,7 +331,8 @@ def test_residual_detects_an_unconverged_newton_iteration() -> None:
 
 # Paths in time and several nodes.
 
-PATH_SOLVER = FixedPointSolver(tol=1e-12, max_iter=100)
+# The residual of these games stops falling near 1e-12, its rounding floor.
+PATH_SOLVER = FixedPointSolver(tol=1e-10, max_iter=100)
 
 
 def path_problem(**changes: Any) -> FiniteHorizonProblem:
@@ -439,10 +440,10 @@ def test_returned_pair_solves_the_discrete_system_with_paths_in_time() -> None:
         earlier = hjb_step(value[index + 1][None], cost, newton_iterations=8, **options)
         later = fokker_planck_step(density[index][None], value[index][None], **options)
         torch.testing.assert_close(
-            earlier[0], value[index], rtol=0.0, atol=2e-12 * step
+            earlier[0], value[index], rtol=0.0, atol=2e-10 * step
         )
         torch.testing.assert_close(
-            later[0], density[index + 1], rtol=0.0, atol=2e-12 * step
+            later[0], density[index + 1], rtol=0.0, atol=2e-10 * step
         )
     forward, backward = one_sided_differences(value, spacing=grid.spacing)
     order_rate = problem.hamiltonian.order_rate(0.5 * (forward + backward), fill[0])
