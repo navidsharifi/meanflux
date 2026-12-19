@@ -145,6 +145,10 @@ by the linter and by `tests/test_architecture.py`.
   term of the cited literature. Reuse the argument names of PyTorch
   (`dim`, `dtype`, `device`, `generator`) where they apply.
 - Modules named `utils`, `helpers`, `misc` or `common` are not accepted.
+- A module never exports a name equal to its own. It is named after the
+  concept it holds, as `quadrature.py` holds `midpoint`, because the
+  subpackage would otherwise bind one attribute to both the function and
+  the module.
 
 ## Code style
 

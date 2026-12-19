@@ -187,6 +187,18 @@ def test_subpackages_export_the_public_names_of_their_modules() -> None:
     assert not missing
 
 
+# A subpackage that re-exports a function named like the module that defines
+# it binds one attribute to two objects, and importing the module by its
+# path rebinds the attribute to the module.
+def test_no_module_exports_a_name_of_its_own() -> None:
+    clashes = [
+        module.as_posix()
+        for module in _public_modules()
+        if module.stem in _import(module).__all__
+    ]
+    assert not clashes
+
+
 def test_modules_stay_within_the_depth_limit() -> None:
     too_deep = [
         module.as_posix()

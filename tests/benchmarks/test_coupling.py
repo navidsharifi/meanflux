@@ -1,14 +1,16 @@
 """Performance guard for `meanflux.coupling`.
 
-The workload is the coupling cost of one time step of a network solve: 64
+The workload is the coupling of one time step of a network solve: 64
 scenarios, 3 nodes and 401 grid points. A fixed-point iteration evaluates
-it once per time step and iteration. It runs on the GPU when one is
+it once per time step and iteration, and so does the order flow between
+the nodes. It runs on the GPU when one is
 available.
 """
 
 import torch
 
-from meanflux import Grid, LocalCouplingCost, MeanTargetCouplingCost
+from meanflux import Grid, LocalCouplingCost, MeanTargetCouplingCost, SupplyNetwork
+from meanflux.coupling import order_flow
 from tests.fixture_types import GuardedBenchmark
 
 SCENARIOS, NODES, GRID = 64, 3, 401
@@ -42,3 +44,24 @@ def test_local_coupling_cost(guarded_benchmark: GuardedBenchmark) -> None:
     cost = guarded_benchmark(lambda: coupling_cost(density, grid=grid), host_syncs=0)
 
     assert cost.shape == (SCENARIOS, NODES, GRID)
+
+
+def test_order_flow(guarded_benchmark: GuardedBenchmark) -> None:
+    grid = Grid(lower=-20.0, upper=60.0, size=GRID)
+    generator = torch.Generator().manual_seed(0)
+    order_rate = torch.rand(SCENARIOS, NODES, GRID, generator=generator).double()
+    density = torch.rand(SCENARIOS, NODES, GRID, generator=generator).double()
+    weight = torch.tensor([1.0, 2.0, 0.5], dtype=torch.float64)
+    network = SupplyNetwork.serial(NODES).to(DEVICE)
+    order_rate, density, weight = (
+        tensor.to(DEVICE) for tensor in (order_rate, density, weight)
+    )
+
+    flow = guarded_benchmark(
+        lambda: order_flow(
+            order_rate, density, network=network, grid=grid, population_weight=weight
+        ),
+        host_syncs=0,
+    )
+
+    assert flow.shape == (SCENARIOS, NODES)
