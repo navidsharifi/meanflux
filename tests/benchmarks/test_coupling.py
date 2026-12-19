@@ -2,15 +2,14 @@
 
 The workload is the coupling of one time step of a network solve: 64
 scenarios, 3 nodes and 401 grid points. A fixed-point iteration evaluates
-it once per time step and iteration, and so does the order flow between
-the nodes. It runs on the GPU when one is
-available.
+it once per time step and iteration, and so do the order flow and the
+fill factor between the nodes. It runs on the GPU when one is available.
 """
 
 import torch
 
 from meanflux import Grid, LocalCouplingCost, MeanTargetCouplingCost, SupplyNetwork
-from meanflux.coupling import order_flow
+from meanflux.coupling import fill_factor, order_flow
 from tests.fixture_types import GuardedBenchmark
 
 SCENARIOS, NODES, GRID = 64, 3, 401
@@ -65,3 +64,17 @@ def test_order_flow(guarded_benchmark: GuardedBenchmark) -> None:
     )
 
     assert flow.shape == (SCENARIOS, NODES)
+
+
+def test_fill_factor(guarded_benchmark: GuardedBenchmark) -> None:
+    grid = Grid(lower=-20.0, upper=60.0, size=GRID)
+    generator = torch.Generator().manual_seed(0)
+    density = torch.rand(SCENARIOS, NODES, GRID, generator=generator).double()
+    network = SupplyNetwork.serial(NODES).to(DEVICE)
+    density = density.to(DEVICE)
+
+    rationed = guarded_benchmark(
+        lambda: fill_factor(density, network=network, grid=grid), host_syncs=0
+    )
+
+    assert rationed.shape == (SCENARIOS, NODES)

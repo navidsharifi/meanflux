@@ -22,3 +22,12 @@ def test_network_sum_customers(guarded_benchmark: GuardedBenchmark) -> None:
     total = guarded_benchmark(lambda: network.sum_customers(values), host_syncs=0)
 
     assert total.shape == (SCENARIOS, network.num_nodes)
+
+
+def test_network_gather_supplier(guarded_benchmark: GuardedBenchmark) -> None:
+    network = SupplyNetwork.distribution([10, 10], device=DEVICE)
+    values = torch.rand(SCENARIOS, network.num_nodes, dtype=torch.float64).to(DEVICE)
+
+    read = guarded_benchmark(lambda: network.gather_supplier(values), host_syncs=0)
+
+    assert read.shape == (SCENARIOS, network.num_nodes)

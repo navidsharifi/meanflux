@@ -840,3 +840,23 @@ def looped_customer_sum(
         if supplier_node is not None:
             total[..., supplier_node] += values[..., customer]
     return total
+
+
+def looped_supplier_values(
+    supplier: Sequence[int | None], values: torch.Tensor
+) -> torch.Tensor:
+    """Read the value of the supplier of every node, one node at a time.
+
+    Args:
+        supplier: Supplier of each node, `None` for the root.
+        values: Per-node values of shape `(*batch, V)`.
+
+    Returns:
+        A tensor of the shape of `values` whose entry `w` is
+        `values[..., supplier[w]]`, and zero at the root.
+    """
+    read = torch.zeros_like(values)
+    for customer, supplier_node in enumerate(supplier):
+        if supplier_node is not None:
+            read[..., customer] = values[..., supplier_node]
+    return read
