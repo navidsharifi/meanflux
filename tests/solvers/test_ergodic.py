@@ -5,9 +5,12 @@ matrices from the operators of `meanflux.numerics`, together with the
 invariants of the stationary density: mass one, a nonnegative sign and a
 relative value of mean zero. On the mean-target linear-quadratic game the
 solution converges at first order to the closed form of `tests/oracles.py`,
-whose stationary density is that of an Ornstein-Uhlenbeck process.
+whose stationary density is that of an Ornstein-Uhlenbeck process. The
+solution is also the long-time limit of the finite-horizon game that
+`meanflux.FixedPointSolver` solves on the same grid.
 """
 
+import itertools
 from dataclasses import replace
 from typing import Any
 
@@ -21,6 +24,8 @@ from meanflux import (
     ErgodicProblem,
     ErgodicResult,
     ErgodicSolver,
+    FiniteHorizonProblem,
+    FixedPointSolver,
     Grid,
     LinearQuadraticHamiltonian,
     LocalCouplingCost,
@@ -71,6 +76,18 @@ SOLVED = 1e-9
 # Weights of the mean in the coupling of the closed-form tests: monotone,
 # the reference game, and herding.
 MEAN_WEIGHTS = (-1.0, 0.5, 1.0)
+
+# Horizons of the long-time limit, at the time step 1. The implicit HJB step
+# needs 8 Newton iterations at this step, since the default of 4 leaves a
+# residual of 2e-6 and the fixed-point iteration stalls there.
+HORIZONS = (4.0, 8.0, 16.0)
+LONG_HORIZON_SOLVER: dict[str, Any] = {
+    "relaxation": 0.3,
+    "acceleration": "aitken",
+    "tol": 1e-9,
+    "max_iter": 200,
+    "newton_iterations": 8,
+}
 
 
 def congestion_problem(
@@ -438,6 +455,143 @@ def test_order_rate_is_that_of_the_central_difference() -> None:
     expected = problem.hamiltonian.order_rate(0.5 * (forward + backward))
 
     torch.testing.assert_close(result.order_rate, expected, rtol=0.0, atol=0.0)
+
+
+# The long-time limit of the finite-horizon game.
+
+
+def stationary_start(game: Instance, stationary: ErgodicResult) -> FiniteHorizonProblem:
+    """Return the game that starts at the stationary density and ends at its value."""
+    problem = game.problem()
+    return FiniteHorizonProblem(
+        hamiltonian=problem.hamiltonian,
+        grid=problem.grid,
+        time_grid=problem.time_grid,
+        demand=problem.demand,
+        volatility=problem.volatility,
+        initial_density=stationary.density,
+        terminal_cost=stationary.value,
+        coupling_cost=problem.coupling_cost,
+    )
+
+
+# The implicit Euler step has the stationary points of the ergodic system for
+# every time step, and the rows of the generator sum to zero, so the value
+# grows by exactly lambda per unit time and the density stays put.
+@pytest.mark.parametrize("instance", INSTANCES, ids=lambda item: item.name)
+def test_the_ergodic_solution_solves_the_finite_horizon_scheme(
+    instance: Instance,
+) -> None:
+    game = replace(instance, horizon=3.0, steps=6)
+    stationary = ErgodicSolver(tol=1e-11).solve(game.ergodic_problem())
+    times = game.time_grid.times(dtype=torch.float64)
+    growth = (
+        stationary.ergodic_constant[..., None, None] * (game.horizon - times)[:, None]
+    )
+
+    result = FixedPointSolver(tol=SOLVED).solve(stationary_start(game, stationary))
+
+    assert bool(result.status.converged)
+    assert int(result.status.num_iterations) == 0
+    torch.testing.assert_close(
+        result.value, stationary.value.unsqueeze(-2) + growth, rtol=0.0, atol=SOLVED
+    )
+    torch.testing.assert_close(
+        result.density,
+        stationary.density.unsqueeze(-2).expand_as(result.density),
+        rtol=0.0,
+        atol=0.0,
+    )
+    torch.testing.assert_close(
+        result.order_rate,
+        stationary.order_rate.unsqueeze(-2).expand_as(result.order_rate),
+        rtol=0.0,
+        atol=SOLVED,
+    )
+
+
+def turnpike_errors(game: Instance) -> list[dict[str, float]]:
+    """Solve the game on every horizon and compare its middle with the ergodic solution.
+
+    The density is compared in the $L^1$ norm. The value increment, the value
+    up to a constant and the order rate are compared in the $L^1$ norm
+    weighted by the stationary density, since far above the target the stock
+    drains at the demand rate only and the value there settles late. The
+    slope of the expected cost $J(T)$ between consecutive horizons is
+    compared with the ergodic constant.
+    """
+    stationary = ErgodicSolver(tol=1e-11).solve(game.ergodic_problem())
+    spacing = game.grid.spacing
+    reference = stationary.density[0]
+    constant = float(stationary.ergodic_constant[0])
+
+    def weighted(error: torch.Tensor) -> float:
+        return float(midpoint(error.abs() * reference, spacing=spacing))
+
+    def centred(value: torch.Tensor) -> torch.Tensor:
+        return value - midpoint(value * reference, spacing=spacing)
+
+    rows: list[dict[str, float]] = []
+    previous: tuple[float, float] | None = None
+    for horizon in HORIZONS:
+        problem = replace(game, horizon=horizon, steps=int(horizon)).problem()
+        result = FixedPointSolver(**LONG_HORIZON_SOLVER).solve(problem)
+        assert bool(result.status.converged)
+        value, density = result.value[0], result.density[0]
+        middle = problem.time_grid.steps // 2
+        step = problem.time_grid.step_size
+        cost = float(midpoint(value[0] * density[0], spacing=spacing))
+        rows.append(
+            {
+                "density": float(
+                    midpoint((density[middle] - reference).abs(), spacing=spacing)
+                ),
+                "increment": weighted(
+                    (value[middle] - value[middle + 1]) / step - constant
+                ),
+                "value": weighted(
+                    centred(value[middle]) - centred(stationary.value[0])
+                ),
+                "order_rate": weighted(
+                    result.order_rate[0, middle] - stationary.order_rate[0]
+                ),
+                "slope": float("nan")
+                if previous is None
+                else abs((cost - previous[1]) / (horizon - previous[0]) - constant),
+            }
+        )
+        previous = (horizon, cost)
+    return rows
+
+
+# Measured at T = 4, 8 and 16: the density distance falls from 2.0e-2 to
+# 3.5e-4 on the congestion game and from 8.9e-2 to 8.1e-5 on the mean-target
+# game, by a factor of 5.6 or more per doubling, and the slope is within
+# 3e-5 of lambda at T = 16. Cardaliaguet, Lasry, Lions and Porretta (2012)
+# prove the limit for a local coupling, the first game.
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "game",
+    [
+        replace(CONGESTION, name="weak_congestion", coupling=1.0),
+        replace(MEAN_TARGET, name="monotone_mean_target", coupling=(2.0, -1.0)),
+    ],
+    ids=lambda item: item.name,
+)
+def test_the_middle_of_a_long_horizon_approaches_the_ergodic_solution(
+    game: Instance,
+) -> None:
+    rows = turnpike_errors(game)
+
+    for name in ("density", "increment", "value", "order_rate"):
+        for before, after in itertools.pairwise(rows):
+            assert after[name] < before[name] / 4
+    longest = rows[-1]
+    assert longest["density"] < 1e-3
+    assert longest["increment"] < 1e-2
+    assert longest["value"] < 1e-2
+    assert longest["order_rate"] < 1e-2
+    assert longest["slope"] < 1e-4
 
 
 # Batches, options, devices and dtypes.
