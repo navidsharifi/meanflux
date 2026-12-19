@@ -196,6 +196,15 @@ solver = ErgodicSolver(tol=1e-10, cuda_graph=True)
 result = solver.solve(problem.to("cuda"))
 ```
 
+Both solvers discretise the game with the same upwind operators, and an
+implicit Euler step has the same stationary points for every time step.
+Started at the stationary density $\bar m$ with the stationary value
+$\bar u$ as terminal cost, the finite-horizon scheme is therefore solved
+by $u^n = \bar u + \lambda (T - t_n)$ and $m^n = \bar m$, and
+`FixedPointSolver` accepts this pair at its first residual. From any
+other start the middle of a long horizon approaches the ergodic solution,
+as the figure shows.
+
 <div class="mf-figure" data-figure="ergodic" data-src="../../assets/figures/ergodic.json"></div>
 <p class="mf-caption">The stationary density and the ergodic constant of
 the inventory game with <code>LocalCouplingCost</code> from
