@@ -13,10 +13,16 @@ from torch.autograd import gradcheck, gradgradcheck
 
 from meanflux import SupplyNetwork
 from tests.fixture_types import HostSyncCounter, OperationCounter
-from tests.oracles import looped_customer_sum, node_levels
+from tests.oracles import looped_customer_sum, looped_supplier_values, node_levels
 from tests.tolerances import rounding_tolerance
 
-BUFFERS = ["edge_index", "_customer_index", "_customer_row"]
+BUFFERS = [
+    "edge_index",
+    "_customer_index",
+    "_customer_row",
+    "_row_supplier",
+    "_supplier_slot",
+]
 
 
 @st.composite
@@ -420,14 +426,8 @@ def test_sum_customers_is_the_adjoint_of_reading_the_supplier(
     values, weights = torch.randn(
         2, len(supplier), generator=generator, dtype=torch.float64
     )
-    # Reading the weight of the supplier at each customer, zero at the root.
-    at_customers = torch.zeros_like(weights)
-    for customer, supplier_node in enumerate(supplier):
-        if supplier_node is not None:
-            at_customers[customer] = weights[supplier_node]
-
     left = torch.dot(network.sum_customers(values), weights)
-    right = torch.dot(values, at_customers)
+    right = torch.dot(values, network.gather_supplier(weights))
 
     torch.testing.assert_close(left, right, rtol=1e-12, atol=1e-12)
 
@@ -522,3 +522,180 @@ def test_sum_customers_rejects_values_of_the_wrong_shape_or_dtype(
 ) -> None:
     with pytest.raises(error, match=match):
         SupplyNetwork.serial(3).sum_customers(values)
+
+
+# Reading the supplier, the adjoint of the sum over the customers, with a
+# gradient that is deterministic as well.
+
+
+@given(supplier=suppliers())
+def test_gather_supplier_equals_the_looped_read(supplier: list[int | None]) -> None:
+    network = SupplyNetwork(supplier)
+    generator = torch.Generator().manual_seed(len(supplier))
+    values = torch.randn(2, 3, len(supplier), generator=generator, dtype=torch.float64)
+
+    read = network.gather_supplier(values)
+
+    assert torch.equal(read, looped_supplier_values(supplier, values))
+
+
+def test_gather_supplier_of_small_networks_is_exact() -> None:
+    values = torch.tensor([1.0, 2.0, 4.0, 8.0])
+
+    assert SupplyNetwork.serial(4).gather_supplier(values).tolist() == [
+        0.0,
+        1.0,
+        2.0,
+        4.0,
+    ]
+    assert SupplyNetwork.distribution([3]).gather_supplier(values).tolist() == [
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+    ]
+    assert SupplyNetwork([1, None, 1, 0]).gather_supplier(values).tolist() == [
+        2.0,
+        0.0,
+        2.0,
+        1.0,
+    ]
+
+
+def test_gather_supplier_of_a_single_node_is_zero(device: torch.device) -> None:
+    network = SupplyNetwork([None], device=device)
+    values = torch.rand(5, 1, device=device)
+
+    assert torch.equal(network.gather_supplier(values), torch.zeros_like(values))
+
+
+def test_gather_supplier_preserves_shape_device_and_dtype(
+    device: torch.device, dtype: torch.dtype
+) -> None:
+    supplier = [3, 3, 0, None, 0, 1, 1]
+    network = SupplyNetwork(supplier, device=device)
+    values = torch.rand(2, 5, len(supplier), dtype=dtype, device=device)
+
+    read = network.gather_supplier(values)
+
+    assert read.shape == values.shape
+    assert read.dtype == dtype
+    assert read.device.type == device.type
+    assert torch.equal(read, looped_supplier_values(supplier, values))
+
+
+def test_batched_gather_supplier_equals_looped_reads() -> None:
+    network = SupplyNetwork.distribution([2, 3])
+    values = torch.rand(4, 2, network.num_nodes, dtype=torch.float64)
+
+    batched = network.gather_supplier(values)
+
+    for first in range(4):
+        for second in range(2):
+            single = network.gather_supplier(values[first, second])
+            assert torch.equal(batched[first, second], single)
+
+
+def test_repeated_reads_and_their_gradients_are_bitwise_equal(
+    device: torch.device, dtype: torch.dtype
+) -> None:
+    # One supplier read by 2000 customers, whose gradient a scatter-add
+    # would add in no fixed order on a GPU.
+    network = SupplyNetwork.distribution([2000], device=device)
+    values = torch.rand(16, network.num_nodes, dtype=dtype, device=device)
+    values.requires_grad_()
+    weights = torch.rand(network.num_nodes, dtype=dtype, device=device)
+
+    def run() -> tuple[torch.Tensor, torch.Tensor]:
+        read = network.gather_supplier(values)
+        (gradient,) = torch.autograd.grad((read * weights).sum(), values)
+        return read, gradient
+
+    first, second = run(), run()
+
+    assert torch.equal(first[0], second[0])
+    assert torch.equal(first[1], second[1])
+    torch.testing.assert_close(
+        first[1],
+        network.sum_customers(weights.expand_as(values)),
+        rtol=rounding_tolerance(dtype),
+        atol=rounding_tolerance(dtype),
+    )
+
+
+def test_gather_supplier_passes_the_first_and_second_order_checks() -> None:
+    network = SupplyNetwork([3, 3, 0, None, 0, 1, 1])
+    values = torch.rand(2, 7, dtype=torch.float64, requires_grad=True)
+    weights = torch.rand(7, dtype=torch.float64)
+
+    def weighted(values: torch.Tensor) -> torch.Tensor:
+        return network.gather_supplier(values) * weights
+
+    assert gradcheck(weighted, (values,), check_forward_ad=True)
+    assert gradgradcheck(weighted, (values,), check_fwd_over_rev=True)
+
+
+def test_vmap_of_gather_supplier_equals_the_batched_read() -> None:
+    network = SupplyNetwork.distribution([2, 2])
+    values = torch.rand(5, network.num_nodes, dtype=torch.float64)
+
+    mapped = torch.func.vmap(network.gather_supplier)(values)
+
+    assert torch.equal(mapped, network.gather_supplier(values))
+
+
+def test_half_precision_reads_return_the_input_dtype(half_dtype: torch.dtype) -> None:
+    network = SupplyNetwork.serial(3)
+    values = torch.tensor([0.1, 0.2, 0.3], dtype=half_dtype)
+
+    read = network.gather_supplier(values)
+
+    assert read.dtype == half_dtype
+    assert torch.equal(read, torch.stack([values.new_zeros(()), values[0], values[1]]))
+
+
+def test_gather_supplier_never_synchronises_and_costs_five_operations(
+    host_sync_counter: HostSyncCounter,
+    operation_counter: OperationCounter,
+    device: torch.device,
+) -> None:
+    network = SupplyNetwork.distribution([3, 4], device=device)
+    values = torch.rand(6, network.num_nodes, device=device)
+
+    with host_sync_counter() as syncs:
+        network.gather_supplier(values)
+    with operation_counter() as operations:
+        network.gather_supplier(values)
+
+    assert syncs == []
+    # Two gathers, the repetition over the slots (a copy and its view) and
+    # one padding.
+    assert len(operations) == 5
+
+
+def test_gather_supplier_leaves_its_input_unchanged() -> None:
+    network = SupplyNetwork.serial(5)
+    values = torch.rand(3, 5)
+    copy, version = values.clone(), values._version
+
+    network.gather_supplier(values)
+
+    assert torch.equal(values, copy)
+    assert values._version == version
+
+
+@pytest.mark.parametrize(
+    ("values", "error", "match"),
+    [
+        (torch.ones(4), ValueError, r"\(\*batch, 3\)"),
+        (torch.ones(2, 3, 5), ValueError, r"\(\*batch, 3\)"),
+        (torch.tensor(1.0), ValueError, r"\(\*batch, 3\)"),
+        (torch.ones(3, dtype=torch.int64), TypeError, "floating-point"),
+    ],
+    ids=["too-long", "wrong-last-dimension", "scalar", "integer"],
+)
+def test_gather_supplier_rejects_values_of_the_wrong_shape_or_dtype(
+    values: torch.Tensor, error: type[Exception], match: str
+) -> None:
+    with pytest.raises(error, match=match):
+        SupplyNetwork.serial(3).gather_supplier(values)

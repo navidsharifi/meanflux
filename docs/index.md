@@ -90,7 +90,8 @@ Every figure on this site is drawn in the browser from data that
     `SupplyNetwork` stores a tree of suppliers and customers as index
     tensors, built from a supplier list, from edges, or as a serial or
     distribution network. `sum_customers` adds a quantity of the customers
-    of every node, with the same bits on every run.
+    of every node and `gather_supplier` reads a quantity of its supplier,
+    both with the same bits on every run.
 
     [:octicons-arrow-right-24: `meanflux.core`](api/core.md#supply-network)
 

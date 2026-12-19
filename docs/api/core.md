@@ -20,6 +20,10 @@ root, for example `from meanflux import Grid`.
 
 `SupplyNetwork` is a `torch.nn.Module`. Its edges are an index tensor that
 moves with `.to()`, together with any problem that holds the network.
+`sum_customers` carries a quantity from the customers of every node to it,
+and `gather_supplier`, its adjoint, carries a quantity from every supplier
+to its customers. Neither uses a scatter-add, so both, and their
+gradients, give the same bits on every run and every device.
 
 <div class="mf-figure" data-figure="network" data-src="../../assets/figures/network.json"></div>
 <p class="mf-caption">Goods move from every supplier to its customers and

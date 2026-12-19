@@ -10,8 +10,8 @@ The topology is given as Python integers and checked on the host when the
 network is built, in $O(V)$ time and once. Tensors are rejected as input,
 because reading their values would synchronise the device with the host.
 On the device the network holds index tensors only, `edge_index` and the
-table behind `SupplyNetwork.sum_customers`, which a solver uses without
-reading them back. The topology is shared by every
+table behind `SupplyNetwork.sum_customers` and `SupplyNetwork.gather_supplier`,
+which a solver uses without reading them back. The topology is shared by every
 scenario of a batch. Scenarios differ in the coefficients of the problem,
 not in the network.
 
@@ -53,8 +53,9 @@ class SupplyNetwork(nn.Module):
     arguments, as the shape of `torch.nn.Linear` is defined by
     `in_features` and `out_features`, so `state_dict()` holds no entry for
     it, and loading a state dictionary cannot change the topology. The
-    network defines no `forward`. Its one computation, `sum_customers`,
-    adds a quantity of the customers of every node.
+    network defines no `forward`. Its two computations are adjoint to each
+    other. `sum_customers` adds a quantity of the customers of every node,
+    and `gather_supplier` reads a quantity of the supplier of every node.
 
     Attributes:
         edge_index: Edges of the tree, shape `(2, num_nodes - 1)` and dtype
@@ -78,6 +79,8 @@ class SupplyNetwork(nn.Module):
     edge_index: torch.Tensor
     _customer_index: torch.Tensor
     _customer_row: torch.Tensor
+    _row_supplier: torch.Tensor
+    _supplier_slot: torch.Tensor
 
     def __init__(
         self,
@@ -124,6 +127,13 @@ class SupplyNetwork(nn.Module):
         rows = [len(table)] * num_nodes
         for row, node in enumerate(suppliers_with_customers):
             rows[node] = row
+        # The position of every node in the flattened table, and the slot
+        # after the table, which `gather_supplier` points at a zero, for the
+        # root.
+        slots = [len(table) * width] * num_nodes
+        for row, node in enumerate(suppliers_with_customers):
+            for column, customer in enumerate(customers[node]):
+                slots[customer] = row * width + column
         self._supplier = suppliers
         self._root = root
         self._level_sizes = tuple(len(level) for level in levels)
@@ -140,6 +150,16 @@ class SupplyNetwork(nn.Module):
         self.register_buffer(
             "_customer_row",
             torch.tensor(rows, dtype=torch.int64, device=device),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_row_supplier",
+            torch.tensor(suppliers_with_customers, dtype=torch.int64, device=device),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_supplier_slot",
+            torch.tensor(slots, dtype=torch.int64, device=device),
             persistent=False,
         )
 
@@ -319,13 +339,7 @@ class SupplyNetwork(nn.Module):
             >>> network.sum_customers(torch.tensor([1.0, 2.0, 4.0]))
             tensor([6., 0., 0.])
         """
-        if not values.dtype.is_floating_point:
-            raise TypeError(f"Expected a floating-point tensor, got {values.dtype}.")
-        if values.dim() == 0 or values.shape[-1] != self.num_nodes:
-            raise ValueError(
-                f"Expected values of shape (*batch, {self.num_nodes}), "
-                f"got {tuple(values.shape)}."
-            )
+        self._check_values(values)
         padded = F.pad(values.to(working_dtype(values)), (0, 1))
         sums = (
             padded.index_select(-1, self._customer_index.view(-1))
@@ -333,6 +347,68 @@ class SupplyNetwork(nn.Module):
             .sum(-1)
         )
         return F.pad(sums, (0, 1)).index_select(-1, self._customer_row).to(values.dtype)
+
+    def gather_supplier(self, values: torch.Tensor) -> torch.Tensor:
+        r"""Read a per-node quantity of the supplier of every node.
+
+        Entry $w$ of the result is $\text{values}_{s(w)}$, and zero for the
+        root, which has no supplier. This is how a quantity of a supplier,
+        such as its stockout probability, reaches its customers. It is the
+        adjoint of `sum_customers`, so for all per-node $a$ and $b$,
+        $\langle \text{sum\_customers}(a), b \rangle = \langle a,
+        \text{gather\_supplier}(b) \rangle$.
+
+        The value of a supplier goes to all its customers, so the gradient
+        of a plain gather adds the customers of each supplier with a
+        scatter-add, which PyTorch documents as possibly nondeterministic
+        on a CUDA device. The routine instead reads the supplier of each
+        row of the table of `sum_customers` once, repeats it over the
+        customer slots of the row and picks the slot of every node. Both
+        reads have distinct indices, and the gradient of the repetition is
+        a sum over the slots of a row, so the result and its gradient give
+        the same bits on every run. It needs `(*batch, I * D)` numbers of
+        working memory, as `sum_customers` does.
+
+        The routine never synchronises the device with the host. It is
+        differentiable to any order, and half-precision values are read in
+        float32, see `meanflux.core.working_dtype`.
+
+        Args:
+            values: Per-node values of shape `(*batch, num_nodes)`, on the
+                device of the network.
+
+        Returns:
+            The values of the suppliers, with the shape and the dtype of
+            `values`.
+
+        Raises:
+            TypeError: If `values` is not a floating-point tensor.
+            ValueError: If the last dimension of `values` is not
+                `num_nodes`.
+
+        Example:
+            >>> import torch
+            >>> from meanflux import SupplyNetwork
+            >>> network = SupplyNetwork.distribution([2])
+            >>> network.gather_supplier(torch.tensor([1.0, 2.0, 4.0]))
+            tensor([0., 1., 1.])
+        """
+        self._check_values(values)
+        width = self._customer_index.shape[-1]
+        rows = values.to(working_dtype(values)).index_select(-1, self._row_supplier)
+        slots = rows.unsqueeze(-1).expand(*rows.shape, width).flatten(-2)
+        gathered = F.pad(slots, (0, 1)).index_select(-1, self._supplier_slot)
+        return gathered.to(values.dtype)
+
+    def _check_values(self, values: torch.Tensor) -> None:
+        """Check the dtype and the node dimension of per-node values."""
+        if not values.dtype.is_floating_point:
+            raise TypeError(f"Expected a floating-point tensor, got {values.dtype}.")
+        if values.dim() == 0 or values.shape[-1] != self.num_nodes:
+            raise ValueError(
+                f"Expected values of shape (*batch, {self.num_nodes}), "
+                f"got {tuple(values.shape)}."
+            )
 
     def extra_repr(self) -> str:
         """Return the size of the network for the module representation."""

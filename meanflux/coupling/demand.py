@@ -40,6 +40,7 @@ from meanflux.core._validation import positive_float, validate_tensors
 from meanflux.core.grid import Grid
 from meanflux.core.network import SupplyNetwork
 from meanflux.core.precision import working_dtype
+from meanflux.coupling._network_inputs import check_network_inputs
 
 __all__ = ["order_flow"]
 
@@ -137,36 +138,12 @@ def _validate(
     population_weight: torch.Tensor | float,
 ) -> torch.Tensor | float:
     """Check the arguments of `order_flow` from metadata, return the weight."""
-    if not isinstance(network, SupplyNetwork):
-        raise TypeError(
-            f"Expected network to be a SupplyNetwork, got {type(network).__name__}."
-        )
-    if not isinstance(grid, Grid):
-        raise TypeError(f"Expected grid to be a Grid, got {type(grid).__name__}.")
-    tensors = [order_rate, density]
-    weight: torch.Tensor | float
-    if isinstance(population_weight, torch.Tensor):
-        weight = population_weight
-        tensors.append(weight)
-    else:
-        weight = positive_float(population_weight, "population_weight")
-    validate_tensors(*tensors)
-    if order_rate.device != network.edge_index.device:
-        raise ValueError(
-            f"Expected the network on {order_rate.device}, "
-            f"got {network.edge_index.device}."
-        )
+    shape = check_network_inputs(network, grid, order_rate, density)
+    if not isinstance(population_weight, torch.Tensor):
+        return positive_float(population_weight, "population_weight")
+    validate_tensors(order_rate, population_weight)
     try:
-        shape = torch.broadcast_shapes(order_rate.shape, density.shape)
-        if isinstance(weight, torch.Tensor):
-            torch.broadcast_shapes(shape[:-1], weight.shape)
+        torch.broadcast_shapes(shape[:-1], population_weight.shape)
     except RuntimeError as error:
         raise ValueError(f"Input shapes do not broadcast: {error}") from error
-    expected = (network.num_nodes, grid.size)
-    if len(shape) < 2 or tuple(shape[-2:]) != expected:
-        raise ValueError(
-            f"Expected order_rate and density of shape (*batch, {expected[0]}, "
-            f"{expected[1]}), got {tuple(order_rate.shape)} and "
-            f"{tuple(density.shape)}."
-        )
-    return weight
+    return population_weight
