@@ -150,6 +150,7 @@ References:
     edition. Springer.
 """
 
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
@@ -158,7 +159,7 @@ import torch
 import torch.nn.functional as F
 
 from meanflux.core._cuda_graphs import capturable, capture_block
-from meanflux.core._transforms import vmap_active
+from meanflux.core._transforms import transform_active, vmap_active
 from meanflux.core._validation import positive_float, validate_count
 from meanflux.core.convergence import ConvergenceStatus
 from meanflux.core.ergodic import ErgodicProblem, ErgodicResult
@@ -179,6 +180,32 @@ _Residual = Callable[[torch.Tensor], torch.Tensor]
 _Direction = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 # A step maps the unknowns and their equations to the next ones.
 _Step = Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
+
+
+# Largest density at an end of the grid, relative to the peak, that
+# `validate` accepts. On the named games a density that decays inside the
+# grid gives 4e-6 at most, and one that piles up at an end gives 1 (D230).
+_BOUNDARY_RATIO = 1e-3
+
+
+def _warn_if_truncated(result: ErgodicResult, problem: ErgodicProblem) -> None:
+    """Warn when a stationary density reaches an end of the grid.
+
+    One host read, of the largest ratio at each end over the scenarios and
+    the nodes. Written as `not ratio <= bound`, so that `nan` warns too.
+    """
+    ratios = result.relative_boundary_density().flatten(end_dim=-2).amax(dim=0)
+    grid = problem.grid
+    for end, ratio in zip(("lower", "upper"), ratios.tolist(), strict=True):
+        if not ratio <= _BOUNDARY_RATIO:
+            warnings.warn(
+                f"The stationary density reaches {100 * ratio:.3g}% of its "
+                f"largest value at the {end} end of the grid [{grid.lower}, "
+                f"{grid.upper}], so the grid truncates it. Widen the grid "
+                "until ErgodicResult.relative_boundary_density() is small.",
+                UserWarning,
+                stacklevel=2,
+            )
 
 
 class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
@@ -220,6 +247,12 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
             wraps it. The solver then runs eagerly, so the option never
             changes what a solve can do. The result equals the eager one up
             to rounding (see the module description).
+        validate: Whether to warn when the grid truncates a stationary
+            density, that is when the density at an end of the grid
+            exceeds $10^{-3}$ of its largest value
+            (`ErgodicResult.relative_boundary_density`). The check reads
+            one value on the host after the solve. It is skipped inside
+            `torch.func` transforms, where no value can be read.
 
     Raises:
         TypeError: If an option is not a Python number or bool of the right
@@ -255,25 +288,29 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
         tol: float = 1e-8,
         check_interval: int = 1,
         cuda_graph: bool = False,
+        validate: bool = False,
     ) -> None:
         """Check and store the options."""
         super().__init__()
         validate_count(max_iter, "max_iter", minimum=1)
         validate_count(check_interval, "check_interval", minimum=1)
-        if not isinstance(cuda_graph, bool):
-            raise TypeError(
-                f"Expected cuda_graph to be a bool, got {type(cuda_graph).__name__}."
-            )
+        for name, flag in (("cuda_graph", cuda_graph), ("validate", validate)):
+            if not isinstance(flag, bool):
+                raise TypeError(
+                    f"Expected {name} to be a bool, got {type(flag).__name__}."
+                )
         self.max_iter = max_iter
         self.tol = positive_float(tol, "tol")
         self.check_interval = check_interval
         self.cuda_graph = cuda_graph
+        self.validate = validate
 
     def extra_repr(self) -> str:
         """Show the options."""
         return (
             f"max_iter={self.max_iter}, tol={self.tol}, "
-            f"check_interval={self.check_interval}, cuda_graph={self.cuda_graph}"
+            f"check_interval={self.check_interval}, cuda_graph={self.cuda_graph}, "
+            f"validate={self.validate}"
         )
 
     def forward(self, problem: ErgodicProblem) -> ErgodicResult:
@@ -292,6 +329,10 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
             TypeError: If `problem` is not an `ErgodicProblem`.
             ValueError: If `problem` has a network, whose couplings between
                 the nodes this solver does not compute.
+
+        Warns:
+            UserWarning: With `validate`, if the grid truncates the
+                stationary density of a node.
         """
         if not isinstance(problem, ErgodicProblem):
             raise TypeError(
@@ -318,7 +359,7 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
         size = problem.grid.size
         value = unknowns[..., :size]
         dtype = problem.demand.dtype
-        return ErgodicResult(
+        result = ErgodicResult(
             value=value.to(dtype),
             density=system.stationary_density(value).to(dtype),
             order_rate=system.order_rate(value).to(dtype),
@@ -329,6 +370,9 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
                 residual=status.residual.amax(dim=-1),
             ),
         )
+        if self.validate and not transform_active():
+            _warn_if_truncated(result, problem)
+        return result
 
     def _newton(
         self, residual: _Residual, direction: _Direction, unknowns: torch.Tensor

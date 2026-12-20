@@ -101,9 +101,19 @@ their batch rules.
 | Coefficient per node (demand, fill factor, volatility, costs) | `(*batch, V)` or a scalar |
 | Value, stationary density and order rate of the result | `(*batch, V, Nx)` |
 | Ergodic constant of the result | `(*batch, V)` |
+| `relative_boundary_density()` of the result | `(*batch, V, 2)` |
 
 [`ErgodicSolver`](solvers.md#ergodic-solver) solves the problem, and its
 figure compares the result with long finite-horizon solves.
+
+Both ends of the grid reflect, so a grid that is too short for a node keeps
+its stationary density at an end instead of losing mass. This happens when
+ordering at the demand costs more than the largest backlog on the grid,
+and the stockout probability of the node is then 1.
+`relative_boundary_density()` gives the density at both ends divided by its
+largest value, which is 1 in that case and very small for a density that
+decays inside the grid. `ErgodicSolver(validate=True)` warns when it exceeds
+$10^{-3}$.
 
 ::: meanflux.core.ergodic
     options:
