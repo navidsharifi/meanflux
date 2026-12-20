@@ -1,4 +1,4 @@
-r"""Ergodic mean field game of one node of the supply chain.
+r"""Ergodic mean field game of the nodes of a supply chain.
 
 Over a long horizon the firms of a node settle into a stationary regime.
 With the Hamiltonian $H$ of the firm (see `meanflux.core.Hamiltonian`), the
@@ -19,7 +19,8 @@ The constant $\lambda$ is the long-run average cost per unit of time of a
 firm, and $u$ is the relative value, the extra cost of starting from $x$,
 defined up to an additive constant that the last condition fixes. The
 dynamics and the costs are those of `meanflux.core.FiniteHorizonProblem`,
-without a horizon, an initial density or a terminal cost.
+without a horizon, an initial density or a terminal cost, and with a
+demand and a fill factor that do not change in time.
 
 On a grid with reflecting ends and $\nu > 0$, the upwind generator moves
 from every grid point to each of its neighbours at a rate of at least
@@ -31,10 +32,15 @@ distribution, divided by $h$.
 `ErgodicProblem` holds the data of the system and `ErgodicResult` the
 discrete solution that a solver returns. Like the finite-horizon problem,
 it is a `torch.nn.Module` without `forward`, whose tensors move with one
-`problem.to(device)`. Every tensor carries the node dimension $V$, of size
-one here. A coefficient per node has shape `(*batch, 1)`, a function on
-the grid shape `(*batch, 1, Nx)`, and the ergodic constant shape
-`(*batch, 1)`. Leading batch dimensions broadcast.
+`problem.to(device)`. Every tensor carries the node dimension $V$. A
+coefficient per node has shape `(*batch, V)`, a function on the grid shape
+`(*batch, V, Nx)`, and the ergodic constant shape `(*batch, V)`. Leading
+batch dimensions broadcast.
+
+The nodes may carry a `meanflux.SupplyNetwork`. Without one they are
+independent games solved side by side, with the demand and the fill factor
+given. With one, the given demand and fill factor are the exogenous parts
+of those of each node, and the nodes are solved together.
 
 References:
     J.-M. Lasry and P.-L. Lions (2007). Mean field games. *Japanese Journal
@@ -58,19 +64,23 @@ from meanflux.core.convergence import ConvergenceStatus
 from meanflux.core.coupling_cost_base import CouplingCost
 from meanflux.core.grid import Grid
 from meanflux.core.hamiltonian_base import Hamiltonian
+from meanflux.core.network import SupplyNetwork
 
 __all__ = ["ErgodicProblem", "ErgodicResult"]
 
 
 class ErgodicProblem(_NodeProblem):
-    r"""Ergodic mean field game of one node.
+    r"""Ergodic mean field game of the nodes of a supply chain.
 
-    The data of the system in the module description. The Hamiltonian and
-    the coupling cost are submodules and the grid is a plain attribute. The
-    demand and the volatility are registered as given, as a parameter when
-    they are an `nn.Parameter` and as a buffer otherwise. A demand or a
-    volatility given as a Python number becomes a tensor of the dtype and on
-    the device of the coefficients of the Hamiltonian. All tensors of the
+    The data of the system in the module description. The Hamiltonian, the
+    coupling cost and the network are submodules and the grid is a plain
+    attribute. The demand, the volatility, the fill factor and the
+    population weight are registered as given, as a parameter when they are
+    an `nn.Parameter` and as a buffer otherwise. A coefficient given as a
+    Python number becomes a tensor of the dtype and on the device of the
+    coefficients of the Hamiltonian. The number of nodes `V` is that of the
+    network, or without one the size of the node dimension of the
+    coefficients, and one when all of them are scalars. All tensors of the
     problem, those of the Hamiltonian and the coupling cost included, must
     share one floating-point dtype and one device, which are those of a
     solve.
@@ -81,17 +91,29 @@ class ErgodicProblem(_NodeProblem):
 
     Args:
         hamiltonian: Hamiltonian of the firm, with coefficients of shape
-            `(*batch, 1)` or scalars.
+            `(*batch, V)` or scalars.
         grid: Grid of the inventory, with reflecting ends.
-        demand: Demand rate $D \ge 0$, shape `(*batch, 1)` or a scalar.
+        demand: Demand rate $D \ge 0$, shape `(*batch, V)` or a scalar.
         volatility: Volatility $\sigma > 0$ of the inventory, shape
-            `(*batch, 1)` or a scalar. Without diffusion the stationary
+            `(*batch, V)` or a scalar. Without diffusion the stationary
             density need not be unique.
         coupling_cost: Coupling cost $f(x, m)$ of the firm and the density
-            of its peers, with coefficients of shape `(*batch, 1)` or
+            of its peers, with coefficients of shape `(*batch, V)` or
             scalars. Defaults to `None`, no coupling.
-        validate: Check that the demand is finite and nonnegative and the
-            volatility finite and positive.
+        fill_factor: Fill factor $\varphi \in [0, 1]$, shape `(*batch, V)`
+            or a scalar. Defaults to 1, no rationing.
+        network: Supply network of the nodes, on the device of the
+            coefficients of the Hamiltonian. Defaults to `None`,
+            independent nodes.
+        population_weight: Mass $\kappa_v > 0$ of the firms at each node per
+            unit mass of firms at its supplier, shape `(*batch, V)` or a
+            scalar. Defaults to 1.
+        rationing: Whether, in a network, the stockouts of a supplier lower
+            the fill factor of its customers. Ignored without a network.
+            Defaults to `True`.
+        validate: Check that the demand is finite and nonnegative, the
+            volatility and the population weight finite and positive, and
+            that the fill factor lies in $[0, 1]$.
 
     Raises:
         TypeError: If an argument has the wrong type, or the tensors are
@@ -113,8 +135,8 @@ class ErgodicProblem(_NodeProblem):
         ...     volatility=torch.tensor([[0.5], [1.0]], dtype=torch.float64),
         ...     validate=True,
         ... )
-        >>> problem.batch_shape
-        torch.Size([2])
+        >>> problem.batch_shape, problem.num_nodes
+        (torch.Size([2]), 1)
         >>> problem.demand.dtype
         torch.float64
     """
@@ -127,6 +149,10 @@ class ErgodicProblem(_NodeProblem):
         demand: torch.Tensor | float,
         volatility: torch.Tensor | float,
         coupling_cost: CouplingCost | None = None,
+        fill_factor: torch.Tensor | float = 1.0,
+        network: SupplyNetwork | None = None,
+        population_weight: torch.Tensor | float = 1.0,
+        rationing: bool = True,
         validate: bool = False,
     ) -> None:
         """Register the data of the problem and check it."""
@@ -141,18 +167,49 @@ class ErgodicProblem(_NodeProblem):
             demand=demand,
             volatility=volatility,
             coupling_cost=coupling_cost,
+            fill_factor=fill_factor,
+            network=network,
+            population_weight=population_weight,
+            rationing=rationing,
             dtype=coefficient_dtypes(hamiltonian)[1],
             device=coefficient_device(hamiltonian),
         )
         self._check(validate)
 
+    def _independent_nodes(self) -> "ErgodicProblem":
+        """Return the problem of the same nodes without the network.
+
+        It shares every module and tensor of this problem. A scalar demand
+        is broadcast to the `V` nodes, a view, so that the problem keeps `V`
+        nodes. A solver of the network solves each of its levels with it
+        under `torch.func.functional_call`, with the tensors of
+        `_node_tensors` and the demand and fill factor of the level.
+        """
+        demand = self.demand
+        if demand.dim() == 0:
+            demand = demand.expand(self.num_nodes)
+        return ErgodicProblem(
+            hamiltonian=self.hamiltonian,
+            grid=self.grid,
+            demand=demand,
+            volatility=self.volatility,
+            coupling_cost=self.coupling_cost,
+            fill_factor=self.fill_factor,
+            population_weight=self.population_weight,
+        )
+
     def _check_values(self, tensors: Mapping[str, torch.Tensor]) -> None:
-        """Check that the demand is nonnegative and the volatility positive.
+        """Check the values, with a positive volatility.
 
         Raises:
             ValueError: If a value is out of range or not finite.
         """
-        check_values(tensors, positive=("volatility",), nonnegative=("demand",))
+        check_values(
+            tensors,
+            positive=("volatility", "population_weight"),
+            nonnegative=("demand",),
+            unit_interval=("fill_factor",),
+        )
 
 
 @dataclass(frozen=True)
@@ -162,13 +219,13 @@ class ErgodicResult:
     Index $i$ along the last dimension is the grid point $x_i$.
 
     Attributes:
-        value: Relative value function $u$, shape `(*batch, 1, Nx)`, with
-            $h \sum_i u_i = 0$.
+        value: Relative value function $u$, shape `(*batch, V, Nx)`, with
+            $h \sum_i u_i = 0$ at every node.
         density: Stationary density $m$ of the inventory, of the same shape,
-            of mass $h \sum_i m_i = 1$.
+            of mass $h \sum_i m_i = 1$ at every node.
         order_rate: Optimal order rate $q^*$ of a firm, of the same shape.
         ergodic_constant: Long-run average cost $\lambda$ of a firm, shape
-            `(*batch, 1)`.
+            `(*batch, V)`.
         status: Convergence of the solve, one entry per scenario of the
             batch shape.
     """

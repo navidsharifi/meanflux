@@ -88,18 +88,19 @@ function, the density and the order rate at every time point.
 
 ## Ergodic problem
 
-`ErgodicProblem` holds the same data of a node without a horizon, an
+`ErgodicProblem` holds the same data of the $V$ nodes without a horizon, an
 initial density or a terminal cost, and describes the stationary regime of
-the firms. A solver returns an `ErgodicResult`, the relative value
+the firms. Nothing depends on time there, so the demand and the fill factor
+are coefficients per node. A solver returns an `ErgodicResult`, the relative value
 function, the stationary density, the order rate and the ergodic constant,
 the long-run average cost of a firm. Both problems share their checks and
 their batch rules.
 
 | Tensor | Shape |
 | --- | --- |
-| Coefficient per node (demand, volatility, costs) | `(*batch, 1)` or a scalar |
-| Value, stationary density and order rate of the result | `(*batch, 1, Nx)` |
-| Ergodic constant of the result | `(*batch, 1)` |
+| Coefficient per node (demand, fill factor, volatility, costs) | `(*batch, V)` or a scalar |
+| Value, stationary density and order rate of the result | `(*batch, V, Nx)` |
+| Ergodic constant of the result | `(*batch, V)` |
 
 [`ErgodicSolver`](solvers.md#ergodic-solver) solves the problem, and its
 figure compares the result with long finite-horizon solves.

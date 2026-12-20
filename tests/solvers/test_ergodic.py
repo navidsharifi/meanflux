@@ -7,7 +7,10 @@ relative value of mean zero. On the mean-target linear-quadratic game the
 solution converges at first order to the closed form of `tests/oracles.py`,
 whose stationary density is that of an Ornstein-Uhlenbeck process. The
 solution is also the long-time limit of the finite-horizon game that
-`meanflux.FixedPointSolver` solves on the same grid.
+`meanflux.FixedPointSolver` solves on the same grid. Several nodes are
+independent games, checked against their separate solves, and the stockout
+probability of the order-rate game is checked against the critical ratio of
+the newsvendor model.
 """
 
 import itertools
@@ -31,8 +34,14 @@ from meanflux import (
     LocalCouplingCost,
     MeanTargetCouplingCost,
     OrderRateHamiltonian,
+    SupplyNetwork,
 )
-from meanflux.numerics import midpoint, one_sided_differences, upwind_generator
+from meanflux.numerics import (
+    lower_partial_moment,
+    midpoint,
+    one_sided_differences,
+    upwind_generator,
+)
 from tests.fixture_types import HostSyncCounter, OperationCounter
 from tests.instances import (
     CONGESTION,
@@ -43,7 +52,10 @@ from tests.instances import (
     UPPER_END,
     Instance,
 )
-from tests.oracles import ergodic_linear_quadratic_equilibrium
+from tests.oracles import (
+    ergodic_linear_quadratic_equilibrium,
+    newsvendor_stockout_probability,
+)
 from tests.strategies import EXAMPLES, instances
 from tests.tolerances import rounding_tolerance
 from tools.cuda_graphs import GraphSpy, as_if_captured
@@ -151,7 +163,7 @@ def equations(
     diffusion = (0.5 * problem.volatility**2).unsqueeze(-1)
     forward, backward = one_sided_differences(value, spacing=spacing)
     numerical, upward, downward = problem.hamiltonian.numerical_hamiltonian_and_drifts(
-        forward, backward, problem.demand
+        forward, backward, problem.demand, problem.fill_factor
     )
     cost = problem.hamiltonian.running_cost(grid)
     if problem.coupling_cost is not None:
@@ -594,6 +606,330 @@ def test_the_middle_of_a_long_horizon_approaches_the_ergodic_solution(
     assert longest["slope"] < 1e-4
 
 
+# Several nodes and the fill factor.
+
+RESULT_FIELDS = ("value", "density", "order_rate", "ergodic_constant")
+
+
+def nodes_problem(**changes: Any) -> ErgodicProblem:
+    """Return three order-rate games as the nodes of one problem.
+
+    The nodes differ in every coefficient, and the last one is rationed.
+    """
+    arguments: dict[str, Any] = {
+        "hamiltonian": OrderRateHamiltonian(
+            torch.tensor([1.0, 0.5, 2.0], dtype=torch.float64),
+            torch.tensor([0.5, 0.2, 0.3], dtype=torch.float64),
+            torch.tensor([4.0, 2.0, 3.0], dtype=torch.float64),
+        ),
+        "grid": CONGESTION.grid,
+        "demand": torch.tensor([0.8, 0.3, 0.5], dtype=torch.float64),
+        "volatility": torch.tensor([0.5, 0.7, 0.6], dtype=torch.float64),
+        "coupling_cost": LocalCouplingCost(
+            torch.tensor([2.0, 0.0, 1.0], dtype=torch.float64)
+        ),
+        "fill_factor": torch.tensor([1.0, 1.0, 0.6], dtype=torch.float64),
+    }
+    arguments.update(changes)
+    return ErgodicProblem(**arguments)
+
+
+def node_problem(problem: ErgodicProblem, node: int) -> ErgodicProblem:
+    """Return node `node` of `problem` as a problem of its own."""
+    tensors = problem._node_tensors(torch.tensor([node]))
+    costs = (
+        tensors[f"hamiltonian.{name}"]
+        for name in ("ordering_cost", "holding_cost", "backlog_cost")
+    )
+    return ErgodicProblem(
+        hamiltonian=OrderRateHamiltonian(*costs),
+        grid=problem.grid,
+        demand=tensors["demand"],
+        volatility=tensors["volatility"],
+        coupling_cost=LocalCouplingCost(tensors["coupling_cost.congestion_cost"]),
+        fill_factor=tensors["fill_factor"],
+    )
+
+
+def test_nodes_solved_together_equal_their_separate_solves() -> None:
+    problem = nodes_problem()
+    solver = ErgodicSolver(tol=1e-11)
+
+    together = solver.solve(problem)
+
+    assert bool(together.status.converged)
+    assert together.status.converged.shape == ()
+    assert together.value.shape == (3, CONGESTION.size)
+    assert together.ergodic_constant.shape == (3,)
+    counts = []
+    for node in range(3):
+        alone = solver.solve(node_problem(problem, node))
+        counts.append(int(alone.status.num_iterations))
+        for name in RESULT_FIELDS:
+            torch.testing.assert_close(
+                getattr(together, name)[node : node + 1],
+                getattr(alone, name),
+                rtol=0.0,
+                atol=rounding_tolerance(torch.float64),
+                msg=f"{name} of node {node}",
+            )
+    # The nodes take different numbers of iterations, each with its own
+    # step lengths and its own flag, and the scenario reports the largest.
+    assert len(set(counts)) > 1
+    assert int(together.status.num_iterations) == max(counts)
+
+
+def test_each_node_is_solved_by_its_own_stage() -> None:
+    # The nodes of `test_each_scenario_of_a_batch_is_solved_by_its_own_stage`:
+    # Newton's method solves the monotone coupling and hands the two herding
+    # ones to policy iteration.
+    weights = torch.tensor([-1.0, 0.5, 1.0], dtype=torch.float64)
+    solver = ErgodicSolver(max_iter=30, tol=1e-11)
+
+    together = solver.solve(herding_problem(weights))
+
+    assert bool(together.status.converged)
+    assert int(together.status.num_iterations) > solver.max_iter
+    for node, weight in enumerate(weights):
+        alone = solver.solve(herding_problem(weight.reshape(1)))
+        for name in RESULT_FIELDS:
+            torch.testing.assert_close(
+                getattr(together, name)[node : node + 1],
+                getattr(alone, name),
+                rtol=0.0,
+                atol=rounding_tolerance(torch.float64),
+                msg=f"{name} of node {node}",
+            )
+
+
+def test_a_scenario_with_an_unsolved_node_is_reported_unconverged() -> None:
+    # The herding node is solved by no stage within this budget.
+    weights = torch.tensor([-1.0, 1.0], dtype=torch.float64)
+    solver = ErgodicSolver(max_iter=POLICY_ITERATIONS - 2, tol=1e-9)
+
+    together = solver.solve(herding_problem(weights))
+    solved, unsolved = (
+        solver.solve(herding_problem(weight.reshape(1))) for weight in weights
+    )
+
+    assert bool(solved.status.converged)
+    assert not bool(unsolved.status.converged)
+    assert not bool(together.status.converged)
+    assert int(together.status.num_iterations) == 2 * solver.max_iter
+    torch.testing.assert_close(
+        together.status.residual, unsolved.status.residual, rtol=1e-12, atol=0.0
+    )
+
+
+def test_nodes_batch_like_scenarios() -> None:
+    # Two scenarios of three nodes equal the two solves of three nodes.
+    scales = torch.tensor([[1.0], [0.5]], dtype=torch.float64)
+    demand = torch.tensor([0.8, 0.3, 0.5], dtype=torch.float64)
+    solver = ErgodicSolver(tol=1e-11)
+
+    batched = solver.solve(nodes_problem(demand=scales * demand))
+
+    assert batched.value.shape == (2, 3, CONGESTION.size)
+    assert batched.status.converged.shape == (2,)
+    for index, scale in enumerate(scales):
+        alone = solver.solve(nodes_problem(demand=scale * demand))
+        for name in RESULT_FIELDS:
+            torch.testing.assert_close(
+                getattr(batched, name)[index],
+                getattr(alone, name),
+                rtol=0.0,
+                atol=rounding_tolerance(torch.float64),
+                msg=name,
+            )
+        assert int(batched.status.num_iterations[index]) == int(
+            alone.status.num_iterations
+        )
+
+
+def test_solution_with_a_fill_factor_solves_the_discrete_system() -> None:
+    problem = nodes_problem(
+        fill_factor=torch.tensor([1.0, 0.7, 0.3], dtype=torch.float64)
+    )
+
+    result = ErgodicSolver(tol=1e-11).solve(problem)
+
+    assert bool(result.status.converged)
+    hjb, fokker_planck = equations(problem, result)
+    assert float(hjb.abs().max()) <= SOLVED
+    assert float(fokker_planck.abs().max()) <= SOLVED
+    assert_stationary_density(problem, result, torch.float64)
+
+
+def test_a_fill_factor_acts_as_a_higher_ordering_cost() -> None:
+    # The Hamiltonian reads the fill factor through phi^2 / c only, so the
+    # fill factor phi with the ordering cost c is the game without rationing
+    # at the ordering cost c / phi^2, whose firms order phi times as much.
+    fill, ordering_cost = 0.6, 1.5
+    costs = replace(CONGESTION, costs=(ordering_cost, *CONGESTION.costs[1:]))
+    rationed = costs.ergodic_problem()
+    rationed = ErgodicProblem(
+        hamiltonian=rationed.hamiltonian,
+        grid=rationed.grid,
+        demand=rationed.demand,
+        volatility=rationed.volatility,
+        coupling_cost=rationed.coupling_cost,
+        fill_factor=fill,
+    )
+    costly = replace(
+        CONGESTION, costs=(ordering_cost / fill**2, *CONGESTION.costs[1:])
+    ).ergodic_problem()
+    solver = ErgodicSolver(tol=1e-12)
+
+    found, expected = solver.solve(rationed), solver.solve(costly)
+
+    assert bool(found.status.converged)
+    assert bool(expected.status.converged)
+    for name in ("value", "density", "ergodic_constant"):
+        torch.testing.assert_close(
+            getattr(found, name), getattr(expected, name), rtol=0.0, atol=1e-9, msg=name
+        )
+    torch.testing.assert_close(
+        fill * found.order_rate, expected.order_rate, rtol=0.0, atol=1e-9
+    )
+
+
+def test_without_any_fill_the_inventory_drifts_down_at_the_demand() -> None:
+    # No order is filled, so the drift is the demand alone. The stationary
+    # density of that birth-death chain is geometric, with the ratio of the
+    # rate up, nu / h^2, to the rate down, nu / h^2 + D / h.
+    game = replace(CONGESTION, coupling=None)
+    problem = game.ergodic_problem()
+    problem = ErgodicProblem(
+        hamiltonian=problem.hamiltonian,
+        grid=problem.grid,
+        demand=problem.demand,
+        volatility=problem.volatility,
+        fill_factor=0.0,
+    )
+    spacing = game.grid.spacing
+    diffusion = 0.5 * game.volatility**2
+    ratio = 1.0 / (1.0 + game.demand * spacing / diffusion)
+
+    result = ErgodicSolver(tol=1e-11).solve(problem)
+
+    assert bool(result.status.converged)
+    assert float(result.order_rate.abs().max()) == 0.0
+    torch.testing.assert_close(
+        result.density[..., 1:],
+        ratio * result.density[..., :-1],
+        rtol=1e-10,
+        atol=0.0,
+    )
+    hjb, fokker_planck = equations(problem, result)
+    assert float(hjb.abs().max()) <= SOLVED
+    assert float(fokker_planck.abs().max()) <= SOLVED
+
+
+def stockout_errors(size: int) -> torch.Tensor:
+    """Return the distance of the stockouts of four nodes from the critical ratio.
+
+    The nodes share the holding cost 0.2 and the backlog cost 2 and differ
+    in the demand, the fill factor, the volatility and the ordering cost.
+    """
+    grid = Grid(lower=-8.0, upper=10.0, size=size)
+    problem = ErgodicProblem(
+        hamiltonian=OrderRateHamiltonian(
+            torch.tensor([1.0, 1.0, 0.5, 2.0], dtype=torch.float64),
+            0.2,
+            2.0,
+            dtype=torch.float64,
+        ),
+        grid=grid,
+        demand=torch.tensor([0.3, 1.0, 0.6, 0.5], dtype=torch.float64),
+        volatility=torch.tensor([0.5, 0.8, 0.6, 0.7], dtype=torch.float64),
+        fill_factor=torch.tensor([1.0, 0.5, 0.8, 0.9], dtype=torch.float64),
+    )
+    result = ErgodicSolver(tol=1e-11).solve(problem)
+    assert bool(result.status.converged)
+    stockout = lower_partial_moment(result.density, 0.0, grid=grid)
+    return (stockout - newsvendor_stockout_probability(0.2, 2.0)).abs()
+
+
+def test_the_stockout_probability_approaches_the_newsvendor_ratio() -> None:
+    # The identity of `newsvendor_stockout_probability` holds for every
+    # demand, fill factor, volatility and ordering cost. The scheme leaves
+    # an error that more than halves when the grid spacing does (measured:
+    # 3.5e-3 and 1.2e-3 at most).
+    coarse, fine = stockout_errors(73), stockout_errors(145)
+
+    assert float(coarse.max()) < 5e-3
+    assert float(fine.max()) < 2e-3
+    assert bool((fine < 0.5 * coarse).all())
+
+
+def test_a_problem_with_a_network_is_rejected() -> None:
+    problem = nodes_problem(network=SupplyNetwork.serial(3))
+
+    with pytest.raises(ValueError, match=r"GaussSeidelSolver\(ErgodicSolver\(\)\)"):
+        ErgodicSolver().solve(problem)
+
+
+def test_vmap_over_the_fill_factor_of_nodes_equals_the_batched_solve() -> None:
+    fills = torch.tensor([[1.0, 0.9, 0.6], [0.5, 1.0, 0.8]], dtype=torch.float64)
+    solver = ErgodicSolver(max_iter=30, tol=1e-11)
+
+    def solve(fill: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        result = solver.solve(nodes_problem(fill_factor=fill))
+        return result.density, result.ergodic_constant
+
+    density, constant = torch.func.vmap(solve)(fills)
+    batched = solver.solve(nodes_problem(fill_factor=fills))
+
+    tolerance = rounding_tolerance(torch.float64)
+    torch.testing.assert_close(density, batched.density, rtol=0.0, atol=tolerance)
+    torch.testing.assert_close(
+        constant, batched.ergodic_constant, rtol=0.0, atol=tolerance
+    )
+
+
+def test_nodes_preserve_device_and_dtype(
+    device: torch.device, dtype: torch.dtype
+) -> None:
+    problem = nodes_problem().to(device=device, dtype=dtype)
+    tol = 1e-10 if dtype == torch.float64 else 1e-3
+
+    result = ErgodicSolver(tol=tol).solve(problem)
+
+    assert bool(result.status.converged)
+    for tensor in (result.value, result.density, result.order_rate):
+        assert tensor.shape == (3, CONGESTION.size)
+        assert tensor.device.type == device.type
+        assert tensor.dtype == dtype
+    assert result.ergodic_constant.shape == (3,)
+    assert result.status.converged.shape == ()
+    reference = ErgodicSolver(tol=1e-11).solve(nodes_problem())
+    # Float32 is checked against float64 with an upper bound only.
+    error = (result.ergodic_constant.double().cpu() - reference.ergodic_constant).abs()
+    assert float(error.max()) <= (1e-9 if dtype == torch.float64 else 1e-3)
+
+
+def test_host_syncs_do_not_grow_with_the_nodes(
+    host_sync_counter: HostSyncCounter,
+) -> None:
+    problem = nodes_problem()
+    solver = ErgodicSolver(tol=1e-11)
+
+    with host_sync_counter() as together:
+        solver.solve(problem)
+    with host_sync_counter() as never:
+        ErgodicSolver(**UNROLLED).solve(problem)
+    alone = []
+    for node in range(3):
+        with host_sync_counter() as syncs:
+            solver.solve(node_problem(problem, node))
+        alone.append(len(syncs))
+
+    # One read per checkpoint for all the nodes, so as many as the slowest
+    # node needs in each stage, and fewer than the separate solves together.
+    assert max(alone) <= len(together) < sum(alone)
+    assert never == []
+
+
 # Batches, options, devices and dtypes.
 
 
@@ -731,11 +1067,11 @@ def test_gradients_of_an_unrolled_solve_are_correct(kind: str) -> None:
     first = {"linear_quadratic": [1.0, 1.0, 2.0], "order_rate": [1.0, 0.5, 2.0]}
     inputs = tuple(
         torch.tensor([value], dtype=torch.float64).requires_grad_()
-        for value in (*first[kind], 0.5, 0.6, 2.0, 0.5)
+        for value in (*first[kind], 0.5, 0.6, 0.8, 2.0, 0.5)
     )
 
     def solve(*tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        *costs, demand, volatility, deviation_cost, mean_weight = tensors
+        *costs, demand, volatility, fill, deviation_cost, mean_weight = tensors
         hamiltonian = (
             LinearQuadraticHamiltonian(*costs)
             if kind == "linear_quadratic"
@@ -747,12 +1083,13 @@ def test_gradients_of_an_unrolled_solve_are_correct(kind: str) -> None:
             demand=demand,
             volatility=volatility,
             coupling_cost=MeanTargetCouplingCost(deviation_cost, mean_weight),
+            fill_factor=fill,
         )
         result = ErgodicSolver(**UNROLLED).solve(problem)
-        return result.value, result.density, result.ergodic_constant
+        return result.value, result.density, result.order_rate, result.ergodic_constant
 
     # Every tensor input of the problem: the costs of the Hamiltonian, the
-    # demand, the volatility and the coupling.
+    # demand, the volatility, the fill factor and the coupling.
     assert gradcheck(solve, inputs)
     assert gradgradcheck(solve, inputs)
 
@@ -896,8 +1233,6 @@ def test_operation_count_per_iteration_is_fixed(
 
 
 # Graph capture inside the solver (`cuda_graph=True`).
-
-RESULT_FIELDS = ("value", "density", "order_rate", "ergodic_constant")
 
 
 def assert_equal_results(found: ErgodicResult, expected: ErgodicResult) -> None:

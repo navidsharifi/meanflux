@@ -3,13 +3,14 @@
 `_NodeProblem` is the private base of `meanflux.core.FiniteHorizonProblem`
 and `meanflux.core.ErgodicProblem`, in the way `torch.nn.modules.loss._Loss`
 serves the losses of PyTorch. It registers the Hamiltonian, the coupling
-cost, the grid, the demand and the volatility, checks the dtype, the
-device, the node dimension and the batch shape of every tensor, and
-flattens the batch for solves in chunks. A subclass sets its number of
-nodes through `num_nodes`, adds its own functions on the grid through
-`_on_grid`, its paths in time through `_paths` and its own value checks
-through `_check_values`. `_node_tensors` selects nodes, as
-`_scenario_tensors` selects scenarios, for solves of part of a network.
+cost, the grid, the demand, the volatility, the fill factor, the network
+and the population weight, checks the dtype, the device, the node
+dimension and the batch shape of every tensor, and flattens the batch for
+solves in chunks. A subclass states its number of nodes without a network
+through `_num_independent_nodes`, adds its own functions on the grid
+through `_on_grid`, names its paths in time through `_paths` and adds its
+own value checks through `_check_values`. `_node_tensors` selects nodes,
+as `_scenario_tensors` selects scenarios, for solves of part of a network.
 
 Three kinds of tensors carry the node dimension $V$. A coefficient per node
 has shape `(*batch, V)`, a path in time `(*batch, V, T)` with `T` one of
@@ -33,19 +34,20 @@ from meanflux.core.grid import Grid
 from meanflux.core.hamiltonian_base import Hamiltonian
 from meanflux.core.network import SupplyNetwork
 
-_NUM_NODES = 1
-
 
 class _NodeProblem(nn.Module):
-    """Hamiltonian, coupling cost, grid, demand and volatility of the nodes.
+    """Hamiltonian, costs, grid, coefficients and network of the nodes.
 
-    The base holds one node. A subclass registers its own tensors after
-    `__init__` and then calls `_check`.
+    A subclass registers its own tensors after `__init__` and then calls
+    `_check`.
     """
 
     demand: torch.Tensor
     volatility: torch.Tensor
+    fill_factor: torch.Tensor
+    population_weight: torch.Tensor
     coupling_cost: CouplingCost | None
+    network: SupplyNetwork | None
 
     def __init__(
         self,
@@ -55,16 +57,21 @@ class _NodeProblem(nn.Module):
         demand: torch.Tensor | float,
         volatility: torch.Tensor | float,
         coupling_cost: CouplingCost | None,
+        fill_factor: torch.Tensor | float,
+        network: SupplyNetwork | None,
+        population_weight: torch.Tensor | float,
+        rationing: bool,
         dtype: torch.dtype,
         device: torch.device,
     ) -> None:
-        """Register the data of the node, Python numbers in `dtype` on `device`.
+        """Register the data of the nodes, Python numbers in `dtype` on `device`.
 
         Raises:
-            TypeError: If the Hamiltonian, the grid or the coupling cost has
-                the wrong type, or the demand or the volatility is neither a
-                tensor nor a real number.
-            ValueError: If a Python number is not finite.
+            TypeError: If the Hamiltonian, the grid, the coupling cost or
+                the network has the wrong type, `rationing` is not a bool,
+                or a coefficient is neither a tensor nor a real number.
+            ValueError: If the network is on another device than `device`,
+                or a Python number is not finite.
         """
         super().__init__()
         for name, value, kind in (
@@ -81,16 +88,38 @@ class _NodeProblem(nn.Module):
                 "Expected coupling_cost to be a CouplingCost or None, "
                 f"got {type(coupling_cost).__name__}."
             )
+        if network is not None and not isinstance(network, SupplyNetwork):
+            raise TypeError(
+                "Expected network to be a SupplyNetwork or None, "
+                f"got {type(network).__name__}."
+            )
+        if not isinstance(rationing, bool):
+            raise TypeError(
+                f"Expected rationing to be a bool, got {type(rationing).__name__}."
+            )
+        if network is not None and network.edge_index.device != device:
+            raise ValueError(
+                f"Expected the network on {device}, got {network.edge_index.device}."
+            )
         self.hamiltonian = hamiltonian
         self.coupling_cost = coupling_cost
+        self.network = network
         self.grid = grid
-        for name, coefficient in (("demand", demand), ("volatility", volatility)):
+        self.rationing = rationing
+        for name, coefficient in (
+            ("demand", demand),
+            ("volatility", volatility),
+            ("fill_factor", fill_factor),
+            ("population_weight", population_weight),
+        ):
             register_coefficient(self, name, coefficient, device=device, dtype=dtype)
 
     @property
     def num_nodes(self) -> int:
-        """Number of nodes `V`, one unless a subclass says otherwise."""
-        return _NUM_NODES
+        """Number of nodes `V`, of the network or of the tensors without one."""
+        if self.network is not None:
+            return self.network.num_nodes
+        return self._num_independent_nodes()
 
     @property
     def batch_shape(self) -> torch.Size:
@@ -162,15 +191,34 @@ class _NodeProblem(nn.Module):
         return selected
 
     def extra_repr(self) -> str:
-        """Show the grid, which is a plain attribute."""
-        return f"grid={self.grid!r}"
+        """Show the grid, and with a network whether it rations."""
+        if self.network is None:
+            return f"grid={self.grid!r}"
+        return f"grid={self.grid!r}, rationing={self.rationing}"
+
+    def _num_independent_nodes(self) -> int:
+        """Return the number of nodes of a problem without a network.
+
+        The common size of the node dimension of the coefficients per node,
+        and one when all of them are scalars.
+        """
+        sizes = [
+            tensor.shape[-1] for tensor in self._per_node().values() if tensor.dim() > 0
+        ]
+        return max(sizes, default=1)
 
     def _per_node(self) -> dict[str, torch.Tensor]:
         """Return the coefficients per node, those of the submodules included.
 
-        The network holds integer indices, not coefficients, and is left out.
+        The paths in time are left out, and so is the network, which holds
+        integer indices and no coefficient.
         """
-        tensors = {"demand": self.demand, "volatility": self.volatility}
+        paths = self._paths()
+        tensors = {
+            name: getattr(self, name)
+            for name in ("demand", "volatility", "fill_factor", "population_weight")
+            if name not in paths
+        }
         for prefix, module in self.named_children():
             if isinstance(module, SupplyNetwork):
                 continue
@@ -246,7 +294,13 @@ class _NodeProblem(nn.Module):
         """Check the values of the tensors, which reads them on the host.
 
         Raises:
-            ValueError: If the demand is negative or the volatility out of
-                its range, or a value is not finite.
+            ValueError: If the demand or the volatility is negative, the
+                population weight is not positive, the fill factor is not in
+                $[0, 1]$, or a value is not finite.
         """
-        check_values(tensors, nonnegative=("demand", "volatility"))
+        check_values(
+            tensors,
+            positive=("population_weight",),
+            nonnegative=("demand", "volatility"),
+            unit_interval=("fill_factor",),
+        )

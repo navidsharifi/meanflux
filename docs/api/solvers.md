@@ -178,7 +178,13 @@ no merit function and passes such a point at a linear rate. On a strongly
 monotone coupling it can diverge, so Newton's method runs first and keeps
 every scenario it solves. The status counts the iterations of both stages.
 
-| Cost per iteration and scenario | Size |
+The nodes of a problem are independent games, like its scenarios. Each node
+of each scenario has its own step length, convergence flag and stage, so
+$V$ nodes solved together return what each returns alone, and the status
+of a scenario reports the largest residual and iteration count of its
+nodes.
+
+| Cost per iteration, node and scenario | Size |
 | --- | --- |
 | Bordered tridiagonal solve (start, policy iteration) | $O(N_x)$ operations, no matrix |
 | Jacobian (Newton) | $(N_x + 1)^2$ entries, at most 16 such matrices at the peak |

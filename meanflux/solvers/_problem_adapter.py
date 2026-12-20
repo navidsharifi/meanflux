@@ -8,22 +8,22 @@ with the nodes of one level of a network.
 """
 
 from collections.abc import Callable
+from typing import Generic, TypeVar
 
 from torch import nn
 
-from meanflux.core.finite_horizon import FiniteHorizonProblem, FiniteHorizonResult
+_ProblemT = TypeVar("_ProblemT", bound=nn.Module)
+_ResultT = TypeVar("_ResultT")
 
 
-class _ProblemAdapter(nn.Module):
+class _ProblemAdapter(nn.Module, Generic[_ProblemT]):
     """Module that applies a function to the problem it holds."""
 
-    def __init__(self, problem: FiniteHorizonProblem) -> None:
+    def __init__(self, problem: _ProblemT) -> None:
         """Hold `problem` as a submodule."""
         super().__init__()
         self.problem = problem
 
-    def forward(
-        self, function: Callable[[FiniteHorizonProblem], FiniteHorizonResult]
-    ) -> FiniteHorizonResult:
+    def forward(self, function: Callable[[_ProblemT], _ResultT]) -> _ResultT:
         """Return `function(problem)`."""
         return function(self.problem)

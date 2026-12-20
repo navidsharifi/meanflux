@@ -16,7 +16,8 @@ $$
 
 with the upwind generator $A_u$ of the optimal drifts at $u$, so that the
 Fokker-Planck (FP) equation is the adjoint of the linearised HJB equation,
-as in the finite-horizon scheme.
+as in the finite-horizon scheme. The numerical Hamiltonian $g$ reads the
+demand and the fill factor of the node.
 
 $A_u$ is tridiagonal, the generator of a birth-death chain on the grid,
 with the rate $a_i$ from point $i$ up to $i + 1$ and $b_i$ down to $i - 1$.
@@ -56,8 +57,15 @@ on $(u, \lambda)$, which is Howard's policy iteration (Bokanowski, Maroso
 and Zidani, 2009), and starts the coupled iteration from its solution. A
 game without a coupling cost is then already solved. The solver stops on
 the largest absolute value of the equations of each stage and freezes
-converged scenarios with `meanflux.core.ConvergenceStatus`, so a batched
+converged games with `meanflux.core.ConvergenceStatus`, so a batched
 solve returns what each scenario returns alone.
+
+The nodes of a problem are independent games, like its scenarios. Each
+node of each scenario has its own step length, convergence flag and stage,
+so `V` nodes solved together return what each returns alone, and the
+status of a scenario reports the largest residual and iteration count of
+its nodes. The couplings between the nodes of a network are not computed
+here.
 
 For a given density $m$ the Jacobian of the HJB equations and the
 normalisation needs no differentiation. It is the bordered matrix
@@ -82,13 +90,13 @@ the stationary density of the policy. The HJB stage of the start and the
 policy iteration below take their steps this way, at a cost linear in
 $N_x$ and without a matrix.
 
-The Jacobian of the coupled equations has $(N_x + 1)^2$ entries per
-scenario, since the coupling cost of a point depends on the value at every
-point through $m(u)$. Building it holds about 15 such matrices at its
-peak, which for 201 grid points is about 5 MB per scenario in float64. The
-dense solve costs $O(N_x^3)$ operations per scenario and iteration, which
-suits grids of a few hundred points. Gradients flow through every step of
-the unrolled iteration.
+The Jacobian of the coupled equations has $(N_x + 1)^2$ entries per node
+and scenario, since the coupling cost of a point depends on the value at
+every point through $m(u)$. Building it holds about 15 such matrices at
+its peak, which for 201 grid points is about 5 MB per node and scenario in
+float64. The dense solve costs $O(N_x^3)$ operations for each of them per
+iteration, which suits grids of a few hundred points. Gradients flow
+through every step of the unrolled iteration.
 
 On a GPU a solve on a few hundred points is bound by kernel launches.
 Between two host reads of the flags an iteration of any stage has no Python
@@ -181,8 +189,8 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
     policy iteration for the scenarios that Newton's method leaves
     unsolved. The solver holds Python options only. One iteration of
     Newton's method on the coupled equations builds and factorises a dense
-    Jacobian per scenario, and the other two stages solve a bordered
-    tridiagonal system. By default the solver reads the convergence flags
+    Jacobian per node and scenario, and the other two stages solve a
+    bordered tridiagonal system. By default the solver reads the convergence flags
     on the host after every iteration, one synchronisation each.
 
     The policy iteration is skipped when a host read has shown that
@@ -190,11 +198,12 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
     `torch.func.vmap` or with `check_interval` above `max_iter`, it runs
     its `max_iter` iterations on frozen scenarios, which changes no result.
 
-    A scenario that no stage has solved after `max_iter` iterations each is
+    A game that no stage has solved after `max_iter` iterations each is
     returned from Newton's method as it is, with `status.converged` false.
     The status counts the iterations of Newton's method on the coupled
-    equations, plus those of the policy iteration for a scenario that
-    reached it.
+    equations, plus those of the policy iteration for a game that reached
+    it. With several nodes, a scenario has converged when all its nodes
+    have, and its count and its residual are the largest of its nodes.
 
     Args:
         max_iter: Maximum number of iterations of each stage, at least 1.
@@ -275,17 +284,24 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
 
         Returns:
             The value function, the stationary density and the order rate,
-            shape `(*batch, 1, Nx)`, the ergodic constant, shape
-            `(*batch, 1)`, all in the dtype of the problem, and the
+            shape `(*batch, V, Nx)`, the ergodic constant, shape
+            `(*batch, V)`, all in the dtype of the problem, and the
             convergence status per scenario.
 
         Raises:
             TypeError: If `problem` is not an `ErgodicProblem`.
+            ValueError: If `problem` has a network, whose couplings between
+                the nodes this solver does not compute.
         """
         if not isinstance(problem, ErgodicProblem):
             raise TypeError(
                 "Expected problem to be an ErgodicProblem, "
                 f"got {type(problem).__name__}."
+            )
+        if problem.network is not None:
+            raise ValueError(
+                "ErgodicSolver solves independent nodes, and the problem has "
+                "a network. Solve it with GaussSeidelSolver(ErgodicSolver())."
             )
         system = _System.of(problem)
         uniform = system.uniform_density()
@@ -307,7 +323,11 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
             density=system.stationary_density(value).to(dtype),
             order_rate=system.order_rate(value).to(dtype),
             ergodic_constant=unknowns[..., size].to(dtype),
-            status=status,
+            status=ConvergenceStatus(
+                converged=status.converged.all(dim=-1),
+                num_iterations=status.num_iterations.amax(dim=-1),
+                residual=status.residual.amax(dim=-1),
+            ),
         )
 
     def _newton(
@@ -325,15 +345,15 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
         unknowns: torch.Tensor,
         status: ConvergenceStatus,
     ) -> tuple[torch.Tensor, ConvergenceStatus]:
-        """Solve again, from `start`, the scenarios Newton's method left unsolved.
+        """Solve again, from `start`, the games Newton's method left unsolved.
 
-        A scenario that `status` reports as converged enters at its solution
+        A game that `status` reports as converged enters at its solution
         and stays frozen there. The others enter at `start`, and take the
         policy iterate only if it converges.
 
         Args:
             system: The discrete system.
-            start: Start of Newton's method, shape `(*batch, 1, Nx + 1)`.
+            start: Start of Newton's method, shape `(*batch, V, Nx + 1)`.
             unknowns: Last iterate of Newton's method, of the same shape.
             status: Status of Newton's method.
 
@@ -346,7 +366,7 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
         )
         solved = policy.converged
         return (
-            torch.where(solved[..., None, None], iterate, unknowns),
+            torch.where(solved[..., None], iterate, unknowns),
             ConvergenceStatus(
                 converged=solved,
                 num_iterations=status.num_iterations + policy.num_iterations,
@@ -364,8 +384,8 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
         every later full block is a replay of that graph.
 
         Returns:
-            The last iterate, its status, and whether a host read has shown
-            that every scenario converged.
+            The last iterate, its status per node and scenario, and whether
+            a host read has shown that every one of them converged.
         """
         status = ConvergenceStatus.start(_size(equations), tol=self.tol)
         advance = partial(_advance, step)
@@ -408,11 +428,12 @@ class _System:
     r"""Data of the discrete ergodic system, in the working dtype.
 
     The unknowns $(u, \lambda)$ are packed along the last dimension, $N_x + 1$
-    entries, with the node dimension of size one before them.
+    entries, with the node dimension before them.
     """
 
     problem: ErgodicProblem
     demand: torch.Tensor
+    fill_factor: torch.Tensor
     diffusion: torch.Tensor
     running_cost: torch.Tensor
 
@@ -424,20 +445,24 @@ class _System:
         return cls(
             problem=problem,
             demand=problem.demand.to(work),
+            fill_factor=problem.fill_factor.to(work),
             diffusion=(0.5 * volatility * volatility).unsqueeze(-1),
             running_cost=problem.hamiltonian.running_cost(problem.grid).to(work),
         )
 
     def zero_value(self) -> torch.Tensor:
         r"""Return $(u, \lambda) = (0, 0)$."""
-        grid = self.problem.grid
-        return self.demand.new_zeros((*self.problem.batch_shape, 1, grid.size + 1))
+        problem = self.problem
+        return self.demand.new_zeros(
+            (*problem.batch_shape, problem.num_nodes, problem.grid.size + 1)
+        )
 
     def uniform_density(self) -> torch.Tensor:
         """Return the uniform density of mass one."""
-        grid = self.problem.grid
+        problem, grid = self.problem, self.problem.grid
         return self.demand.new_full(
-            (*self.problem.batch_shape, 1, grid.size), 1.0 / (grid.size * grid.spacing)
+            (*problem.batch_shape, problem.num_nodes, grid.size),
+            1.0 / (grid.size * grid.spacing),
         )
 
     def hjb(self, unknowns: torch.Tensor, density: torch.Tensor) -> torch.Tensor:
@@ -454,7 +479,7 @@ class _System:
             value, spacing=self.problem.grid.spacing
         )
         upward, downward = self.problem.hamiltonian.upwind_drifts(
-            forward, backward, self.demand
+            forward, backward, self.demand, self.fill_factor
         )
         return self._detailed_balance(upward, downward)
 
@@ -464,7 +489,7 @@ class _System:
             value, spacing=self.problem.grid.spacing
         )
         rate: torch.Tensor = self.problem.hamiltonian.order_rate(
-            0.5 * (forward + backward)
+            0.5 * (forward + backward), self.fill_factor
         )
         return rate
 
@@ -478,7 +503,7 @@ class _System:
         reads, which enters through `equations` only.
 
         Args:
-            unknowns: $(u, \lambda)$, shape `(*batch, 1, Nx + 1)`.
+            unknowns: $(u, \lambda)$, shape `(*batch, V, Nx + 1)`.
             equations: The HJB equations and the normalisation at
                 `unknowns`, of the same shape.
 
@@ -490,7 +515,7 @@ class _System:
             unknowns[..., :-1], spacing=grid.spacing
         )
         upward, downward = self.problem.hamiltonian.upwind_drifts(
-            forward, backward, self.demand
+            forward, backward, self.demand, self.fill_factor
         )
         lower, diagonal, upper = upwind_generator(
             upward, downward, self.diffusion, spacing=grid.spacing
@@ -533,7 +558,7 @@ class _System:
         forward, backward = one_sided_differences(relative, spacing=spacing)
         numerical, upward, downward = (
             problem.hamiltonian.numerical_hamiltonian_and_drifts(
-                forward, backward, self.demand
+                forward, backward, self.demand, self.fill_factor
             )
         )
         cost = self.running_cost
@@ -583,8 +608,8 @@ def _log_density(lower: torch.Tensor, upper: torch.Tensor) -> torch.Tensor:
 
 
 def _size(equations: torch.Tensor) -> torch.Tensor:
-    """Return the largest absolute equation per scenario."""
-    return equations.abs().amax(dim=(-2, -1))
+    """Return the largest absolute equation per node and scenario."""
+    return equations.abs().amax(dim=-1)
 
 
 def _residual(unknowns: torch.Tensor, equations: torch.Tensor) -> torch.Tensor:
@@ -598,7 +623,7 @@ def _advance(
     equations: torch.Tensor,
     status: ConvergenceStatus,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Take one step of the scenarios that have not converged.
+    """Take one step of the games that have not converged.
 
     Returns:
         The next unknowns and their equations.
@@ -615,7 +640,10 @@ def _jacobian(residual: _Residual, unknowns: torch.Tensor) -> torch.Tensor:
 
     The columns are the Jacobian-vector products along the unit vectors,
     computed together under `torch.func.vmap`. The result has shape
-    `(*batch, 1, n, n)` for unknowns of shape `(*batch, 1, n)`.
+    `(*batch, V, n, n)` for unknowns of shape `(*batch, V, n)`. A product
+    along a unit vector moves that unknown of every node and scenario at
+    once, which gives the column of each of them because the equations of
+    a node read no unknown of another.
 
     A unit vector is broadcast to the shape of the unknowns as a view. Inside
     an outer `torch.func.vmap` it is added to zeros instead, so that it is
@@ -655,7 +683,7 @@ def _damped_step(
     """Return the Newton step shortened by the line search, and its equations.
 
     Every step length is tried at once, along a new leading dimension, and
-    the choice per scenario is gathered from it. The lengths are made on the
+    the choice per node and scenario is gathered from it. The lengths are made on the
     device, since copying them from the host would synchronise.
     """
     direction = direction_of(unknowns, equations)
@@ -663,15 +691,15 @@ def _damped_step(
     lengths = powers.neg().exp2().reshape(-1, *(1,) * unknowns.dim())
     candidates = unknowns + lengths * direction
     candidate_equations = residual(candidates)
-    merit = 0.5 * equations.square().sum(dim=(-2, -1))
-    merits = 0.5 * candidate_equations.square().sum(dim=(-2, -1))
+    merit = 0.5 * equations.square().sum(dim=-1)
+    merits = 0.5 * candidate_equations.square().sum(dim=-1)
     steps = lengths.reshape(-1, *(1,) * merit.dim())
     accepted = merits <= (1.0 - 2.0 * _ARMIJO * steps) * merit
     lowest = torch.nan_to_num(merits, nan=torch.inf).argmin(dim=0)
     chosen = torch.where(
         accepted.any(dim=0), accepted.to(torch.int8).argmax(dim=0), lowest
     )
-    index = chosen.reshape(1, *chosen.shape, 1, 1)
+    index = chosen.reshape(1, *chosen.shape, 1)
     return (
         candidates.gather(0, index.expand(1, *unknowns.shape)).squeeze(0),
         candidate_equations.gather(0, index.expand(1, *equations.shape)).squeeze(0),

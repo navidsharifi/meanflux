@@ -173,9 +173,6 @@ class FiniteHorizonProblem(_NodeProblem):
 
     initial_density: torch.Tensor
     terminal_cost: torch.Tensor
-    fill_factor: torch.Tensor
-    population_weight: torch.Tensor
-    network: SupplyNetwork | None
 
     def __init__(
         self,
@@ -209,26 +206,16 @@ class FiniteHorizonProblem(_NodeProblem):
                 "Expected terminal_cost to be a Tensor or None, "
                 f"got {type(terminal_cost).__name__}."
             )
-        if network is not None and not isinstance(network, SupplyNetwork):
-            raise TypeError(
-                "Expected network to be a SupplyNetwork or None, "
-                f"got {type(network).__name__}."
-            )
-        if not isinstance(rationing, bool):
-            raise TypeError(
-                f"Expected rationing to be a bool, got {type(rationing).__name__}."
-            )
-        if network is not None and network.edge_index.device != initial_density.device:
-            raise ValueError(
-                f"Expected the network on {initial_density.device}, "
-                f"got {network.edge_index.device}."
-            )
         super().__init__(
             hamiltonian=hamiltonian,
             grid=grid,
             demand=demand,
             volatility=volatility,
             coupling_cost=coupling_cost,
+            fill_factor=fill_factor,
+            network=network,
+            population_weight=population_weight,
+            rationing=rationing,
             dtype=initial_density.dtype,
             device=initial_density.device,
         )
@@ -237,13 +224,9 @@ class FiniteHorizonProblem(_NodeProblem):
                 grid.size, dtype=initial_density.dtype, device=initial_density.device
             )
         self.time_grid = time_grid
-        self.network = network
-        self.rationing = rationing
         for name, function in (
             ("initial_density", initial_density),
             ("terminal_cost", terminal_cost),
-            ("fill_factor", fill_factor),
-            ("population_weight", population_weight),
         ):
             register_coefficient(
                 self,
@@ -253,14 +236,6 @@ class FiniteHorizonProblem(_NodeProblem):
                 dtype=initial_density.dtype,
             )
         self._check(validate)
-
-    @property
-    def num_nodes(self) -> int:
-        """Number of nodes `V`, of the network or of the initial density."""
-        if self.network is not None:
-            return self.network.num_nodes
-        density = self.initial_density
-        return density.shape[-2] if density.dim() > 1 else 1
 
     def extra_repr(self) -> str:
         """Show the grids, and with a network whether it rations."""
@@ -295,12 +270,10 @@ class FiniteHorizonProblem(_NodeProblem):
             population_weight=self.population_weight,
         )
 
-    def _per_node(self) -> dict[str, torch.Tensor]:
-        """Return the coefficients per node, the demand being a path here."""
-        tensors = super()._per_node()
-        del tensors["demand"]
-        tensors["population_weight"] = self.population_weight
-        return tensors
+    def _num_independent_nodes(self) -> int:
+        """Return the size of the node dimension of the initial density."""
+        density = self.initial_density
+        return density.shape[-2] if density.dim() > 1 else 1
 
     def _paths(self) -> dict[str, torch.Tensor]:
         """Return the demand and the fill factor, paths in time."""
@@ -326,11 +299,7 @@ class FiniteHorizonProblem(_NodeProblem):
         """
         super()._check_values(tensors)
         check_values(
-            tensors,
-            positive=("population_weight",),
-            nonnegative=("initial_density",),
-            finite=("terminal_cost",),
-            unit_interval=("fill_factor",),
+            tensors, nonnegative=("initial_density",), finite=("terminal_cost",)
         )
         density = self.initial_density.to(working_dtype(self.initial_density))
         # The midpoint rule of `meanflux.numerics.midpoint`, which `core`
