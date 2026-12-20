@@ -1,13 +1,14 @@
-r"""Finite-horizon mean field game of one node of the supply chain.
+r"""Finite-horizon mean field game of the nodes of a supply chain.
 
-A continuum of identical firms holds inventory, and a firm that orders at
-the rate $q_t$ sees its inventory move as
+At every node a continuum of identical firms holds inventory, and a firm
+that orders at the rate $q_t$ sees its inventory move as
 
 $$
-dX_t = (q_t - D) \, dt + \sigma \, dW_t ,
+dX_t = (\varphi(t) \, q_t - D(t)) \, dt + \sigma \, dW_t ,
 $$
 
-where $D$ is the demand rate and $\sigma$ the volatility. With the
+where $D$ is the demand rate, $\varphi \in [0, 1]$ the fill factor, the
+fraction of orders that the supplier fills, and $\sigma$ the volatility. With the
 Hamiltonian $H$ of the firm (see `meanflux.core.Hamiltonian`) and
 $\nu = \sigma^2 / 2$, the equilibrium on $[0, T]$ is the pair of the value
 function $u$ and the density $m$ of the inventory that solves the system of
@@ -40,10 +41,19 @@ moves the Hamiltonian and every coefficient, and `problem.parameters()` is
 the set that a calibration optimises. The residual of the discrete system
 needs the operators of `meanflux.numerics`, so it lives with the scheme.
 
-Every tensor carries the node dimension $V$, of size one here, ahead of the
-grid. A coefficient per node has shape `(*batch, 1)`, a function on the
-grid shape `(*batch, 1, Nx)`, and a trajectory shape
-`(*batch, 1, Nt + 1, Nx)`. Leading batch dimensions broadcast.
+Every tensor carries the node dimension $V$ ahead of the grid. A
+coefficient per node has shape `(*batch, V)`, a path in time
+`(*batch, V, 1)` when it is constant or `(*batch, V, Nt + 1)` with one
+value per time point, a function on the grid `(*batch, V, Nx)`, and a
+trajectory `(*batch, V, Nt + 1, Nx)`. Leading batch dimensions broadcast.
+The demand and the fill factor are paths. The implicit step from $t_n$ to
+$t_{n+1}$ uses their values at $t_n$, the time of the value function $u^n$
+that the step solves for, so their last point enters only the order rate
+of the result at $T$.
+
+The nodes may carry a `meanflux.SupplyNetwork`. Without one they are
+independent games solved side by side, with the demand and the fill factor
+given.
 
 References:
     J.-M. Lasry and P.-L. Lions (2007). Mean field games. *Japanese Journal
@@ -65,20 +75,24 @@ from meanflux.core.convergence import ConvergenceStatus
 from meanflux.core.coupling_cost_base import CouplingCost
 from meanflux.core.grid import Grid, TimeGrid
 from meanflux.core.hamiltonian_base import Hamiltonian
+from meanflux.core.network import SupplyNetwork
 from meanflux.core.precision import working_dtype
 
 __all__ = ["FiniteHorizonProblem", "FiniteHorizonResult"]
 
 
 class FiniteHorizonProblem(_NodeProblem):
-    r"""Mean field game of one node on the time interval $[0, T]$.
+    r"""Mean field game of the nodes of a supply chain on the time interval $[0, T]$.
 
-    The data of the system in the module description. The Hamiltonian and
-    the coupling cost are submodules and the grids are plain attributes. The demand, the
-    volatility, the initial density and the terminal cost are registered as
+    The data of the system in the module description. The Hamiltonian, the
+    coupling cost and the network are submodules and the grids are plain
+    attributes. The demand, the fill factor, the volatility, the population
+    weight, the initial density and the terminal cost are registered as
     given, as a parameter when they are an `nn.Parameter` and as a buffer
-    otherwise. A demand or a volatility given as a Python number becomes a
-    tensor of the dtype and on the device of `initial_density`. All tensors
+    otherwise. A coefficient given as a Python number becomes a tensor of
+    the dtype and on the device of `initial_density`. The number of nodes
+    `V` is that of the network, or without one the size of the node
+    dimension of `initial_density`. All tensors
     of the problem, those of the Hamiltonian included, must share one
     floating-point dtype and one device, which are those of a solve. The
     coupling cost is included.
@@ -89,25 +103,35 @@ class FiniteHorizonProblem(_NodeProblem):
 
     Args:
         hamiltonian: Hamiltonian of the firm, with coefficients of shape
-            `(*batch, 1)` or scalars.
+            `(*batch, V)` or scalars.
         grid: Grid of the inventory, with reflecting ends.
         time_grid: Grid of the time interval $[0, T]$.
-        demand: Demand rate $D \ge 0$, shape `(*batch, 1)` or a scalar.
+        demand: Demand rate $D \ge 0$, a path of shape `(*batch, V, 1)` or
+            `(*batch, V, Nt + 1)`, or a scalar.
         volatility: Volatility $\sigma \ge 0$ of the inventory, shape
-            `(*batch, 1)` or a scalar.
+            `(*batch, V)` or a scalar.
         initial_density: Density $m^0$ of the inventory at the grid points,
-            shape `(*batch, 1, Nx)` or `(Nx,)`, nonnegative and of mass
+            shape `(*batch, V, Nx)` or `(Nx,)`, nonnegative and of mass
             $h \sum_i m^0_i = 1$, the mass that the upwind Fokker-Planck
             step conserves.
         terminal_cost: Terminal cost $g$ at the grid points, of the shape
             of `initial_density`. Defaults to zero.
         coupling_cost: Coupling cost $f(x, m)$ of the firm and the density
-            of its peers, with coefficients of shape `(*batch, 1)` or
+            of its peers, with coefficients of shape `(*batch, V)` or
             scalars. Defaults to `None`, no coupling.
-        validate: Check that the demand and the volatility are finite and
-            nonnegative, that the initial density is finite, nonnegative and
-            of mass one within the square root of the machine epsilon of its
-            dtype, and that the terminal cost is finite.
+        fill_factor: Fill factor $\varphi \in [0, 1]$, a path like
+            `demand`. Defaults to 1, no rationing.
+        network: Supply network of the nodes, on the device of
+            `initial_density`. Defaults to `None`, independent nodes.
+        population_weight: Mass $\kappa_v > 0$ of the firms at each node per
+            unit mass of firms at its supplier, shape `(*batch, V)` or a
+            scalar. Defaults to 1.
+        validate: Check that the demand, the volatility and the population
+            weight are finite and nonnegative (the weight positive), that
+            the fill factor lies in $[0, 1]$, that the initial density is
+            finite, nonnegative and of mass one within the square root of
+            the machine epsilon of its dtype, and that the terminal cost is
+            finite.
 
     Raises:
         TypeError: If an argument has the wrong type, or the tensors are
@@ -145,6 +169,9 @@ class FiniteHorizonProblem(_NodeProblem):
 
     initial_density: torch.Tensor
     terminal_cost: torch.Tensor
+    fill_factor: torch.Tensor
+    population_weight: torch.Tensor
+    network: SupplyNetwork | None
 
     def __init__(
         self,
@@ -157,6 +184,9 @@ class FiniteHorizonProblem(_NodeProblem):
         initial_density: torch.Tensor,
         terminal_cost: torch.Tensor | None = None,
         coupling_cost: CouplingCost | None = None,
+        fill_factor: torch.Tensor | float = 1.0,
+        network: SupplyNetwork | None = None,
+        population_weight: torch.Tensor | float = 1.0,
         validate: bool = False,
     ) -> None:
         """Register the data of the problem and check it."""
@@ -174,6 +204,16 @@ class FiniteHorizonProblem(_NodeProblem):
                 "Expected terminal_cost to be a Tensor or None, "
                 f"got {type(terminal_cost).__name__}."
             )
+        if network is not None and not isinstance(network, SupplyNetwork):
+            raise TypeError(
+                "Expected network to be a SupplyNetwork or None, "
+                f"got {type(network).__name__}."
+            )
+        if network is not None and network.edge_index.device != initial_density.device:
+            raise ValueError(
+                f"Expected the network on {initial_density.device}, "
+                f"got {network.edge_index.device}."
+            )
         super().__init__(
             hamiltonian=hamiltonian,
             grid=grid,
@@ -188,9 +228,12 @@ class FiniteHorizonProblem(_NodeProblem):
                 grid.size, dtype=initial_density.dtype, device=initial_density.device
             )
         self.time_grid = time_grid
+        self.network = network
         for name, function in (
             ("initial_density", initial_density),
             ("terminal_cost", terminal_cost),
+            ("fill_factor", fill_factor),
+            ("population_weight", population_weight),
         ):
             register_coefficient(
                 self,
@@ -201,9 +244,32 @@ class FiniteHorizonProblem(_NodeProblem):
             )
         self._check(validate)
 
+    @property
+    def num_nodes(self) -> int:
+        """Number of nodes `V`, of the network or of the initial density."""
+        if self.network is not None:
+            return self.network.num_nodes
+        density = self.initial_density
+        return density.shape[-2] if density.dim() > 1 else 1
+
     def extra_repr(self) -> str:
         """Show the grids, which are plain attributes."""
         return f"grid={self.grid!r}, time_grid={self.time_grid!r}"
+
+    def _per_node(self) -> dict[str, torch.Tensor]:
+        """Return the coefficients per node, the demand being a path here."""
+        tensors = super()._per_node()
+        del tensors["demand"]
+        tensors["population_weight"] = self.population_weight
+        return tensors
+
+    def _paths(self) -> dict[str, torch.Tensor]:
+        """Return the demand and the fill factor, paths in time."""
+        return {"demand": self.demand, "fill_factor": self.fill_factor}
+
+    def _path_lengths(self) -> tuple[int, ...]:
+        """Return 1 for a constant path and `Nt + 1` for one value per time point."""
+        return (1, self.time_grid.size)
 
     def _on_grid(self) -> dict[str, torch.Tensor]:
         """Return the functions on the grid."""
@@ -221,7 +287,11 @@ class FiniteHorizonProblem(_NodeProblem):
         """
         super()._check_values(tensors)
         check_values(
-            tensors, nonnegative=("initial_density",), finite=("terminal_cost",)
+            tensors,
+            positive=("population_weight",),
+            nonnegative=("initial_density",),
+            finite=("terminal_cost",),
+            unit_interval=("fill_factor",),
         )
         density = self.initial_density.to(working_dtype(self.initial_density))
         # The midpoint rule of `meanflux.numerics.midpoint`, which `core`
@@ -243,7 +313,7 @@ class FiniteHorizonResult:
     grid, and index $i$ along the last dimension the grid point $x_i$.
 
     Attributes:
-        value: Value function $u$, shape `(*batch, 1, Nt + 1, Nx)`.
+        value: Value function $u$, shape `(*batch, V, Nt + 1, Nx)`.
         density: Density $m$ of the inventory, of the same shape, of mass
             one at every time point.
         order_rate: Optimal order rate $q^*$ of a firm, of the same shape.

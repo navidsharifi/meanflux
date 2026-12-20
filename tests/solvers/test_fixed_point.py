@@ -5,6 +5,7 @@ linear-quadratic game in `tests/oracles.py`. Most tests use a coarse grid
 and few time steps, since every iteration is a sweep of the time grid.
 """
 
+import math
 from dataclasses import replace
 from typing import Any
 
@@ -21,9 +22,15 @@ from meanflux import (
     LinearQuadraticHamiltonian,
     MeanTargetCouplingCost,
     OrderRateHamiltonian,
+    SupplyNetwork,
     TimeGrid,
 )
-from meanflux.numerics import fokker_planck_step, hjb_step, midpoint
+from meanflux.numerics import (
+    fokker_planck_step,
+    hjb_step,
+    midpoint,
+    one_sided_differences,
+)
 from tests.fixture_types import HostSyncCounter, OperationCounter
 from tests.instances import (
     CONGESTION,
@@ -322,6 +329,221 @@ def test_residual_detects_an_unconverged_newton_iteration() -> None:
     assert float(status.residual) > 1e-6
 
 
+# Paths in time and several nodes.
+
+# The residual of these games stops falling near 1e-12, its rounding floor.
+PATH_SOLVER = FixedPointSolver(tol=1e-10, max_iter=100)
+
+
+def path_problem(**changes: Any) -> FiniteHorizonProblem:
+    """Return the coupled mean-target game, with arguments replaced by `changes`."""
+    options: dict[str, Any] = {"dtype": torch.float64}
+    arguments: dict[str, Any] = {
+        "hamiltonian": LinearQuadraticHamiltonian(
+            GAME["ordering_cost"], GAME["deviation_cost"], GAME["target"], **options
+        ),
+        "grid": GRID,
+        "time_grid": TIME_GRID,
+        "demand": GAME["demand"],
+        "volatility": GAME["volatility"],
+        "initial_density": initial_density(),
+        "coupling_cost": MeanTargetCouplingCost(
+            GAME["coupling_deviation_cost"], GAME["mean_weight"], **options
+        ),
+    }
+    arguments.update(changes)
+    return FiniteHorizonProblem(**arguments)
+
+
+def demand_path() -> torch.Tensor:
+    """Return a seasonal demand of one node, shape `(1, Nt + 1)`."""
+    times = TIME_GRID.times(dtype=torch.float64)
+    demand: torch.Tensor = 0.3 * torch.sin(2.0 * math.pi * times) + GAME["demand"]
+    return demand.unsqueeze(0)
+
+
+def fill_path() -> torch.Tensor:
+    """Return a fill factor of one node that falls from 0.9 to 0.6."""
+    return torch.linspace(0.9, 0.6, TIME_GRID.size, dtype=torch.float64).unsqueeze(0)
+
+
+def test_a_constant_path_equals_its_single_value() -> None:
+    size = TIME_GRID.size
+    constant = PATH_SOLVER.solve(
+        path_problem(
+            demand=torch.full((1, 1), 0.5, dtype=torch.float64), fill_factor=0.8
+        )
+    )
+    path = PATH_SOLVER.solve(
+        path_problem(
+            demand=torch.full((1, size), 0.5, dtype=torch.float64),
+            fill_factor=torch.full((1, size), 0.8, dtype=torch.float64),
+        )
+    )
+
+    for name in ("value", "density", "order_rate"):
+        assert torch.equal(getattr(path, name), getattr(constant, name)), name
+
+
+def test_the_last_point_of_the_demand_is_not_used() -> None:
+    demand = demand_path()
+    changed = demand.clone()
+    changed[..., -1] = 5.0
+
+    expected = PATH_SOLVER.solve(path_problem(demand=demand))
+    found = PATH_SOLVER.solve(path_problem(demand=changed))
+
+    for name in ("value", "density", "order_rate"):
+        assert torch.equal(getattr(found, name), getattr(expected, name)), name
+
+
+def test_the_last_point_of_the_fill_factor_sets_only_the_last_order_rate() -> None:
+    fill = fill_path()
+    changed = fill.clone()
+    changed[..., -1] = 0.3
+
+    expected = PATH_SOLVER.solve(path_problem(fill_factor=fill))
+    found = PATH_SOLVER.solve(path_problem(fill_factor=changed))
+
+    assert torch.equal(found.value, expected.value)
+    assert torch.equal(found.density, expected.density)
+    assert torch.equal(found.order_rate[..., :-1, :], expected.order_rate[..., :-1, :])
+    # The order rate of the linear-quadratic Hamiltonian is proportional to
+    # the fill factor.
+    torch.testing.assert_close(
+        found.order_rate[..., -1, :], expected.order_rate[..., -1, :] * 0.3 / 0.6
+    )
+
+
+def test_returned_pair_solves_the_discrete_system_with_paths_in_time() -> None:
+    demand, fill = demand_path(), fill_path()
+    problem = path_problem(demand=demand, fill_factor=fill)
+    grid, step = problem.grid, problem.time_grid.step_size
+    coupling_cost = problem.coupling_cost
+    assert coupling_cost is not None
+    result = PATH_SOLVER.solve(problem)
+    value, density = result.value[0], result.density[0]
+
+    assert bool(result.status.converged)
+    for index in range(problem.time_grid.steps):
+        options: dict[str, Any] = {
+            "hamiltonian": problem.hamiltonian,
+            "demand": demand[:, index],
+            "fill_factor": fill[:, index],
+            "diffusion": 0.5 * problem.volatility**2,
+            "step_size": step,
+            "spacing": grid.spacing,
+        }
+        cost = problem.hamiltonian.running_cost(grid) + coupling_cost(
+            density[index + 1][None], grid=grid
+        )
+        earlier = hjb_step(value[index + 1][None], cost, newton_iterations=8, **options)
+        later = fokker_planck_step(density[index][None], value[index][None], **options)
+        torch.testing.assert_close(
+            earlier[0], value[index], rtol=0.0, atol=2e-10 * step
+        )
+        torch.testing.assert_close(
+            later[0], density[index + 1], rtol=0.0, atol=2e-10 * step
+        )
+    forward, backward = one_sided_differences(value, spacing=grid.spacing)
+    order_rate = problem.hamiltonian.order_rate(0.5 * (forward + backward), fill[0])
+    torch.testing.assert_close(result.order_rate[0], order_rate, rtol=0.0, atol=0.0)
+
+
+def test_a_fill_factor_acts_as_a_higher_ordering_cost() -> None:
+    # The Hamiltonian depends on the fill factor and the ordering cost only
+    # through phi^2 / c, and the order rate phi p / c is 1 / phi times the
+    # order rate without rationing.
+    fill = 0.8
+    hamiltonian = LinearQuadraticHamiltonian(
+        GAME["ordering_cost"] / fill**2,
+        GAME["deviation_cost"],
+        GAME["target"],
+        dtype=torch.float64,
+    )
+
+    rationed = PATH_SOLVER.solve(path_problem(fill_factor=fill))
+    equivalent = PATH_SOLVER.solve(path_problem(hamiltonian=hamiltonian))
+
+    tolerance: dict[str, Any] = {"rtol": 0.0, "atol": 1e-11}
+    torch.testing.assert_close(rationed.value, equivalent.value, **tolerance)
+    torch.testing.assert_close(rationed.density, equivalent.density, **tolerance)
+    torch.testing.assert_close(
+        rationed.order_rate, equivalent.order_rate / fill, **tolerance
+    )
+
+
+def test_independent_nodes_equal_separate_solves() -> None:
+    # Three nodes with their own demand path, fill factor and volatility. An
+    # unrolled solve runs the same iterations for every node.
+    times = TIME_GRID.times(dtype=torch.float64)
+    demand = torch.stack([0.3 + 0.2 * times, 0.5 + 0 * times, 0.7 - 0.2 * times])
+    fill = torch.tensor([[1.0], [0.8], [0.6]], dtype=torch.float64)
+    volatility = torch.tensor([0.4, 0.6, 0.8], dtype=torch.float64)
+    solver = FixedPointSolver(**UNROLLED)
+
+    joint = solver.solve(
+        path_problem(
+            demand=demand,
+            fill_factor=fill,
+            volatility=volatility,
+            initial_density=initial_density().expand(3, -1),
+        )
+    )
+
+    assert joint.value.shape == (3, TIME_GRID.size, GRID.size)
+    for node in range(3):
+        alone = solver.solve(
+            path_problem(
+                demand=demand[node : node + 1],
+                fill_factor=fill[node : node + 1],
+                volatility=volatility[node : node + 1],
+            )
+        )
+        for name in ("value", "density", "order_rate"):
+            torch.testing.assert_close(
+                getattr(joint, name)[node],
+                getattr(alone, name)[0],
+                rtol=rounding_tolerance(torch.float64),
+                atol=rounding_tolerance(torch.float64),
+                msg=f"{name} of node {node}",
+            )
+
+
+def test_batched_paths_equal_looped_solves() -> None:
+    demand = torch.stack([demand_path(), 0.5 * demand_path()])
+    fill = torch.stack(
+        [fill_path(), torch.ones(1, TIME_GRID.size, dtype=torch.float64)]
+    )
+    solver = FixedPointSolver(**UNROLLED)
+
+    batched = solver.solve(path_problem(demand=demand, fill_factor=fill))
+
+    assert batched.value.shape == (2, 1, TIME_GRID.size, GRID.size)
+    for index in range(2):
+        alone = solver.solve(
+            path_problem(demand=demand[index], fill_factor=fill[index])
+        )
+        for name in ("value", "density", "order_rate"):
+            torch.testing.assert_close(
+                getattr(batched, name)[index],
+                getattr(alone, name),
+                rtol=rounding_tolerance(torch.float64),
+                atol=rounding_tolerance(torch.float64),
+                msg=name,
+            )
+
+
+def test_a_problem_with_a_network_is_rejected() -> None:
+    problem = path_problem(
+        network=SupplyNetwork([None, 0]),
+        initial_density=initial_density().expand(2, -1),
+    )
+
+    with pytest.raises(ValueError, match="FixedPointSolver solves independent nodes"):
+        FixedPointSolver().solve(problem)
+
+
 # Invariants.
 
 
@@ -408,7 +630,7 @@ def mixed_batch_problem() -> FiniteHorizonProblem:
     return game_problem(
         mean_weight=torch.linspace(-1.0, 1.0, 6, dtype=torch.float64).reshape(2, 3, 1),
         target=torch.tensor([[1.5], [2.0], [2.5]], dtype=torch.float64),
-        demand=torch.tensor([[[0.4]], [[0.6]]], dtype=torch.float64),
+        demand=torch.tensor([0.4, 0.6], dtype=torch.float64).reshape(2, 1, 1, 1),
     )
 
 
@@ -466,7 +688,7 @@ def test_a_chunked_solve_leaves_the_problem_unchanged() -> None:
 
 
 def test_vmap_of_a_chunked_solve_equals_the_batched_solve() -> None:
-    demands = torch.tensor([[0.3], [0.4], [0.5], [0.6]], dtype=torch.float64)
+    demands = torch.tensor([0.3, 0.4, 0.5, 0.6], dtype=torch.float64).reshape(4, 1, 1)
     weights = torch.tensor([[-1.0], [1.0]], dtype=torch.float64)
 
     def solve(weight: torch.Tensor) -> torch.Tensor:
@@ -558,7 +780,7 @@ def test_gradients_of_an_unrolled_solve_are_correct(kind: str) -> None:
         torch.tensor(value, dtype=torch.float64).requires_grad_()
         for value in (
             *([cost] for cost in GRADIENT_COSTS[kind]),
-            [0.5],
+            [[0.5]],
             [0.6],
             [2.0],
             [0.5],
@@ -606,7 +828,7 @@ def test_gradients_of_a_chunked_solve_are_correct() -> None:
         tensor.to(torch.float64).requires_grad_()
         for tensor in (
             torch.tensor([[1.0], [1.5]]),
-            torch.tensor([[0.4], [0.6]]),
+            torch.tensor([[[0.4]], [[0.6]]]),
             terminal[:, None],
         )
     )
@@ -635,7 +857,7 @@ def test_gradients_of_a_chunked_solve_are_correct() -> None:
 
 
 def test_gradient_reaches_a_coefficient_given_as_a_parameter() -> None:
-    demand = nn.Parameter(torch.tensor([0.5], dtype=torch.float64))
+    demand = nn.Parameter(torch.tensor([[0.5]], dtype=torch.float64))
     problem = game_problem(demand=demand)
 
     result = FixedPointSolver(tol=1e-10).solve(problem)
@@ -667,7 +889,9 @@ def test_host_syncs_are_one_per_checkpoint(host_sync_counter: HostSyncCounter) -
 def test_host_syncs_are_one_per_checkpoint_of_each_chunk(
     host_sync_counter: HostSyncCounter,
 ) -> None:
-    demand = torch.tensor([[0.3], [0.4], [0.5], [0.6], [0.7]], dtype=torch.float64)
+    demand = torch.tensor([0.3, 0.4, 0.5, 0.6, 0.7], dtype=torch.float64).reshape(
+        5, 1, 1
+    )
     problem = game_problem(
         time_grid=TimeGrid(horizon=0.5, steps=3), coupled=False, demand=demand
     )
@@ -861,7 +1085,7 @@ def test_vmap_of_a_graph_solve_runs_eagerly(monkeypatch: pytest.MonkeyPatch) -> 
     found = torch.func.vmap(density)(demands)
 
     assert spy.captures == 0
-    expected = solver.solve(game_problem(device="cuda", demand=demands[:, None]))
+    expected = solver.solve(game_problem(device="cuda", demand=demands[:, None, None]))
     torch.testing.assert_close(
         found, expected.density, rtol=0.0, atol=rounding_tolerance(torch.float64)
     )
@@ -975,7 +1199,7 @@ def test_each_chunk_costs_one_solve_and_three_copies(
     operation_counter: OperationCounter, scenarios: int
 ) -> None:
     def problem(count: int) -> FiniteHorizonProblem:
-        demand = torch.linspace(0.3, 0.7, count, dtype=torch.float64)[:, None]
+        demand = torch.linspace(0.3, 0.7, count, dtype=torch.float64)[:, None, None]
         return game_problem(
             time_grid=TimeGrid(horizon=0.5, steps=3), coupled=False, demand=demand
         )
@@ -1169,7 +1393,7 @@ def test_gradients_of_an_unrolled_solve_with_aitken_are_correct() -> None:
         torch.tensor(value, dtype=torch.float64).requires_grad_()
         for value in (
             *([cost] for cost in GRADIENT_COSTS["order_rate"]),
-            [0.5],
+            [[0.5]],
             [0.6],
             [2.0],
             [-1.5],

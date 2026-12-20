@@ -15,6 +15,7 @@ from meanflux import (
     LinearQuadraticHamiltonian,
     MeanTargetCouplingCost,
     OrderRateHamiltonian,
+    SupplyNetwork,
     TimeGrid,
 )
 from meanflux.core import ConvergenceStatus, Hamiltonian
@@ -80,10 +81,12 @@ def test_holds_the_coupling_cost_as_a_submodule() -> None:
         "coupling_cost.deviation_cost",
         "coupling_cost.mean_weight",
         "demand",
+        "fill_factor",
         "hamiltonian.backlog_cost",
         "hamiltonian.holding_cost",
         "hamiltonian.ordering_cost",
         "initial_density",
+        "population_weight",
         "terminal_cost",
         "volatility",
     ]
@@ -107,12 +110,20 @@ def test_python_numbers_take_the_dtype_and_device_of_the_density(
         initial_density=density(dtype=dtype, device=device),
     )
 
-    for name in ("demand", "volatility", "terminal_cost"):
+    for name in (
+        "demand",
+        "volatility",
+        "terminal_cost",
+        "fill_factor",
+        "population_weight",
+    ):
         tensor = getattr(built, name)
         assert tensor.dtype == dtype, name
         assert tensor.device.type == device.type, name
     assert built.demand.item() == 2.0
     assert built.volatility.item() == 0.5
+    assert built.fill_factor.item() == 1.0
+    assert built.population_weight.item() == 1.0
 
 
 def test_terminal_cost_defaults_to_zero_on_the_grid() -> None:
@@ -137,7 +148,7 @@ def test_tensors_are_registered_as_given() -> None:
 
 
 def test_parameters_are_the_set_a_calibration_optimises() -> None:
-    demand = nn.Parameter(torch.tensor([2.0], dtype=torch.float64))
+    demand = nn.Parameter(torch.tensor([[2.0]], dtype=torch.float64))
     backlog_cost = nn.Parameter(torch.tensor(1.0, dtype=torch.float64))
     built = problem(
         demand=demand,
@@ -149,9 +160,11 @@ def test_parameters_are_the_set_a_calibration_optimises() -> None:
         "hamiltonian.backlog_cost": backlog_cost,
     }
     assert sorted(name for name, _ in built.named_buffers()) == [
+        "fill_factor",
         "hamiltonian.holding_cost",
         "hamiltonian.ordering_cost",
         "initial_density",
+        "population_weight",
         "terminal_cost",
         "volatility",
     ]
@@ -165,10 +178,12 @@ def test_state_dict_round_trips_every_tensor() -> None:
 
     assert sorted(source.state_dict()) == [
         "demand",
+        "fill_factor",
         "hamiltonian.backlog_cost",
         "hamiltonian.holding_cost",
         "hamiltonian.ordering_cost",
         "initial_density",
+        "population_weight",
         "terminal_cost",
         "volatility",
     ]
@@ -276,8 +291,8 @@ def test_rejects_a_python_number_that_is_not_finite() -> None:
 @pytest.mark.parametrize(
     ("name", "make"),
     [
-        ("demand", lambda: torch.ones(3, dtype=torch.float64)),
         ("volatility", lambda: torch.ones(2, 3, dtype=torch.float64)),
+        ("population_weight", lambda: torch.ones(2, dtype=torch.float64)),
         (
             "hamiltonian.ordering_cost",
             lambda: OrderRateHamiltonian(
@@ -292,7 +307,9 @@ def test_rejects_a_python_number_that_is_not_finite() -> None:
         ),
     ],
 )
-def test_rejects_more_than_one_node(name: str, make: Callable[[], object]) -> None:
+def test_rejects_coefficients_of_another_number_of_nodes(
+    name: str, make: Callable[[], object]
+) -> None:
     argument = name.split(".")[0]
     with pytest.raises(ValueError, match=rf"{name} of shape \(\*batch, 1\)"):
         problem(**{argument: make()})
@@ -303,12 +320,118 @@ def test_rejects_more_than_one_node(name: str, make: Callable[[], object]) -> No
     [(), (GRID.size + 1,), (2, GRID.size), (1, GRID.size, 1)],
     ids=["scalar", "wrong-size", "two-nodes", "grid-not-last"],
 )
-@pytest.mark.parametrize("name", ["initial_density", "terminal_cost"])
-def test_rejects_functions_that_do_not_live_on_the_grid(
-    name: str, shape: tuple[int, ...]
+def test_rejects_a_terminal_cost_that_does_not_live_on_the_grid(
+    shape: tuple[int, ...],
 ) -> None:
-    with pytest.raises(ValueError, match=rf"{name} of shape \(\*batch, 1, 81\)"):
-        problem(**{name: torch.ones(shape, dtype=torch.float64)})
+    with pytest.raises(ValueError, match=r"terminal_cost of shape \(\*batch, 1, 81\)"):
+        problem(terminal_cost=torch.ones(shape, dtype=torch.float64))
+
+
+@pytest.mark.parametrize(
+    ("shape", "nodes"),
+    [((), 1), ((GRID.size + 1,), 1), ((1, GRID.size, 1), GRID.size)],
+    ids=["scalar", "wrong-size", "grid-not-last"],
+)
+def test_rejects_an_initial_density_that_does_not_live_on_the_grid(
+    shape: tuple[int, ...], nodes: int
+) -> None:
+    # The node dimension of the density sets the number of nodes.
+    expected = rf"initial_density of shape \(\*batch, {nodes}, 81\)"
+    with pytest.raises(ValueError, match=expected):
+        problem(initial_density=torch.ones(shape, dtype=torch.float64))
+
+
+@pytest.mark.parametrize("name", ["demand", "fill_factor"])
+@pytest.mark.parametrize(
+    "shape",
+    [(3,), (1, 2), (1, TIME_GRID.size + 1), (2, 1)],
+    ids=["no-node-dimension", "two-points", "too-many-points", "two-nodes"],
+)
+def test_rejects_paths_of_another_shape(name: str, shape: tuple[int, ...]) -> None:
+    expected = rf"{name} of shape \(\*batch, 1, 1\) or \(\*batch, 1, 21\)"
+    with pytest.raises(ValueError, match=expected):
+        problem(**{name: torch.full(shape, 0.5, dtype=torch.float64)})
+
+
+@pytest.mark.parametrize("length", [1, TIME_GRID.size])
+def test_accepts_paths_constant_or_with_one_value_per_time_point(length: int) -> None:
+    demand = torch.linspace(1.0, 2.0, length, dtype=torch.float64).expand(3, 1, -1)
+    fill = torch.full((1, length), 0.5, dtype=torch.float64)
+
+    built = problem(demand=demand, fill_factor=fill)
+
+    assert built.demand is demand
+    assert built.fill_factor is fill
+    assert built.batch_shape == torch.Size([3])
+
+
+def test_scenario_tensors_include_the_paths() -> None:
+    demand = torch.tensor([1.0, 2.0], dtype=torch.float64).reshape(2, 1, 1)
+    built = problem(demand=demand, fill_factor=0.5)
+
+    tensors = built._scenario_tensors()
+
+    assert sorted(tensors) == ["demand"]
+    assert torch.equal(tensors["demand"], demand)
+
+
+def test_the_number_of_nodes_is_one_by_default() -> None:
+    assert problem().num_nodes == 1
+
+
+def test_the_number_of_nodes_follows_the_initial_density() -> None:
+    built = problem(
+        initial_density=density().expand(4, GRID.size),
+        demand=torch.full((4, 1), 2.0, dtype=torch.float64),
+        volatility=torch.full((4,), 0.5, dtype=torch.float64),
+    )
+
+    assert built.num_nodes == 4
+    assert built.batch_shape == torch.Size([])
+
+
+def test_holds_the_network_as_a_submodule_and_takes_its_number_of_nodes() -> None:
+    network = SupplyNetwork([None, 0, 0])
+
+    built = problem(network=network, initial_density=density().expand(3, GRID.size))
+
+    assert built.network is network
+    assert built.num_nodes == 3
+    assert dict(built.named_children()) == {
+        "hamiltonian": built.hamiltonian,
+        "network": network,
+    }
+    # The buffers of the network are not persistent, so the state of the
+    # problem does not depend on them.
+    assert not any(name.startswith("network") for name in built.state_dict())
+
+
+def test_network_defaults_to_none() -> None:
+    assert problem().network is None
+
+
+def test_rejects_a_network_of_another_size_than_the_density() -> None:
+    with pytest.raises(
+        ValueError, match=r"initial_density of shape \(\*batch, 3, 81\)"
+    ):
+        problem(
+            network=SupplyNetwork([None, 0, 0]),
+            initial_density=density().expand(2, GRID.size),
+        )
+
+
+def test_rejects_a_network_of_the_wrong_type() -> None:
+    with pytest.raises(TypeError, match="network to be a SupplyNetwork or None"):
+        problem(network=[None, 0])
+
+
+@pytest.mark.gpu
+def test_rejects_a_network_on_another_device() -> None:
+    with pytest.raises(ValueError, match="Expected the network on cpu"):
+        problem(
+            network=SupplyNetwork([None, 0], device="cuda"),
+            initial_density=density().expand(2, GRID.size),
+        )
 
 
 def test_rejects_batch_shapes_that_do_not_broadcast() -> None:
@@ -356,8 +479,8 @@ def test_validation_reads_the_device_once_per_check(
     with host_sync_counter() as syncs:
         problem(validate=True)
 
-    # Four tensors checked for their range, then the mass of the density.
-    assert syncs == ["__bool__"] * 5
+    # Six tensors checked for their range, then the mass of the density.
+    assert syncs == ["__bool__"] * 7
 
 
 @pytest.mark.parametrize(
@@ -382,6 +505,13 @@ def test_validation_reads_the_device_once_per_check(
             {"terminal_cost": torch.full((GRID.size,), math.inf).double()},
             r"terminal_cost to be finite\.",
         ),
+        ({"fill_factor": 1.5}, r"fill_factor to be in \[0, 1\]"),
+        ({"fill_factor": -0.1}, r"fill_factor to be in \[0, 1\]"),
+        (
+            {"fill_factor": torch.full((1, 1), math.nan).double()},
+            r"fill_factor to be in \[0, 1\]",
+        ),
+        ({"population_weight": 0.0}, "population_weight to be finite and positive"),
     ],
     ids=[
         "negative-demand",
@@ -391,6 +521,10 @@ def test_validation_reads_the_device_once_per_check(
         "nan-density",
         "mass-two",
         "infinite-terminal-cost",
+        "fill-above-one",
+        "negative-fill",
+        "nan-fill",
+        "zero-population-weight",
     ],
 )
 def test_validation_rejects_values_out_of_range(
@@ -401,7 +535,8 @@ def test_validation_rejects_values_out_of_range(
 
 
 def test_validation_accepts_the_extremes_of_every_range() -> None:
-    problem(validate=True, demand=0.0, volatility=0.0)
+    problem(validate=True, demand=0.0, volatility=0.0, fill_factor=0.0)
+    problem(validate=True, fill_factor=1.0)
 
 
 def test_validation_checks_the_mass_of_every_scenario() -> None:

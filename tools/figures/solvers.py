@@ -176,7 +176,7 @@ def launches() -> dict[str, Any]:
     density = torch.ones(shape, dtype=torch.float64)
     options: dict[str, Any] = {
         "hamiltonian": problem.hamiltonian,
-        "demand": problem.demand,
+        "demand": problem.demand[..., 0],
         "diffusion": 0.5 * problem.volatility**2,
         "step_size": problem.time_grid.step_size,
         "spacing": grid.spacing,
@@ -192,7 +192,7 @@ def launches() -> dict[str, Any]:
     forward, backward = one_sided_differences(value, spacing=grid.spacing)
     hamiltonian = _operations(
         lambda: problem.hamiltonian.numerical_hamiltonian_and_drifts(
-            forward, backward, problem.demand
+            forward, backward, problem.demand[..., 0]
         )
     )
     newton_parts = steps * newton

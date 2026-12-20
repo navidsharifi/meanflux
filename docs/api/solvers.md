@@ -104,7 +104,7 @@ graph.
 ## Large scenario sets
 
 At its peak a solve holds about 12.5 trajectories of shape
-`(B, 1, Nt + 1, Nx)`, most of them in the residual of the discrete system.
+`(B, V, Nt + 1, Nx)`, most of them in the residual of the discrete system.
 With `chunk_size` $c$ the solver flattens the batch, solves $c$ scenarios
 at a time and writes each chunk into the value, density and order rate it
 returns. The peak then falls to about $3B + 12.5c$ trajectories of one
