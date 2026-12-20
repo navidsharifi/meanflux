@@ -425,6 +425,85 @@ def test_rejects_a_network_of_the_wrong_type() -> None:
         problem(network=[None, 0])
 
 
+def test_rationing_defaults_to_true_and_shows_with_a_network() -> None:
+    alone = problem()
+    networked = problem(
+        network=SupplyNetwork([None, 0]),
+        initial_density=density().expand(2, GRID.size),
+        rationing=False,
+    )
+
+    assert alone.rationing is True
+    assert "rationing" not in repr(alone)
+    assert networked.rationing is False
+    assert "rationing=False" in repr(networked)
+
+
+def test_rejects_a_rationing_flag_that_is_not_a_bool() -> None:
+    with pytest.raises(TypeError, match="rationing to be a bool"):
+        problem(rationing=1)
+
+
+def three_nodes() -> FiniteHorizonProblem:
+    """Return a problem of three nodes with every kind of tensor."""
+    return problem(
+        hamiltonian=OrderRateHamiltonian(
+            torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64),
+            0.1,
+            torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=torch.float64),
+            dtype=torch.float64,
+        ),
+        demand=torch.arange(3.0, dtype=torch.float64).reshape(3, 1),
+        fill_factor=torch.linspace(0.5, 1.0, 3 * TIME_GRID.size)
+        .double()
+        .reshape(3, -1),
+        volatility=0.5,
+        initial_density=density(),
+        terminal_cost=torch.zeros(3, GRID.size, dtype=torch.float64),
+        network=SupplyNetwork([None, 0, 0]),
+        population_weight=torch.tensor([1.0, 0.5, 2.0], dtype=torch.float64),
+    )
+
+
+def test_node_tensors_select_the_node_dimension_of_every_kind() -> None:
+    built = three_nodes()
+    index = torch.tensor([2, 0])
+
+    tensors = built._node_tensors(index)
+
+    # Scalars and the shared initial density broadcast over any selection.
+    assert sorted(tensors) == [
+        "demand",
+        "fill_factor",
+        "hamiltonian.backlog_cost",
+        "hamiltonian.ordering_cost",
+        "population_weight",
+        "terminal_cost",
+    ]
+    assert torch.equal(tensors["demand"], built.demand[[2, 0]])
+    assert torch.equal(tensors["fill_factor"], built.fill_factor[[2, 0]])
+    assert torch.equal(
+        tensors["hamiltonian.backlog_cost"],
+        built.get_buffer("hamiltonian.backlog_cost")[:, [2, 0]],
+    )
+    assert torch.equal(tensors["population_weight"], torch.tensor([2.0, 1.0]).double())
+    assert tensors["terminal_cost"].shape == (2, GRID.size)
+
+
+def test_independent_nodes_share_every_tensor_without_the_network() -> None:
+    built = three_nodes()
+
+    nodes = built._independent_nodes()
+
+    assert nodes.network is None
+    assert nodes.num_nodes == 3
+    assert nodes.hamiltonian is built.hamiltonian
+    assert nodes.initial_density.shape == (3, GRID.size)
+    assert nodes.initial_density.data_ptr() == built.initial_density.data_ptr()
+    for name in ("demand", "fill_factor", "population_weight", "terminal_cost"):
+        assert getattr(nodes, name) is getattr(built, name), name
+
+
 @pytest.mark.gpu
 def test_rejects_a_network_on_another_device() -> None:
     with pytest.raises(ValueError, match="Expected the network on cpu"):

@@ -1,0 +1,600 @@
+"""Tests for `meanflux.solvers.gauss_seidel`."""
+
+import functools
+import math
+from typing import Any
+
+import pytest
+import torch
+from torch import nn
+from torch.autograd import gradcheck, gradgradcheck
+
+from meanflux import (
+    FiniteHorizonProblem,
+    FiniteHorizonResult,
+    FixedPointSolver,
+    GaussSeidelSolver,
+    Grid,
+    LinearQuadraticHamiltonian,
+    LocalCouplingCost,
+    MeanTargetCouplingCost,
+    OrderRateHamiltonian,
+    SupplyNetwork,
+    TimeGrid,
+)
+from meanflux.coupling import fill_factor, order_flow
+from meanflux.numerics import midpoint
+from tests.fixture_types import HostSyncCounter, OperationCounter
+from tests.oracles import gaussian_density, node_levels, sequential_network_solution
+from tests.tolerances import rounding_tolerance
+
+GRID = Grid(lower=-4.0, upper=8.0, size=41)
+TIME_GRID = TimeGrid(horizon=1.5, steps=6)
+# The residual of a node solve stops falling near 5e-11 on the steepest
+# games here, with four Newton iterations per step, so the tolerances stay
+# twenty times above it.
+NODE_SOLVER = FixedPointSolver(tol=1e-9)
+SOLVER = GaussSeidelSolver(NODE_SOLVER, tol=1e-9)
+
+# The labels are not in level order in "tree", whose root is node 1, so the
+# solver has to place every level by its labels.
+NETWORKS: dict[str, list[int | None]] = {
+    "serial": [None, 0, 1],
+    "distribution": [None, 0, 0, 0],
+    "tree": [1, None, 1, 0, 3],
+}
+NETWORK_IDS = list(NETWORKS)
+
+# A solve with a fixed number of sweeps and node iterations: no flag is read.
+UNROLLED_NODES = FixedPointSolver(max_iter=2, tol=1e-300, check_interval=5)
+UNROLLED: dict[str, Any] = {"max_iter": 2, "tol": 1e-300, "check_interval": 5}
+
+# Operations of one sweep of a serial chain of 3 nodes on top of its three
+# node solves (see `test_operation_count_per_sweep_is_fixed`).
+OPERATIONS_PER_SWEEP = 138
+
+
+def initial_density(
+    dtype: torch.dtype = torch.float64, device: torch.device | str = "cpu"
+) -> torch.Tensor:
+    """Return a normal density around 3 units, of mass one on `GRID`."""
+    points = GRID.points(dtype=dtype, device=device)
+    return gaussian_density(points, GRID.spacing, mean=3.0, deviation=1.0)
+
+
+def coefficients(count: int) -> dict[str, torch.Tensor]:
+    """Return coefficients that differ from node to node, shape `(count,)`."""
+    nodes = torch.arange(count, dtype=torch.float64)
+    return {
+        "holding_cost": 0.1 + 0.05 * nodes,
+        "backlog_cost": 1.0 + 0.5 * nodes,
+        "demand": 0.4 + 0.3 * nodes,
+        "volatility": 0.6 + 0.1 * nodes,
+        "population_weight": 1.0 + 0.25 * nodes,
+    }
+
+
+def network_problem(
+    supplier: list[int | None],
+    *,
+    coupled: bool = False,
+    dtype: torch.dtype = torch.float64,
+    device: torch.device | str = "cpu",
+    **changes: Any,
+) -> FiniteHorizonProblem:
+    """Return a game on the network of `supplier`, arguments replaced by `changes`."""
+    options: dict[str, Any] = {"dtype": dtype, "device": device}
+    values = {
+        name: tensor.to(**options)
+        for name, tensor in coefficients(len(supplier)).items()
+    }
+    arguments: dict[str, Any] = {
+        "hamiltonian": OrderRateHamiltonian(
+            1.0, values["holding_cost"], values["backlog_cost"], **options
+        ),
+        "grid": GRID,
+        "time_grid": TIME_GRID,
+        "demand": values["demand"].unsqueeze(-1),
+        "volatility": values["volatility"],
+        "initial_density": initial_density(dtype, device),
+        "coupling_cost": LocalCouplingCost(0.5, **options) if coupled else None,
+        "network": SupplyNetwork(supplier, device=device),
+        "population_weight": values["population_weight"],
+    }
+    arguments.update(changes)
+    return FiniteHorizonProblem(**arguments)
+
+
+def independent_problem(
+    problem: FiniteHorizonProblem, demand: torch.Tensor, fill: torch.Tensor
+) -> FiniteHorizonProblem:
+    """Return the nodes of `problem` without the network, with the given paths."""
+    return FiniteHorizonProblem(
+        hamiltonian=problem.hamiltonian,
+        grid=problem.grid,
+        time_grid=problem.time_grid,
+        demand=demand,
+        volatility=problem.volatility,
+        initial_density=problem.initial_density.expand(problem.num_nodes, -1),
+        terminal_cost=problem.terminal_cost,
+        coupling_cost=problem.coupling_cost,
+        fill_factor=fill,
+    )
+
+
+@functools.cache
+def solution(network: str, *, rationing: bool = True) -> FiniteHorizonResult:
+    """Return the solve of `SOLVER` on a named network without coupling cost.
+
+    A result is immutable, so the tests that read the same solve share it.
+    """
+    return SOLVER.solve(network_problem(NETWORKS[network], rationing=rationing))
+
+
+def couplings(
+    problem: FiniteHorizonProblem, density: torch.Tensor, order_rate: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the demand and the fill factor of a solution, by the public functions.
+
+    Time point $n$ pairs the order rate at $t_n$ with the density at
+    $t_{n+1}$, the last one both at $T$.
+    """
+    network = problem.network
+    assert network is not None
+    later = torch.cat([density[..., 1:, :], density[..., -1:, :]], dim=-2)
+    flow = order_flow(
+        order_rate.movedim(-2, 0),
+        later.movedim(-2, 0),
+        network=network,
+        grid=problem.grid,
+        population_weight=problem.population_weight,
+    ).movedim(0, -1)
+    supplied = fill_factor(
+        later.movedim(-2, 0), network=network, grid=problem.grid
+    ).movedim(0, -1)
+    if not problem.rationing:
+        supplied = torch.ones_like(supplied)
+    return problem.demand + flow, problem.fill_factor * supplied
+
+
+# Agreement with the sequential solve and the couplings.
+
+
+@pytest.mark.parametrize("supplier", NETWORKS.values(), ids=NETWORK_IDS)
+def test_without_rationing_one_sweep_solves_the_network_from_the_leaves_up(
+    supplier: list[int | None],
+) -> None:
+    # The given fill factor stays as it is without rationing.
+    problem = network_problem(supplier, coupled=True, rationing=False, fill_factor=0.9)
+    values = coefficients(len(supplier))
+
+    def solve_node(node: int, orders: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        alone = FiniteHorizonProblem(
+            hamiltonian=OrderRateHamiltonian(
+                1.0,
+                values["holding_cost"][node : node + 1],
+                values["backlog_cost"][node : node + 1],
+                dtype=torch.float64,
+            ),
+            grid=GRID,
+            time_grid=TIME_GRID,
+            demand=(values["demand"][node] + orders).reshape(1, -1),
+            volatility=values["volatility"][node : node + 1],
+            initial_density=initial_density(),
+            coupling_cost=LocalCouplingCost(0.5, dtype=torch.float64),
+            fill_factor=0.9,
+        )
+        result = NODE_SOLVER.solve(alone)
+        return result.value[0], result.density[0], result.order_rate[0]
+
+    result = SOLVER.solve(problem)
+    expected = sequential_network_solution(
+        supplier,
+        solve_node,
+        population_weight=values["population_weight"].tolist(),
+        spacing=GRID.spacing,
+    )
+
+    assert bool(result.status.converged)
+    assert int(result.status.num_iterations) == 1
+    assert float(result.status.residual) == 0.0
+    for node, fields in enumerate(expected):
+        for name, field in zip(("value", "density", "order_rate"), fields, strict=True):
+            torch.testing.assert_close(
+                getattr(result, name)[node],
+                field,
+                rtol=0.0,
+                atol=1e-8,
+                msg=f"{name} of node {node}",
+            )
+
+
+@pytest.mark.parametrize(
+    ("supplier", "coupled"),
+    [(supplier, False) for supplier in NETWORKS.values()]
+    + [(NETWORKS["serial"], True)],
+    ids=[*NETWORK_IDS, "serial-coupled"],
+)
+def test_the_solution_with_rationing_is_a_fixed_point_of_the_couplings(
+    supplier: list[int | None], coupled: bool
+) -> None:
+    # The nodes solved alone, with the demand and the fill factor that
+    # `order_flow` and `fill_factor` give for the solution, return it.
+    problem = network_problem(supplier, coupled=coupled, fill_factor=0.95)
+    root = supplier.index(None)
+    others = [node for node in range(len(supplier)) if node != root]
+
+    result = SOLVER.solve(problem)
+    demand, fill = couplings(problem, result.density, result.order_rate)
+    alone = NODE_SOLVER.solve(independent_problem(problem, demand, fill))
+
+    assert bool(result.status.converged)
+    assert int(result.status.num_iterations) > 1
+    assert float(result.status.residual) < 1e-9
+    assert bool((fill[others] < 0.95).all())
+    torch.testing.assert_close(fill[root], torch.full_like(fill[root], 0.95))
+    for name in ("value", "density", "order_rate"):
+        torch.testing.assert_close(
+            getattr(alone, name), getattr(result, name), rtol=0.0, atol=1e-7, msg=name
+        )
+
+
+@pytest.mark.parametrize("network", NETWORK_IDS)
+def test_every_density_keeps_its_mass_and_sign(network: str) -> None:
+    result = solution(network)
+
+    mass = midpoint(result.density, spacing=GRID.spacing)
+    torch.testing.assert_close(
+        mass, torch.ones_like(mass), rtol=0.0, atol=rounding_tolerance(torch.float64)
+    )
+    assert bool((result.density >= 0).all())
+    assert bool((result.order_rate >= 0).all())
+
+
+def test_rationing_raises_the_value_of_the_leaves() -> None:
+    # Without a coupling cost the value of a leaf depends on its own fill
+    # factor only, and a smaller fill factor gives a smaller Hamiltonian.
+    supplier = NETWORKS["tree"]
+    leaves = [node for node in range(len(supplier)) if node not in supplier]
+
+    rationed = solution("tree")
+    free = solution("tree", rationing=False)
+
+    gap = rationed.value[leaves] - free.value[leaves]
+    assert bool((gap >= -rounding_tolerance(torch.float64)).all())
+    assert float(gap.amax()) > 1e-3
+
+
+def test_the_first_sweep_is_the_solve_without_rationing() -> None:
+    supplier = NETWORKS["tree"]
+
+    first = GaussSeidelSolver(NODE_SOLVER, max_iter=1).solve(network_problem(supplier))
+    free = solution("tree", rationing=False)
+
+    assert not bool(first.status.converged)
+    assert float(first.status.residual) > 1e-3
+    for name in ("value", "density", "order_rate"):
+        assert torch.equal(getattr(first, name), getattr(free, name)), name
+
+
+def test_a_network_of_one_node_equals_its_node_solve() -> None:
+    problem = network_problem([None])
+    alone = NODE_SOLVER.solve(
+        independent_problem(problem, problem.demand, problem.fill_factor)
+    )
+
+    result = SOLVER.solve(problem)
+
+    assert int(result.status.num_iterations) == 1
+    for name in ("value", "density", "order_rate"):
+        assert torch.equal(getattr(result, name), getattr(alone, name)), name
+
+
+# Convergence.
+
+
+def test_a_node_solver_that_does_not_converge_leaves_the_network_unconverged() -> None:
+    # With a coupling cost one node iteration does not solve a node.
+    solver = GaussSeidelSolver(FixedPointSolver(max_iter=1), max_iter=3)
+
+    status = solver.solve(network_problem(NETWORKS["serial"], coupled=True)).status
+
+    assert not bool(status.converged)
+    assert math.isinf(float(status.residual))
+    assert int(status.num_iterations) == 3
+
+
+def test_too_few_sweeps_leave_the_network_unconverged() -> None:
+    status = (
+        GaussSeidelSolver(NODE_SOLVER, max_iter=2, tol=1e-9)
+        .solve(network_problem(NETWORKS["serial"]))
+        .status
+    )
+
+    assert not bool(status.converged)
+    assert 1e-9 < float(status.residual) < 1.0
+    assert int(status.num_iterations) == 2
+
+
+def test_check_interval_does_not_change_the_result() -> None:
+    every = solution("tree")
+    rarely = GaussSeidelSolver(NODE_SOLVER, tol=1e-9, check_interval=4).solve(
+        network_problem(NETWORKS["tree"])
+    )
+
+    assert torch.equal(rarely.status.num_iterations, every.status.num_iterations)
+    for name in ("value", "density", "order_rate"):
+        assert torch.equal(getattr(rarely, name), getattr(every, name)), name
+
+
+# Batches, transforms, devices and dtypes.
+
+
+def test_batched_scenarios_equal_looped_solves() -> None:
+    # The scenarios ration differently, so they converge after different
+    # numbers of sweeps, and the first one is frozen while the others run.
+    supplier = NETWORKS["tree"]
+    backlog = coefficients(len(supplier))["backlog_cost"]
+    scales = torch.tensor([0.5, 1.0, 2.0], dtype=torch.float64)
+
+    def problem(backlog_cost: torch.Tensor) -> FiniteHorizonProblem:
+        return network_problem(
+            supplier,
+            hamiltonian=OrderRateHamiltonian(
+                1.0, 0.1, backlog_cost, dtype=torch.float64
+            ),
+        )
+
+    batched = SOLVER.solve(problem(scales[:, None] * backlog))
+
+    counts = batched.status.num_iterations.tolist()
+    assert len(set(counts)) > 1
+    for index, scale in enumerate(scales):
+        alone = SOLVER.solve(problem(scale * backlog))
+        assert int(alone.status.num_iterations) == counts[index]
+        for name in ("value", "density", "order_rate"):
+            torch.testing.assert_close(
+                getattr(batched, name)[index],
+                getattr(alone, name),
+                rtol=rounding_tolerance(torch.float64),
+                atol=rounding_tolerance(torch.float64),
+                msg=f"{name} of scenario {index}",
+            )
+
+
+def test_vmap_equals_the_batched_solve() -> None:
+    supplier = NETWORKS["serial"]
+    weights = torch.tensor([0.5, 1.5], dtype=torch.float64)
+    solver = GaussSeidelSolver(UNROLLED_NODES, **UNROLLED)
+
+    def density(weight: torch.Tensor) -> torch.Tensor:
+        return solver.solve(network_problem(supplier, population_weight=weight)).density
+
+    mapped = torch.func.vmap(density)(weights)
+    batched = solver.solve(
+        network_problem(
+            supplier, population_weight=weights[:, None].expand(-1, len(supplier))
+        )
+    ).density
+
+    torch.testing.assert_close(
+        mapped,
+        batched,
+        rtol=rounding_tolerance(torch.float64),
+        atol=rounding_tolerance(torch.float64),
+    )
+
+
+def test_devices_and_dtypes(device: torch.device, dtype: torch.dtype) -> None:
+    supplier = NETWORKS["tree"]
+    # Ten times above the residual that float32 reaches on this game.
+    tol = 1e-3 if dtype == torch.float32 else 1e-9
+    solver = GaussSeidelSolver(FixedPointSolver(tol=tol, max_iter=50), tol=tol)
+
+    result = solver.solve(network_problem(supplier, dtype=dtype, device=device))
+    reference = solution("tree")
+
+    assert bool(result.status.converged)
+    for name in ("value", "density", "order_rate"):
+        field = getattr(result, name)
+        assert field.dtype == dtype, name
+        assert field.device.type == device.type, name
+        error = (field.cpu().double() - getattr(reference, name)).abs().amax()
+        assert float(error) < 100 * tol, name
+
+
+@pytest.mark.gpu
+@pytest.mark.filterwarnings("ignore:Synchronization debug mode is a prototype")
+def test_solve_has_no_synchronising_operator_on_a_gpu() -> None:
+    problem = network_problem(NETWORKS["tree"], device="cuda")
+    solver = GaussSeidelSolver(UNROLLED_NODES, **UNROLLED)
+    solver.solve(problem)
+    torch.cuda.synchronize()
+
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        solver.solve(problem)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+
+
+# Gradients.
+
+
+def test_gradients_of_an_unrolled_solve_are_correct() -> None:
+    # A root that supplies one customer, on a grid with no point at zero.
+    # Every tensor input of the problem is checked: the costs of the
+    # Hamiltonian, the demand, the fill factor, the volatility, the
+    # population weight, the coupling, the initial density and the terminal
+    # cost. Two sweeps pass the stockouts of the root to its customer. The
+    # node solver makes one iteration of one Newton step, since the
+    # gradients of its unrolled iterations are checked in test_fixed_point.
+    grid = Grid(lower=-2.3, upper=2.7, size=6)
+    points = grid.points(dtype=torch.float64)
+    density = torch.exp(-0.5 * (points - 0.4) ** 2)
+    density = density / midpoint(density, spacing=grid.spacing)
+    inputs = tuple(
+        torch.tensor(value, dtype=torch.float64).requires_grad_()
+        for value in (
+            [1.0, 1.5],
+            [0.5, 0.8],
+            [2.0, 1.0],
+            [[0.3], [0.6]],
+            [[0.9], [0.8]],
+            [0.6, 0.5],
+            [1.0, 1.3],
+            [1.5, 2.0],
+            [0.5, -0.5],
+            torch.stack([density, density.flip(-1)]).tolist(),
+            (0.1 * (points - 0.3) ** 2).tolist(),
+        )
+    )
+
+    def solve(*tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        (
+            ordering_cost,
+            deviation_cost,
+            target,
+            demand,
+            fill,
+            volatility,
+            weight,
+            coupling_deviation,
+            mean_weight,
+            initial,
+            terminal,
+        ) = tensors
+        problem = FiniteHorizonProblem(
+            hamiltonian=LinearQuadraticHamiltonian(
+                ordering_cost, deviation_cost, target
+            ),
+            grid=grid,
+            time_grid=TimeGrid(horizon=0.5, steps=2),
+            demand=demand,
+            volatility=volatility,
+            initial_density=initial,
+            terminal_cost=terminal,
+            coupling_cost=MeanTargetCouplingCost(coupling_deviation, mean_weight),
+            fill_factor=fill,
+            network=SupplyNetwork([None, 0]),
+            population_weight=weight,
+        )
+        solver = GaussSeidelSolver(
+            FixedPointSolver(max_iter=1, tol=1e-300, newton_iterations=1),
+            max_iter=2,
+            tol=1e-300,
+        )
+        result = solver.solve(problem)
+        return result.value, result.density, result.order_rate
+
+    assert gradcheck(solve, inputs)
+    assert gradgradcheck(solve, inputs)
+
+
+def test_gradient_of_a_parameter_is_bitwise_repeatable() -> None:
+    def gradient() -> torch.Tensor:
+        weight = nn.Parameter(coefficients(3)["population_weight"])
+        problem = network_problem(NETWORKS["serial"], population_weight=weight)
+        GaussSeidelSolver(UNROLLED_NODES, **UNROLLED).solve(
+            problem
+        ).value.sum().backward()
+        assert weight.grad is not None
+        return weight.grad
+
+    first = gradient()
+
+    assert bool((first[1:] != 0).all())
+    assert torch.equal(gradient(), first)
+
+
+# Budgets.
+
+
+def test_host_syncs_are_one_per_sweep_on_top_of_the_node_solves(
+    host_sync_counter: HostSyncCounter,
+) -> None:
+    supplier = NETWORKS["tree"]
+    levels = max(node_levels(supplier)) + 1
+    problem = network_problem(supplier, coupled=False)
+    node = network_problem([None], coupled=False)
+
+    with host_sync_counter() as node_syncs:
+        GaussSeidelSolver(NODE_SOLVER).solve(node)
+    with host_sync_counter() as every:
+        result = SOLVER.solve(problem)
+    with host_sync_counter() as never:
+        GaussSeidelSolver(UNROLLED_NODES, **UNROLLED).solve(problem)
+
+    # Without a coupling cost every node solve converges at its first
+    # checkpoint, one read, and each sweep adds one read of its own.
+    sweeps = int(result.status.num_iterations)
+    assert node_syncs == ["__bool__"] * 2
+    assert every == ["__bool__"] * (sweeps * (levels + 1))
+    assert never == []
+
+
+def test_operation_count_per_sweep_is_fixed(
+    operation_counter: OperationCounter,
+) -> None:
+    problem = network_problem(NETWORKS["serial"], coupled=False)
+    node = network_problem([None], coupled=False)
+    counts = []
+    for max_iter in (1, 2):
+        with operation_counter() as operations:
+            GaussSeidelSolver(
+                UNROLLED_NODES, max_iter=max_iter, tol=1e-300, check_interval=5
+            ).solve(problem)
+        counts.append(len(operations))
+    with operation_counter() as node_operations:
+        UNROLLED_NODES.solve(independent_problem(node, node.demand, node.fill_factor))
+
+    # A sweep of the serial chain is three node solves, the demand and the
+    # fill factor of each level, the writes of its results, the residual and
+    # the freezing. Shapes fix the count.
+    assert counts[1] - counts[0] - 3 * len(node_operations) == OPERATIONS_PER_SWEEP
+
+
+# Options.
+
+
+@pytest.mark.parametrize(
+    ("options", "error", "match"),
+    [
+        ({"max_iter": 0}, ValueError, "max_iter"),
+        ({"max_iter": 2.0}, TypeError, "max_iter"),
+        ({"tol": 0.0}, ValueError, "tol"),
+        ({"tol": float("nan")}, ValueError, "tol"),
+        ({"check_interval": 0}, ValueError, "check_interval"),
+    ],
+)
+def test_options_are_validated(
+    options: dict[str, Any], error: type[Exception], match: str
+) -> None:
+    with pytest.raises(error, match=match):
+        GaussSeidelSolver(NODE_SOLVER, **options)
+
+
+def test_a_node_solver_of_another_type_is_rejected() -> None:
+    with pytest.raises(TypeError, match="solver to be a Solver"):
+        GaussSeidelSolver(nn.Identity())  # type: ignore[arg-type]
+
+
+def test_a_problem_of_another_type_is_rejected() -> None:
+    with pytest.raises(TypeError, match="FiniteHorizonProblem"):
+        SOLVER.solve(torch.zeros(3))  # type: ignore[arg-type]
+
+
+def test_a_problem_without_a_network_is_rejected() -> None:
+    problem = network_problem([None], network=None)
+
+    with pytest.raises(ValueError, match="the problem has none"):
+        SOLVER.solve(problem)
+
+
+def test_repr_shows_the_node_solver_and_the_options() -> None:
+    text = repr(GaussSeidelSolver(FixedPointSolver(), max_iter=7))
+
+    assert text.startswith(
+        "GaussSeidelSolver(\n  max_iter=7, tol=1e-08, check_interval=1"
+    )
+    assert "(solver): FixedPointSolver(" in text
