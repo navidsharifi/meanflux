@@ -860,3 +860,43 @@ def looped_supplier_values(
         if supplier_node is not None:
             read[..., customer] = values[..., supplier_node]
     return read
+
+
+def sequential_network_solution(
+    supplier: Sequence[int | None],
+    solve_node: Callable[[int, torch.Tensor], tuple[torch.Tensor, ...]],
+    *,
+    population_weight: Sequence[float],
+    spacing: float,
+) -> list[tuple[torch.Tensor, ...]]:
+    r"""Solve a network without rationing one node at a time, leaves first.
+
+    A node is solved once all its customers are, and the orders of its
+    customers, $\sum_{w \in C(v)} \kappa_w \, h \sum_i q^n_{w,i} m^{n+1}_{w,i}$
+    at every time point $n < N_t$ (and $q^{N_t}$ with $m^{N_t}$ at the last
+    one), are added to its demand by `solve_node`. The products are written
+    as an elementwise sum, not as the matrix products of the package.
+
+    Args:
+        supplier: Supplier of each node, `None` for the root.
+        solve_node: Takes a node and the orders of its customers, a path of
+            shape `(Nt + 1,)`, and returns the value, the density and the
+            order rate of that node, each of shape `(Nt + 1, Nx)`.
+        population_weight: Mass $\kappa_w$ of every node.
+        spacing: Grid spacing $h$.
+
+    Returns:
+        The value, the density and the order rate of every node.
+    """
+    levels = node_levels(supplier)
+    solutions: dict[int, tuple[torch.Tensor, ...]] = {}
+    for node in sorted(range(len(supplier)), key=lambda node: -levels[node]):
+        orders: torch.Tensor | float = 0.0
+        for customer, customer_supplier in enumerate(supplier):
+            if customer_supplier == node:
+                _, density, order_rate = solutions[customer]
+                later = torch.cat([density[1:], density[-1:]])
+                flow = spacing * (order_rate * later).sum(dim=-1)
+                orders = orders + population_weight[customer] * flow
+        solutions[node] = solve_node(node, torch.as_tensor(orders))
+    return [solutions[node] for node in range(len(supplier))]

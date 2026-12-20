@@ -7,7 +7,9 @@ solvers run a fixed number of iterations, since the properties hold for
 every iterate of the scheme, converged or not: the density keeps its mass
 and its sign, the value is monotone in the terminal cost and shifts with a
 constant added to it, and a batched solve equals the looped solves. A new
-solver of `FiniteHorizonProblem` joins `SOLVERS`.
+solver of a `FiniteHorizonProblem` of independent nodes joins `SOLVERS`.
+`GaussSeidelSolver` needs a network, and `test_gauss_seidel.py` checks the
+same properties on networks.
 """
 
 from dataclasses import replace

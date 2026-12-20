@@ -8,7 +8,8 @@ device, the node dimension and the batch shape of every tensor, and
 flattens the batch for solves in chunks. A subclass sets its number of
 nodes through `num_nodes`, adds its own functions on the grid through
 `_on_grid`, its paths in time through `_paths` and its own value checks
-through `_check_values`.
+through `_check_values`. `_node_tensors` selects nodes, as
+`_scenario_tensors` selects scenarios, for solves of part of a network.
 
 Three kinds of tensors carry the node dimension $V$. A coefficient per node
 has shape `(*batch, V)`, a path in time `(*batch, V, T)` with `T` one of
@@ -132,6 +133,33 @@ class _NodeProblem(nn.Module):
                 .reshape(batch_shape.numel(), *event)
             )
         return flattened
+
+    def _node_tensors(self, index: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Return every tensor with a node dimension at the nodes of `index`.
+
+        The node dimension is the last of a coefficient per node and the
+        second to last of a path or a function on the grid. Scalars and
+        functions on the grid without a node dimension broadcast over any
+        selection and are left out. The keys are those of `named_parameters`
+        and `named_buffers`, the form that `torch.func.functional_call`
+        takes. Each selection is a copy of the selected nodes only.
+
+        Args:
+            index: Labels of the selected nodes, an int64 tensor of shape
+                `(n,)` on the device of the problem.
+
+        Returns:
+            The selected tensors, with `n` in place of `V`.
+        """
+        selected = {
+            name: tensor.index_select(-1, index)
+            for name, tensor in self._per_node().items()
+            if tensor.dim() > 0
+        }
+        for name, tensor in (self._paths() | self._on_grid()).items():
+            if tensor.dim() > 1:
+                selected[name] = tensor.index_select(-2, index)
+        return selected
 
     def extra_repr(self) -> str:
         """Show the grid, which is a plain attribute."""

@@ -53,7 +53,8 @@ of the result at $T$.
 
 The nodes may carry a `meanflux.SupplyNetwork`. Without one they are
 independent games solved side by side, with the demand and the fill factor
-given.
+given. With one, the given demand and fill factor are the exogenous parts
+of those of each node, and the nodes are solved together.
 
 References:
     J.-M. Lasry and P.-L. Lions (2007). Mean field games. *Japanese Journal
@@ -126,6 +127,9 @@ class FiniteHorizonProblem(_NodeProblem):
         population_weight: Mass $\kappa_v > 0$ of the firms at each node per
             unit mass of firms at its supplier, shape `(*batch, V)` or a
             scalar. Defaults to 1.
+        rationing: Whether, in a network, the stockouts of a supplier lower
+            the fill factor of its customers. Ignored without a network.
+            Defaults to `True`.
         validate: Check that the demand, the volatility and the population
             weight are finite and nonnegative (the weight positive), that
             the fill factor lies in $[0, 1]$, that the initial density is
@@ -187,6 +191,7 @@ class FiniteHorizonProblem(_NodeProblem):
         fill_factor: torch.Tensor | float = 1.0,
         network: SupplyNetwork | None = None,
         population_weight: torch.Tensor | float = 1.0,
+        rationing: bool = True,
         validate: bool = False,
     ) -> None:
         """Register the data of the problem and check it."""
@@ -209,6 +214,10 @@ class FiniteHorizonProblem(_NodeProblem):
                 "Expected network to be a SupplyNetwork or None, "
                 f"got {type(network).__name__}."
             )
+        if not isinstance(rationing, bool):
+            raise TypeError(
+                f"Expected rationing to be a bool, got {type(rationing).__name__}."
+            )
         if network is not None and network.edge_index.device != initial_density.device:
             raise ValueError(
                 f"Expected the network on {initial_density.device}, "
@@ -229,6 +238,7 @@ class FiniteHorizonProblem(_NodeProblem):
             )
         self.time_grid = time_grid
         self.network = network
+        self.rationing = rationing
         for name, function in (
             ("initial_density", initial_density),
             ("terminal_cost", terminal_cost),
@@ -253,8 +263,37 @@ class FiniteHorizonProblem(_NodeProblem):
         return density.shape[-2] if density.dim() > 1 else 1
 
     def extra_repr(self) -> str:
-        """Show the grids, which are plain attributes."""
-        return f"grid={self.grid!r}, time_grid={self.time_grid!r}"
+        """Show the grids, and with a network whether it rations."""
+        grids = f"grid={self.grid!r}, time_grid={self.time_grid!r}"
+        if self.network is None:
+            return grids
+        return f"{grids}, rationing={self.rationing}"
+
+    def _independent_nodes(self) -> "FiniteHorizonProblem":
+        """Return the problem of the same nodes without the network.
+
+        It shares every module and tensor of this problem. An initial
+        density without a node dimension is broadcast to the `V` nodes, a
+        view, so that the problem keeps `V` nodes. A solver of the network
+        solves each of its levels with it under `torch.func.functional_call`,
+        with the tensors of `_node_tensors` and the demand and fill factor
+        of the level.
+        """
+        density = self.initial_density
+        if density.dim() == 1:
+            density = density.expand(self.num_nodes, self.grid.size)
+        return FiniteHorizonProblem(
+            hamiltonian=self.hamiltonian,
+            grid=self.grid,
+            time_grid=self.time_grid,
+            demand=self.demand,
+            volatility=self.volatility,
+            initial_density=density,
+            terminal_cost=self.terminal_cost,
+            coupling_cost=self.coupling_cost,
+            fill_factor=self.fill_factor,
+            population_weight=self.population_weight,
+        )
 
     def _per_node(self) -> dict[str, torch.Tensor]:
         """Return the coefficients per node, the demand being a path here."""

@@ -26,7 +26,7 @@ from meanflux.core import (
 )
 from meanflux.coupling import LocalCouplingCost, MeanTargetCouplingCost
 from meanflux.hamiltonians import LinearQuadraticHamiltonian, OrderRateHamiltonian
-from meanflux.solvers import ErgodicSolver, FixedPointSolver
+from meanflux.solvers import ErgodicSolver, FixedPointSolver, GaussSeidelSolver
 
 __all__ = [
     "CouplingCost",
@@ -36,6 +36,7 @@ __all__ = [
     "FiniteHorizonProblem",
     "FiniteHorizonResult",
     "FixedPointSolver",
+    "GaussSeidelSolver",
     "Grid",
     "Hamiltonian",
     "LinearQuadraticHamiltonian",

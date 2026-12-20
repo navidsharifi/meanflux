@@ -111,7 +111,6 @@ from functools import partial
 from typing import Literal
 
 import torch
-from torch import nn
 
 from meanflux.core._cuda_graphs import capturable, capture_block
 from meanflux.core._validation import positive_float, validate_count
@@ -122,6 +121,7 @@ from meanflux.core.solver_base import Solver
 from meanflux.numerics._tridiagonal_product import transposed_product
 from meanflux.numerics.operators import one_sided_differences, upwind_generator
 from meanflux.numerics.time_steps import fokker_planck_step, hjb_step
+from meanflux.solvers._problem_adapter import _ProblemAdapter
 
 __all__ = ["FixedPointSolver"]
 
@@ -297,7 +297,7 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
         if problem.network is not None:
             raise ValueError(
                 "FixedPointSolver solves independent nodes, and the problem has "
-                "a network. Its orders and rationing are not computed here."
+                "a network. Solve it with GaussSeidelSolver(FixedPointSolver())."
             )
         scenarios = problem.batch_shape.numel()
         if self.chunk_size is None or scenarios <= self.chunk_size:
@@ -643,26 +643,6 @@ class _Scheme:
             0.5 * (forward + backward), self.fill_factor
         )
         return self.time_last(rate)
-
-
-class _ProblemAdapter(nn.Module):
-    """Module that applies a function to the problem it holds.
-
-    `torch.func.functional_call` swaps the tensors of a module for the
-    duration of its `forward` and restores them after. The problem has no
-    `forward`, so this adapter gives it one that runs a solve.
-    """
-
-    def __init__(self, problem: FiniteHorizonProblem) -> None:
-        """Hold `problem` as a submodule."""
-        super().__init__()
-        self.problem = problem
-
-    def forward(
-        self, function: Callable[[FiniteHorizonProblem], FiniteHorizonResult]
-    ) -> FiniteHorizonResult:
-        """Return `function(problem)`."""
-        return function(self.problem)
 
 
 def _time_first(path: torch.Tensor) -> torch.Tensor:

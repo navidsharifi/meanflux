@@ -9,6 +9,11 @@ same solve in chunks of 16 scenarios measures the cost of chunking. On the
 GPU, four iterations with a host read after each are timed eagerly and with
 `cuda_graph=True`, where the solver captures one iteration and replays it.
 
+The workload of `GaussSeidelSolver` is two sweeps over a distribution
+network of 7 nodes in three levels, with 16 scenarios on 201 grid points and
+10 time steps, each level solved by two iterations of `FixedPointSolver`,
+again without a host read.
+
 The workload of `ErgodicSolver` is two iterations of each of its three
 stages on the congestion game with 16 scenarios on 201 grid points, again
 without a host read. On the GPU, four iterations of each stage with a host
@@ -25,11 +30,13 @@ from meanflux import (
     ErgodicSolver,
     FiniteHorizonProblem,
     FixedPointSolver,
+    GaussSeidelSolver,
     Grid,
     LinearQuadraticHamiltonian,
     LocalCouplingCost,
     MeanTargetCouplingCost,
     OrderRateHamiltonian,
+    SupplyNetwork,
     TimeGrid,
 )
 from meanflux.numerics import midpoint
@@ -107,6 +114,40 @@ def test_fixed_point_solver_with_host_reads(
     result = guarded_benchmark(lambda: solver.solve(problem), host_syncs=4)
 
     assert result.density.shape == (SCENARIOS, 1, STEPS + 1, GRID)
+
+
+NETWORK_SCENARIOS = 16
+
+
+def network_problem(device: str) -> FiniteHorizonProblem:
+    """Return the network game of the workload, one scenario per backlog cost."""
+    grid = Grid(lower=-6.0, upper=8.0, size=GRID)
+    points = grid.points(dtype=torch.float64)
+    density = torch.exp(-0.5 * (points - 2.0) ** 2)
+    density = density / midpoint(density, spacing=grid.spacing)
+    network = SupplyNetwork.distribution([2, 2])
+    backlog = torch.linspace(1.0, 4.0, NETWORK_SCENARIOS, dtype=torch.float64)
+    backlog = backlog[:, None].expand(-1, network.num_nodes)
+    leaves = torch.tensor([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], dtype=torch.float64)
+    return FiniteHorizonProblem(
+        hamiltonian=OrderRateHamiltonian(1.0, 0.1, backlog, dtype=torch.float64),
+        grid=grid,
+        time_grid=TimeGrid(horizon=1.0, steps=STEPS),
+        demand=leaves[:, None],
+        volatility=0.6,
+        initial_density=density,
+        coupling_cost=LocalCouplingCost(0.5, dtype=torch.float64),
+        network=network,
+    ).to(device)
+
+
+def test_gauss_seidel_solver(guarded_benchmark: GuardedBenchmark) -> None:
+    problem = network_problem(DEVICE)
+    solver = GaussSeidelSolver(SOLVER, max_iter=2, tol=1e-300, check_interval=5)
+
+    result = guarded_benchmark(lambda: solver.solve(problem), host_syncs=0)
+
+    assert result.density.shape == (NETWORK_SCENARIOS, 7, STEPS + 1, GRID)
 
 
 ERGODIC_SCENARIOS = 16

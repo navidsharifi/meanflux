@@ -43,6 +43,7 @@ from meanflux import (
     ErgodicSolver,
     FiniteHorizonProblem,
     FixedPointSolver,
+    GaussSeidelSolver,
     Grid,
     LinearQuadraticHamiltonian,
     LocalCouplingCost,
@@ -319,12 +320,36 @@ def module_inputs_finite_horizon_problem(device: torch.device) -> list[ModuleInp
             ),
             desc="network",
         ),
+        ModuleInput(
+            lambda: FiniteHorizonProblem(
+                hamiltonian=OrderRateHamiltonian(
+                    *(nodes(value, device) for value in (1.0, 0.1, 1.0))
+                ),
+                grid=grid,
+                time_grid=TimeGrid(horizon=1.0, steps=4),
+                demand=nn.Parameter(torch.full((3, 5), 0.5, device=device)),
+                volatility=nodes(0.5, device),
+                initial_density=density.expand(3, -1).clone(),
+                terminal_cost=nn.Parameter(
+                    torch.linspace(0.0, 1.0, 9, device=device).expand(3, -1).clone()
+                ),
+                fill_factor=nn.Parameter(torch.full((3, 1), 0.9, device=device)),
+                network=SupplyNetwork([None, 0, 0], device=device),
+                population_weight=nodes(0.5, device),
+            ),
+            desc="network-parameters",
+        ),
     ]
 
 
 def parameter(value: float, device: torch.device) -> nn.Parameter:
     """Return a coefficient of one node as a parameter of shape `(1,)`."""
     return nn.Parameter(torch.full((1,), value, device=device))
+
+
+def nodes(value: float, device: torch.device) -> nn.Parameter:
+    """Return a coefficient of three nodes as a parameter of shape `(3,)`."""
+    return nn.Parameter(torch.full((3,), value, device=device))
 
 
 def path(value: float, device: torch.device) -> nn.Parameter:
@@ -364,6 +389,24 @@ def module_inputs_fixed_point_solver(device: torch.device) -> list[ModuleInput]:
     ]
 
 
+def module_inputs_gauss_seidel_solver(device: torch.device) -> list[ModuleInput]:
+    problems = module_inputs_finite_horizon_problem(device)
+    return [
+        ModuleInput(
+            lambda: GaussSeidelSolver(FixedPointSolver(max_iter=2), max_iter=2),
+            forward_input=(problems[5].constructor(),),
+            desc="network",
+        ),
+        ModuleInput(
+            lambda: GaussSeidelSolver(
+                FixedPointSolver(relaxation=0.5, max_iter=2), max_iter=2
+            ),
+            forward_input=(problems[6].constructor(),),
+            desc="every-coefficient-a-parameter",
+        ),
+    ]
+
+
 module_db: list[ModuleInfo] = [
     ModuleInfo(ErgodicProblem, module_inputs_func=module_inputs_ergodic_problem),
     ModuleInfo(ErgodicSolver, module_inputs_func=module_inputs_ergodic_solver),
@@ -371,6 +414,7 @@ module_db: list[ModuleInfo] = [
         FiniteHorizonProblem, module_inputs_func=module_inputs_finite_horizon_problem
     ),
     ModuleInfo(FixedPointSolver, module_inputs_func=module_inputs_fixed_point_solver),
+    ModuleInfo(GaussSeidelSolver, module_inputs_func=module_inputs_gauss_seidel_solver),
     ModuleInfo(
         LinearQuadraticHamiltonian,
         module_inputs_func=module_inputs_linear_quadratic_hamiltonian,
