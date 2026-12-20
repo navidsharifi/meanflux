@@ -135,10 +135,14 @@ Every figure on this site is drawn in the browser from data that
     number of iterations reads nothing back from the GPU and can be
     captured whole in a CUDA graph, and with `cuda_graph=True` a solve
     that stops on its tolerance replays the iterations between two host
-    reads from one graph. `ErgodicSolver` solves the stationary
+    reads from one graph. `NewtonSolver` solves the same system by
+    Newton's method on the HJB equations of all time steps, with GMRES
+    steps and a line search, and converges where the fixed point needs a
+    tuned relaxation. `ErgodicSolver` solves the stationary
     game by Newton's method on the value, the stationary density and the
-    ergodic constant, and takes the same option. Both stop on the residual
-    of the discrete system and freeze each scenario once it converges.
+    ergodic constant, with the `cuda_graph` option of the fixed point. All
+    three stop on the residual of the discrete system and freeze each
+    scenario once it converges.
 
     [:octicons-arrow-right-24: `meanflux.solvers`](api/solvers.md)
 

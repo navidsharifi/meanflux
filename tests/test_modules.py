@@ -48,6 +48,7 @@ from meanflux import (
     LinearQuadraticHamiltonian,
     LocalCouplingCost,
     MeanTargetCouplingCost,
+    NewtonSolver,
     OrderRateHamiltonian,
     SupplyNetwork,
     TimeGrid,
@@ -417,6 +418,32 @@ def module_inputs_fixed_point_solver(device: torch.device) -> list[ModuleInput]:
     ]
 
 
+def module_inputs_newton_solver(device: torch.device) -> list[ModuleInput]:
+    problems = module_inputs_finite_horizon_problem(device)
+    return [
+        ModuleInput(
+            lambda: NewtonSolver(max_iter=2),
+            forward_input=(problems[2].constructor(),),
+            desc="coupled",
+        ),
+        ModuleInput(
+            lambda: NewtonSolver(max_iter=1, gmres_iterations=2),
+            forward_input=(problems[1].constructor(),),
+            desc="parameters",
+        ),
+        ModuleInput(
+            lambda: NewtonSolver(max_iter=2, gmres_iterations=2),
+            forward_input=(problems[3].constructor(),),
+            desc="every-coefficient-a-parameter",
+        ),
+        ModuleInput(
+            lambda: NewtonSolver(max_iter=2),
+            forward_input=(problems[4].constructor(),),
+            desc="order-rate-parameters",
+        ),
+    ]
+
+
 def module_inputs_gauss_seidel_solver(device: torch.device) -> list[ModuleInput]:
     problems = module_inputs_finite_horizon_problem(device)
     ergodic_problems = module_inputs_ergodic_problem(device)
@@ -443,6 +470,11 @@ def module_inputs_gauss_seidel_solver(device: torch.device) -> list[ModuleInput]
             forward_input=(ergodic_problems[3].constructor(),),
             desc="ergodic-every-coefficient-a-parameter",
         ),
+        ModuleInput(
+            lambda: GaussSeidelSolver(NewtonSolver(max_iter=2), max_iter=2),
+            forward_input=(problems[6].constructor(),),
+            desc="newton-every-coefficient-a-parameter",
+        ),
     ]
 
 
@@ -463,6 +495,7 @@ module_db: list[ModuleInfo] = [
         MeanTargetCouplingCost,
         module_inputs_func=module_inputs_mean_target_coupling_cost,
     ),
+    ModuleInfo(NewtonSolver, module_inputs_func=module_inputs_newton_solver),
     ModuleInfo(
         OrderRateHamiltonian, module_inputs_func=module_inputs_order_rate_hamiltonian
     ),

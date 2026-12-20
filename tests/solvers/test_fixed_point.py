@@ -1144,7 +1144,7 @@ ONE_ITERATION: dict[str, Any] = {"max_iter": 1, "tol": 1e-300, "check_interval":
 def test_peak_memory_of_a_solve_stays_within_twelve_and_a_half_trajectories(
     scenarios: int, steps: int
 ) -> None:
-    # Measured 11.1 and 11.8 trajectories, the same on the CPU and the GPU.
+    # Measured 10.2 and 10.8 trajectories, the same on the CPU and the GPU.
     # The state of a solve is two trajectories, and the residual over all
     # time points adds the rest.
     problem = memory_problem(scenarios, steps)
@@ -1163,8 +1163,8 @@ def test_peak_memory_of_a_solve_stays_within_twelve_and_a_half_trajectories(
 def test_peak_memory_of_a_chunked_solve_stays_within_three_outputs_and_a_chunk(
     scenarios: int, steps: int, chunk_size: int
 ) -> None:
-    # Measured 192.9 and 148.2 trajectories of one scenario: the three
-    # outputs of every scenario, and 12.1 and 12.5 for each scenario of the
+    # Measured 185.6 and 140.6 trajectories of one scenario: the three
+    # outputs of every scenario, and 11.2 and 11.6 for each scenario of the
     # chunk being solved, the peak of a solve of that size.
     problem = memory_problem(scenarios, steps)
 
@@ -1462,7 +1462,7 @@ def test_operation_count_per_iteration_with_aitken_is_fixed(
 def test_peak_memory_of_a_solve_with_aitken_stays_within_thirteen_and_a_half(
     scenarios: int, steps: int
 ) -> None:
-    # Measured 12.1 and 12.8 trajectories, one more than the plain solve:
+    # Measured 11.2 and 11.8 trajectories, one more than the plain solve:
     # the gap, which the state carries next to the pair.
     problem = memory_problem(scenarios, steps)
 

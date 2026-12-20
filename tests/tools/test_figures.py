@@ -39,6 +39,9 @@ from tools.figures import (
 from tools.figures.__main__ import main
 
 SCRIPT = Path(__file__).parents[2] / "docs" / "javascripts" / "figures.js"
+# The residual figure after one iteration only, for the tests that do not
+# read it.
+ONE_ITERATION = {"NewtonSolver": (1,), "FixedPointSolver": (1,)}
 CPU = torch.device("cpu")
 SMALL_GAME = replace(CONGESTION, coupling=1.0)
 SMALL_COST_PAIRS = ((0.1, 1.9), (1.0, 1.0), (1.5, 0.5))
@@ -82,6 +85,7 @@ def test_every_figure_writes_one_json_file(
     # The sweeps over chunk sizes and grids are checked by their own tests.
     monkeypatch.setattr(solvers, "_CHUNK_SIZES", (64,))
     monkeypatch.setattr(solvers, "_REFINEMENTS", ((71, 10),))
+    monkeypatch.setattr(solvers, "_RESIDUAL_COUNTS", ONE_ITERATION)
     monkeypatch.setattr(coupling, "_CONGESTION_GAME", CONGESTION)
     monkeypatch.setattr(coupling, "_CONGESTION_COSTS", (2.0,))
     for name, value in SMALL_ERGODIC.items():
@@ -532,6 +536,7 @@ def solver_figure() -> dict[str, Any]:
         patch.setattr(solvers, "_RELAXATIONS", (1.0,))
         patch.setattr(solvers, "_CHUNK_SIZES", (64, 32))
         patch.setattr(solvers, "_REFINEMENTS", ((71, 10), (141, 20)))
+        patch.setattr(solvers, "_RESIDUAL_COUNTS", ONE_ITERATION)
         return solvers.figure()
 
 
@@ -607,7 +612,7 @@ def test_chunks_trade_memory_for_operations(solver_figure: dict[str, Any]) -> No
     assert (whole["chunk_size"], whole["chunks"]) == (64, 1)
     assert (halves["chunk_size"], halves["chunks"]) == (32, 2)
     # The peak of a whole solve, within the budget of 12.5 trajectories.
-    assert 11.0 * 64 < whole["peak"] <= 12.5 * 64
+    assert 10.0 * 64 < whole["peak"] <= 12.5 * 64
     # The outputs of every scenario and the peak of a solve of one chunk.
     assert outputs < halves["peak"] <= outputs + 13 * 32
     # Each chunk costs a solve of its size and three copies, and the
@@ -642,6 +647,75 @@ def test_refined_solves_converge_to_the_closed_form_at_first_order(
         assert order == pytest.approx(
             math.log2(coarse["errors"][name] / fine["errors"][name]), abs=0.01
         )
+
+
+@pytest.fixture(scope="module")
+def residual_figure() -> dict[str, Any]:
+    """Return the residual figure at two budgets of Newton's method.
+
+    The fixed point is followed at one budget, half the largest of the site.
+    """
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            solvers,
+            "_RESIDUAL_COUNTS",
+            {"NewtonSolver": (4, 10), "FixedPointSolver": (16,)},
+        )
+        return solvers.residuals()
+
+
+def test_residual_figure_holds_newton_and_the_three_modes_of_the_fixed_point(
+    residual_figure: dict[str, Any],
+) -> None:
+    data = residual_figure
+    costs = data["congestion_costs"]
+    modes = [
+        (series["solver"], series["relaxation"], series["acceleration"])
+        for series in data["series"]
+    ]
+
+    assert (data["size"], data["steps"], data["horizon"]) == (41, 8, 1.0)
+    assert costs == [2.0, 8.0, 32.0]
+    assert modes == [
+        ("NewtonSolver", 1.0, None),
+        ("FixedPointSolver", 1.0, None),
+        ("FixedPointSolver", 0.5, None),
+        ("FixedPointSolver", 1.0, "aitken"),
+    ]
+    for series in data["series"]:
+        assert len(series["residual"]) == len(series["iterations"])
+        assert all(len(row) == len(costs) for row in series["residual"])
+    newton, plain, _, aitken = data["series"]
+    # An iteration of Newton's method is ten GMRES iterations of two sweeps
+    # each, and Aitken's rule adds a few operations to a plain iteration.
+    assert newton["operations"] > 2 * plain["operations"]
+    assert plain["operations"] < aitken["operations"] < plain["operations"] + 50
+
+
+def test_newton_reaches_the_level_where_the_fixed_point_does_not(
+    residual_figure: dict[str, Any],
+) -> None:
+    # The claims of the caption on the solver page.
+    level = residual_figure["level"]
+    newton, plain, damped, aitken = residual_figure["series"]
+
+    assert level == 1e-10
+    assert newton["iterations"] == [4, 10]
+    # Four iterations solve the weakest congestion, ten every one.
+    assert [value < level for value in newton["residual"][0]] == [True, False, False]
+    assert all(value < level for value in newton["residual"][1])
+    # After 16 iterations the plain iteration has not converged from the
+    # second cost on, and a relaxation of one half not at the third.
+    (plain_row,), (damped_row,), (aitken_row,) = (
+        plain["residual"],
+        damped["residual"],
+        aitken["residual"],
+    )
+    assert level < plain_row[0] < 0.1
+    assert min(plain_row[1:]) > 1.0
+    assert damped_row[1] < 1e-2 < 1.0 < damped_row[2]
+    # Aitken's rule lowers the residual on every cost, slowly on the last.
+    assert aitken_row[0] < level < aitken_row[1] < 1e-4 < aitken_row[2] < 0.1
 
 
 def test_newton_residual_falls_quadratically_to_rounding() -> None:
@@ -1110,4 +1184,48 @@ def test_browser_helper_gives_round_linear_ticks_from_zero() -> None:
         [0, 0.5, 1],
         [0, 0.1, 0.2, 0.3],
         [0, 2, 4, 6, 8],
+    ]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_browser_helper_finds_the_first_budget_below_a_level() -> None:
+    check = f"""
+    const figures = require({json.dumps(str(SCRIPT))});
+    const iterations = [1, 2, 4, 8];
+    console.log(JSON.stringify([
+      figures.firstBelow(iterations, [1, 1e-3, 1e-11, 1e-14], 1e-10),
+      figures.firstBelow(iterations, [1e-12, 1, 1, 1], 1e-10),
+      figures.firstBelow(iterations, [1, 1, 1, 1e-10], 1e-10),
+      figures.firstBelow([], [], 1e-10),
+    ]));
+    """
+
+    result = subprocess.run(
+        ["node", "-e", check], capture_output=True, encoding="utf-8", check=True
+    )
+
+    # The level itself is not below the level.
+    assert json.loads(result.stdout) == [4, 1, None, None]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_browser_helper_names_a_solver_with_its_relaxation() -> None:
+    series = [
+        {"solver": "NewtonSolver", "relaxation": 1.0, "acceleration": None},
+        {"solver": "FixedPointSolver", "relaxation": 0.5, "acceleration": None},
+        {"solver": "FixedPointSolver", "relaxation": 1.0, "acceleration": "aitken"},
+    ]
+    check = f"""
+    const figures = require({json.dumps(str(SCRIPT))});
+    console.log(JSON.stringify({json.dumps(series)}.map(figures.solverLabel)));
+    """
+
+    result = subprocess.run(
+        ["node", "-e", check], capture_output=True, encoding="utf-8", check=True
+    )
+
+    assert json.loads(result.stdout) == [
+        "Newton",
+        "fixed point, ω = 0.5",
+        "fixed point, ω by Aitken's rule",
     ]

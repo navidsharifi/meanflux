@@ -20,7 +20,7 @@ import torch
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from meanflux import FiniteHorizonResult, FixedPointSolver
+from meanflux import FiniteHorizonResult, FixedPointSolver, NewtonSolver
 from meanflux.core import Solver
 from meanflux.numerics import midpoint
 from tests.instances import BATCHES, INSTANCES, Instance, batch_key, batched_problem
@@ -38,6 +38,11 @@ SOLVERS: dict[str, Solver[Any, FiniteHorizonResult]] = {
     # Three iterations, so two relaxations come from Aitken's rule.
     "FixedPointSolver-aitken": FixedPointSolver(
         acceleration="aitken", max_iter=3, tol=1e-300, newton_iterations=8
+    ),
+    # Two GMRES iterations, so the Newton steps are inexact and the line
+    # search has steps to shorten.
+    "NewtonSolver": NewtonSolver(
+        max_iter=2, tol=1e-300, gmres_iterations=2, newton_iterations=8
     ),
 }
 """Every finite-horizon solver, with a fixed number of iterations, by name."""
