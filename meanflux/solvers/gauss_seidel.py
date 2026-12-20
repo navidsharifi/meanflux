@@ -28,6 +28,18 @@ $\pi$ is `meanflux.numerics.lower_partial_moment` at zero, so the demand
 and the fill factor agree with `meanflux.coupling.order_flow` and
 `meanflux.coupling.fill_factor`.
 
+The nodes of a `meanflux.core.ErgodicProblem` are coupled in the same way
+in the stationary regime, where nothing depends on time,
+
+$$
+D_v = d_v + \sum_{w \in C(v)} \kappa_w \, h \sum_i q_{w,i} \, m_{w,i} ,
+\qquad \varphi_w = \varphi_w^0 \big(1 - \pi(m_{s(w)})\big) ,
+$$
+
+with the stationary density $m_w$ and the order rate $q_w$ of the relative
+value of node $w$. The solver handles a stationary solution as a trajectory
+of one time point, so both problems share one iteration.
+
 The nodes of one level of the tree are not coupled to each other, so a
 level is a problem of independent nodes, which the node solver solves in
 one call. A sweep runs from the deepest level to the root. Each level is
@@ -47,11 +59,12 @@ the levels. Convergence is tracked per scenario with
 `meanflux.core.ConvergenceStatus`, and a converged scenario is frozen.
 
 A sweep costs one solve of every node, in as many calls of the node solver
-as the network has levels, each started from the initial density. The
-solver holds the outputs of the current and of the previous sweep, six
-trajectories of shape `(*batch, V, Nt + 1, Nx)`, on top of the peak of one
-level solve, and two more for a moment while the outputs of the levels are
-put in the order of the nodes.
+as the network has levels, each started as the node solver starts. The
+solver holds the outputs of the current and of the previous sweep on top
+of the peak of one level solve, and two more fields for a moment while the
+outputs of the levels are put in the order of the nodes. Over a finite
+horizon a field is a trajectory of shape `(*batch, V, Nt + 1, Nx)` and a
+sweep has three, so the solver holds six of them and eight for a moment.
 
 References:
     Y. Achdou and Z. Kobeissi (2021). Mean field games of controls: finite
@@ -61,12 +74,15 @@ References:
     methods. *SIAM Journal on Numerical Analysis*, 48(3), 1136-1162.
 """
 
+import dataclasses
 import math
+from typing import TypeVar
 
 import torch
 
 from meanflux.core._validation import positive_float, validate_count
 from meanflux.core.convergence import ConvergenceStatus
+from meanflux.core.ergodic import ErgodicProblem, ErgodicResult
 from meanflux.core.finite_horizon import FiniteHorizonProblem, FiniteHorizonResult
 from meanflux.core.grid import Grid
 from meanflux.core.network import SupplyNetwork
@@ -77,21 +93,24 @@ from meanflux.solvers._problem_adapter import _ProblemAdapter
 
 __all__ = ["GaussSeidelSolver"]
 
-_Trajectories = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+_ProblemT = TypeVar("_ProblemT", FiniteHorizonProblem, ErgodicProblem)
+_ResultT = TypeVar("_ResultT", FiniteHorizonResult, ErgodicResult)
 
 
-class GaussSeidelSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
+class GaussSeidelSolver(Solver[_ProblemT, _ResultT]):
     r"""Block Gauss-Seidel sweeps over the levels of a supply network.
 
     The algorithm of the module description. The solver holds the node
-    solver and Python options only. One sweep costs a solve of every node,
-    so by default it reads the convergence flags on the host after every
-    sweep, one synchronisation each, on top of those of the node solver.
+    solver and Python options only, and it solves the problems that its
+    node solver solves. One sweep costs a solve of every node, so by
+    default it reads the convergence flags on the host after every sweep,
+    one synchronisation each, on top of those of the node solver.
 
     Args:
-        solver: Solver of a `meanflux.core.FiniteHorizonProblem` of
-            independent nodes, for example `meanflux.FixedPointSolver`. Its
-            tolerance applies to the equations of every node.
+        solver: Solver of independent nodes, `meanflux.FixedPointSolver`
+            for a `meanflux.core.FiniteHorizonProblem` and
+            `meanflux.ErgodicSolver` for a `meanflux.core.ErgodicProblem`.
+            Its tolerance applies to the equations of every node.
         max_iter: Maximum number of sweeps, at least 1.
         tol: Positive tolerance on the change of the fill factor over a
             sweep.
@@ -131,11 +150,31 @@ class GaussSeidelSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
         True
         >>> result.density.shape
         torch.Size([3, 21, 61])
+
+        The stationary regime of the same chain, with the long-run average
+        cost of a firm at every node.
+
+        >>> from meanflux import ErgodicProblem, ErgodicSolver
+        >>> stationary = ErgodicProblem(
+        ...     hamiltonian=OrderRateHamiltonian(1.0, 0.1, 1.0, dtype=torch.float64),
+        ...     grid=grid,
+        ...     demand=torch.tensor([0.0, 0.0, 1.0], dtype=torch.float64),
+        ...     volatility=0.5,
+        ...     network=SupplyNetwork.serial(3),
+        ... )
+        >>> solver = GaussSeidelSolver(ErgodicSolver(tol=1e-10), tol=1e-10)
+        >>> result = solver.solve(stationary)
+        >>> bool(result.status.converged)
+        True
+        >>> result.ergodic_constant.shape
+        torch.Size([3])
     """
+
+    solver: Solver[_ProblemT, _ResultT]
 
     def __init__(
         self,
-        solver: Solver[FiniteHorizonProblem, FiniteHorizonResult],
+        solver: Solver[_ProblemT, _ResultT],
         *,
         max_iter: int = 50,
         tol: float = 1e-8,
@@ -161,26 +200,30 @@ class GaussSeidelSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
             f"check_interval={self.check_interval}"
         )
 
-    def forward(self, problem: FiniteHorizonProblem) -> FiniteHorizonResult:
+    def forward(self, problem: _ProblemT) -> _ResultT:
         """Solve the discrete system of the network of `problem`.
 
         Args:
-            problem: The finite-horizon game of the nodes of a network.
+            problem: The game of the nodes of a network, over a finite
+                horizon or ergodic.
 
         Returns:
-            The value function, the density and the order rate at every time
-            point, shape `(*batch, V, Nt + 1, Nx)` in the dtype of the
-            problem, and the convergence status per scenario, which counts
-            sweeps.
+            The result of the node solver for every node, in the dtype of
+            the problem: the value function, the density and the order rate
+            at every time point, shape `(*batch, V, Nt + 1, Nx)`, or their
+            stationary counterparts, shape `(*batch, V, Nx)`, with the
+            ergodic constants, shape `(*batch, V)`. The convergence status
+            per scenario counts sweeps.
 
         Raises:
-            TypeError: If `problem` is not a `FiniteHorizonProblem`.
+            TypeError: If `problem` is neither a `FiniteHorizonProblem` nor
+                an `ErgodicProblem`.
             ValueError: If `problem` has no network.
         """
-        if not isinstance(problem, FiniteHorizonProblem):
+        if not isinstance(problem, (FiniteHorizonProblem, ErgodicProblem)):
             raise TypeError(
-                "Expected problem to be a FiniteHorizonProblem, "
-                f"got {type(problem).__name__}."
+                "Expected problem to be a FiniteHorizonProblem or an "
+                f"ErgodicProblem, got {type(problem).__name__}."
             )
         network = problem.network
         if network is None:
@@ -188,60 +231,50 @@ class GaussSeidelSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
                 "GaussSeidelSolver solves a network, and the problem has none. "
                 "Solve independent nodes with the node solver itself."
             )
-        initial = problem.initial_density
-        work = working_dtype(initial)
-        batch_shape = problem.batch_shape
-        stockouts = initial.new_zeros(
-            (*batch_shape, problem.time_grid.size, network.num_nodes), dtype=work
+        work = working_dtype(problem.volatility)
+        batch_shape: torch.Size = problem.batch_shape
+        stockouts = problem.volatility.new_zeros(
+            (*batch_shape, _num_time_points(problem), network.num_nodes), dtype=work
         )
         status = ConvergenceStatus.start(
-            initial.new_full(batch_shape, math.inf, dtype=work), tol=self.tol
+            problem.volatility.new_full(batch_shape, math.inf, dtype=work),
+            tol=self.tol,
         )
         adapter = _ProblemAdapter(problem._independent_nodes())
         levels = _levels(network)
         # Position of every node among the nodes of the levels, deepest first.
         placement = torch.argsort(torch.cat(levels[::-1]))
-        trajectories: _Trajectories | None = None
+        solution: _ResultT | None = None
         for iteration in range(self.max_iter):
             swept, swept_stockouts, solved = self._sweep(
                 adapter, problem, levels, placement, stockouts
             )
             if problem.rationing:
                 # The fill factor is linear in the stockouts of the suppliers.
-                change = _time_by_node(problem.fill_factor) * network.gather_supplier(
-                    swept_stockouts - stockouts
-                )
+                change = _time_by_node(
+                    problem.fill_factor, problem
+                ) * network.gather_supplier(swept_stockouts - stockouts)
                 gap = change.abs().amax(dim=(-2, -1))
             else:
                 gap = torch.zeros_like(status.residual)
             residual = torch.where(solved, gap, math.inf)
-            if trajectories is None:
-                trajectories = swept
-            else:
-                value, density, order_rate = (
-                    status.freeze(previous, current)
-                    for previous, current in zip(trajectories, swept, strict=True)
-                )
-                trajectories = (value, density, order_rate)
+            solution = swept if solution is None else _freeze(status, solution, swept)
             stockouts = status.freeze(stockouts, swept_stockouts)
             status = status.update(residual, tol=self.tol)
             del swept, swept_stockouts
             if status.should_stop(iteration, check_interval=self.check_interval):
                 break
-        assert trajectories is not None
-        value, density, order_rate = trajectories
-        return FiniteHorizonResult(
-            value=value, density=density, order_rate=order_rate, status=status
-        )
+        assert solution is not None
+        return dataclasses.replace(solution, status=status)
 
     def _sweep(
         self,
-        adapter: _ProblemAdapter,
-        problem: FiniteHorizonProblem,
+        adapter: _ProblemAdapter[_ProblemT],
+        problem: _ProblemT,
         levels: list[torch.Tensor],
         placement: torch.Tensor,
         stockouts: torch.Tensor,
-    ) -> tuple[_Trajectories, torch.Tensor, torch.Tensor]:
+    ) -> tuple[_ResultT, torch.Tensor, torch.Tensor]:
         """Solve every level once, from the deepest to the root.
 
         The outputs of the levels are concatenated and put in the order of
@@ -255,58 +288,60 @@ class GaussSeidelSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
             placement: Position of every node among the nodes of the levels
                 from the deepest to the root.
             stockouts: Stockout probability of every node from the previous
-                sweep, shape `(*batch, Nt + 1, V)`.
+                sweep, shape `(*batch, T, V)` with `T` time points, one for
+                an ergodic problem.
 
         Returns:
-            The value, the density and the order rate of every node, the
-            stockouts of the sweep, and whether the node solver converged
-            on every level, per scenario.
+            The result of the node solver for every node, with the status
+            of its last call, which is not read. Then the stockouts of the
+            sweep, and whether the node solver converged on every level,
+            per scenario.
         """
         network = problem.network
         assert network is not None
         nodes = adapter.problem
-        dtype = problem.initial_density.dtype
+        dtype = problem.volatility.dtype
         supplied = torch.rsub(network.gather_supplier(stockouts), 1.0)
         orders = torch.zeros_like(stockouts)
         swept_stockouts = stockouts
         solved = torch.ones(
             stockouts.shape[:-2], dtype=torch.bool, device=stockouts.device
         )
-        outputs: tuple[list[torch.Tensor], ...] = ([], [], [])
+        outputs: dict[str, list[torch.Tensor]] = {}
         for index in reversed(levels):
             tensors = nodes._node_tensors(index)
             flow = network.sum_customers(orders).index_select(-1, index)
             demand = tensors.get("demand", nodes.demand)
-            tensors["demand"] = (demand + flow.transpose(-1, -2)).to(dtype)
+            tensors["demand"] = (demand + _node_input(flow, problem)).to(dtype)
             if problem.rationing:
                 fill = tensors.get("fill_factor", nodes.fill_factor)
-                supply = supplied.index_select(-1, index).transpose(-1, -2)
+                supply = _node_input(supplied.index_select(-1, index), problem)
                 tensors["fill_factor"] = (fill * supply).to(dtype)
             weight = tensors.get("population_weight", nodes.population_weight)
-            result: FiniteHorizonResult = torch.func.functional_call(
+            result: _ResultT = torch.func.functional_call(
                 adapter,
                 {f"problem.{name}": tensor for name, tensor in tensors.items()},
                 (self.solver.solve,),
             )
-            level_orders, level_stockouts = _aggregates(
-                result.order_rate, result.density, grid=problem.grid
-            )
+            level_orders, level_stockouts = _aggregates(result, grid=problem.grid)
             if weight.dim() > 0:
                 weight = weight.unsqueeze(-2)
             orders = orders.index_copy(-1, index, weight * level_orders)
             swept_stockouts = swept_stockouts.index_copy(-1, index, level_stockouts)
             solved = solved & result.status.converged
-            fields = (result.value, result.density, result.order_rate)
-            for parts, field in zip(outputs, fields, strict=True):
-                parts.append(field)
-            del result, fields
-        swept: list[torch.Tensor] = []
-        for parts in outputs:
-            swept.append(torch.cat(parts, dim=-3).index_select(-3, placement))
+            for name in _field_names(result):
+                outputs.setdefault(name, []).append(getattr(result, name))
+        # The node dimension follows the batch dimensions in every field.
+        node_dim = solved.dim()
+        fields = {}
+        for name, parts in outputs.items():
+            fields[name] = torch.cat(parts, dim=node_dim).index_select(
+                node_dim, placement
+            )
             # Each field is freed as soon as it is in place.
             parts.clear()
-        value, density, order_rate = swept
-        return (value, density, order_rate), swept_stockouts, solved
+        swept = dataclasses.replace(result, status=result.status, **fields)
+        return swept, swept_stockouts, solved
 
 
 def _levels(network: SupplyNetwork) -> list[torch.Tensor]:
@@ -327,27 +362,84 @@ def _levels(network: SupplyNetwork) -> list[torch.Tensor]:
     return levels
 
 
+def _field_names(result: FiniteHorizonResult | ErgodicResult) -> list[str]:
+    """Return the names of the tensor fields of a result, the status left out."""
+    return [
+        field.name for field in dataclasses.fields(result) if field.name != "status"
+    ]
+
+
+def _freeze(
+    status: ConvergenceStatus, previous: _ResultT, current: _ResultT
+) -> _ResultT:
+    """Return `previous` for the converged scenarios and `current` for the others."""
+    fields = {
+        name: status.freeze(getattr(previous, name), getattr(current, name))
+        for name in _field_names(current)
+    }
+    return dataclasses.replace(current, status=current.status, **fields)
+
+
+def _num_time_points(problem: FiniteHorizonProblem | ErgodicProblem) -> int:
+    """Return the number of time points of the couplings, one if stationary."""
+    if isinstance(problem, ErgodicProblem):
+        return 1
+    return problem.time_grid.size
+
+
+def _node_input(
+    values: torch.Tensor, problem: FiniteHorizonProblem | ErgodicProblem
+) -> torch.Tensor:
+    """Return values of shape `(*batch, T, n)` as a demand of `problem`.
+
+    The demand and the fill factor of a finite-horizon problem are paths in
+    time, shape `(*batch, n, T)`, and those of an ergodic problem are
+    coefficients per node, shape `(*batch, n)`.
+    """
+    if isinstance(problem, ErgodicProblem):
+        return values.squeeze(-2)
+    return values.transpose(-1, -2)
+
+
+def _time_by_node(
+    values: torch.Tensor, problem: FiniteHorizonProblem | ErgodicProblem
+) -> torch.Tensor:
+    """Return a demand or a fill factor of `problem` as `(*batch, T, V)`.
+
+    The inverse of `_node_input`. A scalar is returned as it is.
+    """
+    if values.dim() == 0:
+        return values
+    if isinstance(problem, ErgodicProblem):
+        return values.unsqueeze(-2)
+    return values.transpose(-1, -2)
+
+
 def _aggregates(
-    order_rate: torch.Tensor, density: torch.Tensor, *, grid: Grid
+    result: FiniteHorizonResult | ErgodicResult, *, grid: Grid
 ) -> tuple[torch.Tensor, torch.Tensor]:
     r"""Return the orders and the stockouts of nodes at every time point.
 
     Point $n$ pairs the order rate at $t_n$ with the density at $t_{n+1}$,
     and the last point pairs both at $T$, a value that the demand never
-    reads.
+    reads. A stationary solution has that last point only.
 
     Args:
-        order_rate: Order rate of the nodes, shape `(*batch, n, Nt + 1, Nx)`.
-        density: Density of the nodes, of the same shape.
+        result: Solution of `n` nodes, with an order rate and a density of
+            shape `(*batch, n, Nt + 1, Nx)`, or `(*batch, n, Nx)` for a
+            stationary one.
         grid: Grid of the inventory.
 
     Returns:
         The orders $h \sum_i q^n_i m^{n+1}_i$ of one firm and the stockout
-        probability $\pi(m^{n+1})$, both of shape `(*batch, Nt + 1, n)` in
-        the working dtype.
+        probability $\pi(m^{n+1})$, both of shape `(*batch, T, n)` in the
+        working dtype, with `T` the number of time points, one for a
+        stationary solution.
     """
-    work = working_dtype(density)
-    rate, density = order_rate.to(work), density.to(work)
+    work = working_dtype(result.density)
+    rate, density = result.order_rate.to(work), result.density.to(work)
+    if isinstance(result, ErgodicResult):
+        rate, density = rate.unsqueeze(-2), density.unsqueeze(-2)
     later = (density[..., 1:, :], density[..., -1:, :])
     earlier = (rate[..., :-1, :], rate[..., -1:, :])
     orders = torch.cat(
@@ -360,8 +452,3 @@ def _aggregates(
     stockouts = lower_partial_moment(density, 0.0, grid=grid)
     stockouts = torch.cat([stockouts[..., 1:], stockouts[..., -1:]], dim=-1)
     return (orders * grid.spacing).transpose(-1, -2), stockouts.transpose(-1, -2)
-
-
-def _time_by_node(path: torch.Tensor) -> torch.Tensor:
-    """Return a path of shape `(*batch, V, T)` as `(*batch, T, V)`, a scalar as is."""
-    return path if path.dim() == 0 else path.transpose(-1, -2)

@@ -1,4 +1,11 @@
-"""Tests for `meanflux.solvers.gauss_seidel`."""
+"""Tests for `meanflux.solvers.gauss_seidel`.
+
+The finite-horizon network is checked against a solve node by node and
+against the public couplings `order_flow` and `fill_factor`. The ergodic
+network is checked in the same two ways, against the closed form of its
+couplings in `tests/oracles.py`, and as a stationary solution of the
+finite-horizon network.
+"""
 
 import functools
 import math
@@ -10,6 +17,9 @@ from torch import nn
 from torch.autograd import gradcheck, gradgradcheck
 
 from meanflux import (
+    ErgodicProblem,
+    ErgodicResult,
+    ErgodicSolver,
     FiniteHorizonProblem,
     FiniteHorizonResult,
     FixedPointSolver,
@@ -23,9 +33,14 @@ from meanflux import (
     TimeGrid,
 )
 from meanflux.coupling import fill_factor, order_flow
-from meanflux.numerics import midpoint
+from meanflux.numerics import lower_partial_moment, midpoint
 from tests.fixture_types import HostSyncCounter, OperationCounter
-from tests.oracles import gaussian_density, node_levels, sequential_network_solution
+from tests.oracles import (
+    gaussian_density,
+    node_levels,
+    sequential_network_solution,
+    stationary_network_couplings,
+)
 from tests.tolerances import rounding_tolerance
 
 GRID = Grid(lower=-4.0, upper=8.0, size=41)
@@ -554,6 +569,590 @@ def test_operation_count_per_sweep_is_fixed(
     assert counts[1] - counts[0] - 3 * len(node_operations) == OPERATIONS_PER_SWEEP
 
 
+# The ergodic network.
+
+ERGODIC_GRID = Grid(lower=-6.0, upper=9.0, size=61)
+ERGODIC_NODE_SOLVER = ErgodicSolver(tol=1e-11)
+ERGODIC_SOLVER = GaussSeidelSolver(ERGODIC_NODE_SOLVER, tol=1e-10)
+ERGODIC_FIELDS = ("value", "density", "order_rate", "ergodic_constant")
+
+# A solve with a fixed number of sweeps and node iterations: no flag is read.
+UNROLLED_ERGODIC_NODES = ErgodicSolver(max_iter=2, tol=1e-300, check_interval=5)
+
+# Operations of one sweep of a serial chain of 3 ergodic nodes on top of its
+# three node solves (see `test_operation_count_per_ergodic_sweep_is_fixed`).
+OPERATIONS_PER_ERGODIC_SWEEP = 138
+
+
+def ergodic_coefficients(count: int) -> dict[str, torch.Tensor]:
+    """Return coefficients that differ from node to node, shape `(count,)`.
+
+    Every node has a demand of its own, and the backlog at the lower end of
+    `ERGODIC_GRID` costs more than ordering at the demand of any node of
+    `NETWORKS`, so no density settles at that end.
+    """
+    nodes = torch.arange(count, dtype=torch.float64)
+    return {
+        "holding_cost": 0.1 + 0.05 * nodes,
+        "backlog_cost": 2.0 + 0.5 * nodes,
+        "demand": 0.1 + 0.05 * nodes,
+        "volatility": 0.6 + 0.1 * nodes,
+        "population_weight": 1.0 + 0.25 * nodes,
+    }
+
+
+def ergodic_problem(
+    supplier: list[int | None],
+    *,
+    coupled: bool = False,
+    grid: Grid = ERGODIC_GRID,
+    dtype: torch.dtype = torch.float64,
+    device: torch.device | str = "cpu",
+    **changes: Any,
+) -> ErgodicProblem:
+    """Return an ergodic game on the network of `supplier`, with `changes`."""
+    options: dict[str, Any] = {"dtype": dtype, "device": device}
+    values = {
+        name: tensor.to(**options)
+        for name, tensor in ergodic_coefficients(len(supplier)).items()
+    }
+    arguments: dict[str, Any] = {
+        "hamiltonian": OrderRateHamiltonian(
+            1.0, values["holding_cost"], values["backlog_cost"], **options
+        ),
+        "grid": grid,
+        "demand": values["demand"],
+        "volatility": values["volatility"],
+        "coupling_cost": LocalCouplingCost(0.5, **options) if coupled else None,
+        "network": SupplyNetwork(supplier, device=device),
+        "population_weight": values["population_weight"],
+    }
+    arguments.update(changes)
+    return ErgodicProblem(**arguments)
+
+
+def independent_ergodic_problem(
+    problem: ErgodicProblem, demand: torch.Tensor, fill: torch.Tensor
+) -> ErgodicProblem:
+    """Return the nodes of `problem` without the network, with the given couplings."""
+    return ErgodicProblem(
+        hamiltonian=problem.hamiltonian,
+        grid=problem.grid,
+        demand=demand,
+        volatility=problem.volatility,
+        coupling_cost=problem.coupling_cost,
+        fill_factor=fill,
+    )
+
+
+@functools.cache
+def ergodic_solution(network: str, *, rationing: bool = True) -> ErgodicResult:
+    """Return the solve of `ERGODIC_SOLVER` on a named network, shared by tests."""
+    return ERGODIC_SOLVER.solve(ergodic_problem(NETWORKS[network], rationing=rationing))
+
+
+def ergodic_couplings(
+    problem: ErgodicProblem, result: ErgodicResult
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the demand and the fill factor of a solution, by the public functions."""
+    network = problem.network
+    assert network is not None
+    flow = order_flow(
+        result.order_rate,
+        result.density,
+        network=network,
+        grid=problem.grid,
+        population_weight=problem.population_weight,
+    )
+    supplied = fill_factor(result.density, network=network, grid=problem.grid)
+    if not problem.rationing:
+        supplied = torch.ones_like(supplied)
+    return problem.demand + flow, problem.fill_factor * supplied
+
+
+@pytest.mark.parametrize("supplier", NETWORKS.values(), ids=NETWORK_IDS)
+def test_without_rationing_one_sweep_solves_the_ergodic_network_from_the_leaves_up(
+    supplier: list[int | None],
+) -> None:
+    problem = ergodic_problem(supplier, coupled=True, rationing=False, fill_factor=0.9)
+    values = ergodic_coefficients(len(supplier))
+
+    def solve_node(node: int, orders: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        alone = ErgodicProblem(
+            hamiltonian=OrderRateHamiltonian(
+                1.0,
+                values["holding_cost"][node : node + 1],
+                values["backlog_cost"][node : node + 1],
+                dtype=torch.float64,
+            ),
+            grid=ERGODIC_GRID,
+            demand=values["demand"][node : node + 1] + orders,
+            volatility=values["volatility"][node : node + 1],
+            coupling_cost=LocalCouplingCost(0.5, dtype=torch.float64),
+            fill_factor=0.9,
+        )
+        result = ERGODIC_NODE_SOLVER.solve(alone)
+        # A stationary solution is a trajectory of one time point.
+        return result.value, result.density, result.order_rate
+
+    result = ERGODIC_SOLVER.solve(problem)
+    expected = sequential_network_solution(
+        supplier,
+        solve_node,
+        population_weight=values["population_weight"].tolist(),
+        spacing=ERGODIC_GRID.spacing,
+    )
+
+    assert bool(result.status.converged)
+    assert int(result.status.num_iterations) == 1
+    assert float(result.status.residual) == 0.0
+    for node, fields in enumerate(expected):
+        for name, field in zip(("value", "density", "order_rate"), fields, strict=True):
+            torch.testing.assert_close(
+                getattr(result, name)[node : node + 1],
+                field,
+                rtol=0.0,
+                atol=1e-8,
+                msg=f"{name} of node {node}",
+            )
+
+
+@pytest.mark.parametrize(
+    ("supplier", "coupled"),
+    [(supplier, False) for supplier in NETWORKS.values()]
+    + [(NETWORKS["serial"], True)],
+    ids=[*NETWORK_IDS, "serial-coupled"],
+)
+def test_the_ergodic_solution_with_rationing_is_a_fixed_point_of_the_couplings(
+    supplier: list[int | None], coupled: bool
+) -> None:
+    problem = ergodic_problem(supplier, coupled=coupled, fill_factor=0.95)
+    root = supplier.index(None)
+    others = [node for node in range(len(supplier)) if node != root]
+
+    result = ERGODIC_SOLVER.solve(problem)
+    demand, fill = ergodic_couplings(problem, result)
+    alone = ERGODIC_NODE_SOLVER.solve(
+        independent_ergodic_problem(problem, demand, fill)
+    )
+
+    assert bool(result.status.converged)
+    assert int(result.status.num_iterations) > 1
+    assert float(result.status.residual) < 1e-10
+    assert bool((fill[others] < 0.95).all())
+    torch.testing.assert_close(fill[root], torch.full_like(fill[root], 0.95))
+    for name in ERGODIC_FIELDS:
+        torch.testing.assert_close(
+            getattr(alone, name), getattr(result, name), rtol=0.0, atol=1e-7, msg=name
+        )
+
+
+def stationary_coupling_errors(size: int, *, rationing: bool) -> dict[str, float]:
+    """Return the largest errors of the couplings of the tree to the closed form."""
+    supplier = NETWORKS["tree"]
+    grid = Grid(lower=-6.0, upper=9.0, size=size)
+    problem = ergodic_problem(
+        supplier, grid=grid, fill_factor=0.95, rationing=rationing
+    )
+    values = {
+        name: tensor.tolist()
+        for name, tensor in ergodic_coefficients(len(supplier)).items()
+    }
+    stockout, fill, demand = (
+        torch.tensor(expected, dtype=torch.float64)
+        for expected in stationary_network_couplings(
+            supplier,
+            holding_cost=values["holding_cost"],
+            backlog_cost=values["backlog_cost"],
+            demand=values["demand"],
+            fill_factor=[0.95] * len(supplier),
+            population_weight=values["population_weight"],
+            rationing=rationing,
+        )
+    )
+
+    result = ERGODIC_SOLVER.solve(problem)
+    found_demand, found_fill = ergodic_couplings(problem, result)
+    found_stockout = lower_partial_moment(result.density, 0.0, grid=grid)
+
+    assert bool(result.status.converged)
+    return {
+        "stockout": float((found_stockout - stockout).abs().max()),
+        "fill_factor": float((found_fill - fill).abs().max()),
+        "demand": float((found_demand - demand).abs().max()),
+    }
+
+
+@pytest.mark.parametrize("rationing", [False, True], ids=["free", "rationed"])
+def test_the_stationary_couplings_converge_to_their_closed_form(
+    rationing: bool,
+) -> None:
+    # The stockouts sit at the newsvendor ratio and the filled orders of
+    # every node balance its demand. The orders at the central difference
+    # leave an error of first order in the grid spacing in the demand
+    # (`test_stationary_orders_balance_the_demand_at_first_order` of
+    # tests/coupling/test_demand.py), which adds up along the network. The
+    # stockouts keep an error near 1.3e-3 on both grids, that of the
+    # reflecting lower end at the demand of the root.
+    coarse = stationary_coupling_errors(61, rationing=rationing)
+    fine = stationary_coupling_errors(121, rationing=rationing)
+
+    for errors in (coarse, fine):
+        assert errors["stockout"] < 2e-3
+        assert errors["fill_factor"] < 2e-3
+    assert 1.8 < coarse["demand"] / fine["demand"] < 2.2
+
+
+@pytest.mark.parametrize("network", NETWORK_IDS)
+def test_every_stationary_density_keeps_its_mass_and_sign(network: str) -> None:
+    result = ergodic_solution(network)
+    spacing = ERGODIC_GRID.spacing
+    tolerance = rounding_tolerance(torch.float64)
+
+    mass = midpoint(result.density, spacing=spacing)
+    torch.testing.assert_close(mass, torch.ones_like(mass), rtol=0.0, atol=tolerance)
+    assert bool((result.density >= 0).all())
+    assert bool((result.order_rate >= 0).all())
+    # The value is relative, and its sum rounds with its largest entries.
+    scale = spacing * result.value.abs().sum(dim=-1)
+    assert bool(((spacing * result.value.sum(dim=-1)).abs() <= tolerance * scale).all())
+
+
+def test_stationary_rationing_raises_the_long_run_cost_of_the_customers() -> None:
+    # A smaller fill factor gives a smaller Hamiltonian, so a customer pays
+    # more per unit of time. The root pays more as well, since its customers
+    # order more to receive the same.
+    supplier = NETWORKS["tree"]
+
+    rationed = ergodic_solution("tree")
+    free = ergodic_solution("tree", rationing=False)
+
+    gap = rationed.ergodic_constant - free.ergodic_constant
+    assert len(supplier) == gap.numel()
+    assert bool((gap > 1e-4).all())
+
+
+def test_the_first_ergodic_sweep_is_the_solve_without_rationing() -> None:
+    supplier = NETWORKS["tree"]
+
+    first = GaussSeidelSolver(ERGODIC_NODE_SOLVER, max_iter=1).solve(
+        ergodic_problem(supplier)
+    )
+    free = ergodic_solution("tree", rationing=False)
+
+    assert not bool(first.status.converged)
+    assert float(first.status.residual) > 1e-3
+    for name in ERGODIC_FIELDS:
+        assert torch.equal(getattr(first, name), getattr(free, name)), name
+
+
+def test_an_ergodic_network_of_one_node_equals_its_node_solve() -> None:
+    problem = ergodic_problem([None])
+    alone = ERGODIC_NODE_SOLVER.solve(
+        independent_ergodic_problem(problem, problem.demand, problem.fill_factor)
+    )
+
+    result = ERGODIC_SOLVER.solve(problem)
+
+    assert int(result.status.num_iterations) == 1
+    for name in ERGODIC_FIELDS:
+        assert torch.equal(getattr(result, name), getattr(alone, name)), name
+
+
+# The implicit Euler step has the stationary points of the ergodic system for
+# every time step, and both networks read the couplings in the same way, so
+# the finite-horizon network that starts at the stationary densities and ends
+# at the stationary values stays there, with values that grow by the ergodic
+# constant per unit of time.
+def test_the_ergodic_network_is_stationary_in_the_finite_horizon_network() -> None:
+    supplier = NETWORKS["tree"]
+    stationary = ergodic_solution("tree")
+    values = ergodic_coefficients(len(supplier))
+    time_grid = TimeGrid(horizon=1.5, steps=3)
+    problem = FiniteHorizonProblem(
+        hamiltonian=OrderRateHamiltonian(
+            1.0, values["holding_cost"], values["backlog_cost"], dtype=torch.float64
+        ),
+        grid=ERGODIC_GRID,
+        time_grid=time_grid,
+        demand=values["demand"].unsqueeze(-1),
+        volatility=values["volatility"],
+        initial_density=stationary.density,
+        terminal_cost=stationary.value,
+        network=SupplyNetwork(supplier),
+        population_weight=values["population_weight"],
+    )
+    times = time_grid.times(dtype=torch.float64)
+    growth = stationary.ergodic_constant[:, None, None] * (1.5 - times)[:, None]
+
+    result = SOLVER.solve(problem)
+
+    assert bool(result.status.converged)
+    torch.testing.assert_close(
+        result.value, stationary.value.unsqueeze(-2) + growth, rtol=0.0, atol=1e-7
+    )
+    for name in ("density", "order_rate"):
+        torch.testing.assert_close(
+            getattr(result, name),
+            getattr(stationary, name).unsqueeze(-2).expand_as(result.density),
+            rtol=0.0,
+            atol=1e-7,
+            msg=name,
+        )
+
+
+def test_an_ergodic_node_solver_that_does_not_converge_is_reported() -> None:
+    # One iteration of each stage does not solve a node.
+    solver = GaussSeidelSolver(ErgodicSolver(max_iter=1), max_iter=3)
+
+    status = solver.solve(ergodic_problem(NETWORKS["serial"], coupled=True)).status
+
+    assert not bool(status.converged)
+    assert math.isinf(float(status.residual))
+    assert int(status.num_iterations) == 3
+
+
+def test_ergodic_check_interval_does_not_change_the_result() -> None:
+    every = ergodic_solution("tree")
+    rarely = GaussSeidelSolver(ERGODIC_NODE_SOLVER, tol=1e-10, check_interval=3).solve(
+        ergodic_problem(NETWORKS["tree"])
+    )
+
+    assert torch.equal(rarely.status.num_iterations, every.status.num_iterations)
+    for name in ERGODIC_FIELDS:
+        assert torch.equal(getattr(rarely, name), getattr(every, name)), name
+
+
+def test_batched_ergodic_scenarios_equal_looped_solves() -> None:
+    # No order of the first scenario is filled, whatever the stockouts, so
+    # it converges after one sweep and is frozen while the others run.
+    supplier = NETWORKS["tree"]
+    fills = torch.tensor([0.0, 0.95, 0.8], dtype=torch.float64)
+
+    def problem(fill: torch.Tensor) -> ErgodicProblem:
+        return ergodic_problem(supplier, fill_factor=fill)
+
+    batched = ERGODIC_SOLVER.solve(problem(fills[:, None].expand(-1, len(supplier))))
+
+    assert batched.value.shape == (3, len(supplier), ERGODIC_GRID.size)
+    assert batched.ergodic_constant.shape == (3, len(supplier))
+    assert bool(batched.status.converged.all())
+    counts = batched.status.num_iterations.tolist()
+    assert counts[0] == 1 < counts[1]
+    for index, fill in enumerate(fills):
+        alone = ERGODIC_SOLVER.solve(problem(fill.expand(len(supplier))))
+        assert int(alone.status.num_iterations) == counts[index]
+        for name in ERGODIC_FIELDS:
+            torch.testing.assert_close(
+                getattr(batched, name)[index],
+                getattr(alone, name),
+                rtol=rounding_tolerance(torch.float64),
+                atol=rounding_tolerance(torch.float64),
+                msg=f"{name} of scenario {index}",
+            )
+
+
+def test_vmap_of_an_ergodic_network_equals_the_batched_solve() -> None:
+    supplier = NETWORKS["serial"]
+    weights = torch.tensor([0.5, 1.5], dtype=torch.float64)
+    solver = GaussSeidelSolver(UNROLLED_ERGODIC_NODES, **UNROLLED)
+
+    def solve(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        result = solver.solve(ergodic_problem(supplier, population_weight=weight))
+        return result.density, result.ergodic_constant
+
+    density, constant = torch.func.vmap(solve)(weights)
+    batched = solver.solve(
+        ergodic_problem(
+            supplier, population_weight=weights[:, None].expand(-1, len(supplier))
+        )
+    )
+
+    tolerance = rounding_tolerance(torch.float64)
+    torch.testing.assert_close(density, batched.density, rtol=tolerance, atol=tolerance)
+    torch.testing.assert_close(
+        constant, batched.ergodic_constant, rtol=tolerance, atol=tolerance
+    )
+
+
+def test_ergodic_devices_and_dtypes(device: torch.device, dtype: torch.dtype) -> None:
+    supplier = NETWORKS["tree"]
+    # Ten times above the residual that float32 reaches on this game.
+    tol = 1e-3 if dtype == torch.float32 else 1e-10
+    solver = GaussSeidelSolver(ErgodicSolver(tol=tol), tol=tol)
+
+    result = solver.solve(ergodic_problem(supplier, dtype=dtype, device=device))
+    reference = ergodic_solution("tree")
+
+    assert bool(result.status.converged)
+    for name in ERGODIC_FIELDS:
+        field = getattr(result, name)
+        assert field.dtype == dtype, name
+        assert field.device.type == device.type, name
+        assert field.shape == getattr(reference, name).shape, name
+        error = (field.cpu().double() - getattr(reference, name)).abs().amax()
+        assert float(error) < 100 * tol, name
+
+
+@pytest.mark.gpu
+@pytest.mark.filterwarnings("ignore:Synchronization debug mode is a prototype")
+def test_ergodic_solve_has_no_synchronising_operator_on_a_gpu() -> None:
+    problem = ergodic_problem(NETWORKS["tree"], device="cuda")
+    solver = GaussSeidelSolver(UNROLLED_ERGODIC_NODES, **UNROLLED)
+    solver.solve(problem)
+    torch.cuda.synchronize()
+
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        solver.solve(problem)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+
+
+@pytest.mark.slow
+def test_gradients_of_an_unrolled_ergodic_solve_are_correct() -> None:
+    # A root that supplies one customer, on a grid with no point at zero.
+    # Every tensor input of the problem is checked: the costs of the
+    # Hamiltonian, the demand, the fill factor, the volatility, the
+    # population weight and the coupling. Two sweeps pass the stockouts of
+    # the root to its customer.
+    grid = Grid(lower=-2.3, upper=2.7, size=6)
+    inputs = tuple(
+        torch.tensor(value, dtype=torch.float64).requires_grad_()
+        for value in (
+            [1.0, 1.5],
+            [0.5, 0.8],
+            [2.0, 1.0],
+            [0.3, 0.6],
+            [0.9, 0.8],
+            [0.6, 0.5],
+            [1.0, 1.3],
+            [1.5, 2.0],
+            [0.5, -0.5],
+        )
+    )
+
+    def solve(*tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        (
+            ordering_cost,
+            deviation_cost,
+            target,
+            demand,
+            fill,
+            volatility,
+            weight,
+            coupling_deviation,
+            mean_weight,
+        ) = tensors
+        problem = ErgodicProblem(
+            hamiltonian=LinearQuadraticHamiltonian(
+                ordering_cost, deviation_cost, target
+            ),
+            grid=grid,
+            demand=demand,
+            volatility=volatility,
+            coupling_cost=MeanTargetCouplingCost(coupling_deviation, mean_weight),
+            fill_factor=fill,
+            network=SupplyNetwork([None, 0]),
+            population_weight=weight,
+        )
+        solver = GaussSeidelSolver(
+            ErgodicSolver(max_iter=1, tol=1e-300, check_interval=5),
+            max_iter=2,
+            tol=1e-300,
+        )
+        result = solver.solve(problem)
+        return tuple(getattr(result, name) for name in ERGODIC_FIELDS)
+
+    assert gradcheck(solve, inputs)
+    assert gradgradcheck(solve, inputs)
+
+
+def test_gradient_of_a_converged_ergodic_network_matches_finite_differences() -> None:
+    # The long-run cost of the root with respect to the backlog cost of the
+    # leaf, which reaches it through the orders and the stockouts.
+    supplier = NETWORKS["serial"]
+    values = ergodic_coefficients(len(supplier))
+    solver = GaussSeidelSolver(ErgodicSolver(tol=1e-12), tol=1e-12)
+
+    def root_cost(backlog_cost: torch.Tensor) -> torch.Tensor:
+        problem = ergodic_problem(
+            supplier,
+            hamiltonian=OrderRateHamiltonian(
+                1.0, values["holding_cost"], backlog_cost, dtype=torch.float64
+            ),
+        )
+        constant: torch.Tensor = solver.solve(problem).ergodic_constant[0]
+        return constant
+
+    backlog = nn.Parameter(values["backlog_cost"].clone())
+    root_cost(backlog).backward()
+    step = torch.tensor([0.0, 0.0, 1e-5], dtype=torch.float64)
+    difference = (
+        root_cost(values["backlog_cost"] + step)
+        - root_cost(values["backlog_cost"] - step)
+    ) / 2e-5
+
+    assert backlog.grad is not None
+    assert abs(float(difference)) > 1e-4
+    torch.testing.assert_close(backlog.grad[2], difference, rtol=1e-5, atol=0.0)
+
+
+def test_gradient_of_an_ergodic_parameter_is_bitwise_repeatable() -> None:
+    def gradient() -> torch.Tensor:
+        weight = nn.Parameter(ergodic_coefficients(3)["population_weight"])
+        problem = ergodic_problem(NETWORKS["serial"], population_weight=weight)
+        GaussSeidelSolver(UNROLLED_ERGODIC_NODES, **UNROLLED).solve(
+            problem
+        ).value.sum().backward()
+        assert weight.grad is not None
+        return weight.grad
+
+    first = gradient()
+
+    assert bool((first[1:] != 0).all())
+    assert torch.equal(gradient(), first)
+
+
+def test_ergodic_host_syncs_are_one_per_sweep_on_top_of_the_node_solves(
+    host_sync_counter: HostSyncCounter,
+) -> None:
+    problem = ergodic_problem(NETWORKS["tree"])
+
+    with host_sync_counter() as every:
+        GaussSeidelSolver(UNROLLED_ERGODIC_NODES, max_iter=3, tol=1e-300).solve(problem)
+    with host_sync_counter() as never:
+        GaussSeidelSolver(UNROLLED_ERGODIC_NODES, **UNROLLED).solve(problem)
+
+    assert every == ["__bool__"] * 3
+    assert never == []
+
+
+def test_operation_count_per_ergodic_sweep_is_fixed(
+    operation_counter: OperationCounter,
+) -> None:
+    problem = ergodic_problem(NETWORKS["serial"])
+    node = ergodic_problem([None])
+    counts = []
+    for max_iter in (1, 2):
+        with operation_counter() as operations:
+            GaussSeidelSolver(
+                UNROLLED_ERGODIC_NODES, max_iter=max_iter, tol=1e-300, check_interval=5
+            ).solve(problem)
+        counts.append(sum(name.startswith("aten::") for name in operations))
+    with operation_counter() as operations:
+        UNROLLED_ERGODIC_NODES.solve(
+            independent_ergodic_problem(node, node.demand, node.fill_factor)
+        )
+    node_operations = sum(name.startswith("aten::") for name in operations)
+
+    # A sweep of the serial chain is three node solves, the demand and the
+    # fill factor of each level, the writes of its results, the residual and
+    # the freezing. Shapes fix the count. The `prims` namespace is left out,
+    # as for the node solver.
+    assert counts[1] - counts[0] - 3 * node_operations == OPERATIONS_PER_ERGODIC_SWEEP
+
+
 # Options.
 
 
@@ -580,8 +1179,15 @@ def test_a_node_solver_of_another_type_is_rejected() -> None:
 
 
 def test_a_problem_of_another_type_is_rejected() -> None:
-    with pytest.raises(TypeError, match="FiniteHorizonProblem"):
+    with pytest.raises(TypeError, match="FiniteHorizonProblem or an ErgodicProblem"):
         SOLVER.solve(torch.zeros(3))  # type: ignore[arg-type]
+
+
+def test_a_problem_that_the_node_solver_does_not_solve_is_rejected() -> None:
+    with pytest.raises(TypeError, match="problem to be a FiniteHorizonProblem"):
+        SOLVER.solve(ergodic_problem(NETWORKS["serial"]))  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="problem to be an ErgodicProblem"):
+        ERGODIC_SOLVER.solve(network_problem(NETWORKS["serial"]))  # type: ignore[arg-type]
 
 
 def test_a_problem_without_a_network_is_rejected() -> None:
@@ -589,6 +1195,8 @@ def test_a_problem_without_a_network_is_rejected() -> None:
 
     with pytest.raises(ValueError, match="the problem has none"):
         SOLVER.solve(problem)
+    with pytest.raises(ValueError, match="the problem has none"):
+        ERGODIC_SOLVER.solve(ergodic_problem([None], network=None))
 
 
 def test_repr_shows_the_node_solver_and_the_options() -> None:

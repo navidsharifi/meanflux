@@ -900,3 +900,99 @@ def sequential_network_solution(
                 orders = orders + population_weight[customer] * flow
         solutions[node] = solve_node(node, torch.as_tensor(orders))
     return [solutions[node] for node in range(len(supplier))]
+
+
+def newsvendor_stockout_probability(holding_cost: float, backlog_cost: float) -> float:
+    r"""Return the stationary stockout probability of the order-rate game.
+
+    With the running cost $\ell(x) = h x^+ + b x^-$ and no coupling cost,
+    the derivative $w = u'$ of the relative value of the ergodic system
+    solves $-\nu w'' + \partial_p H_0(w) \, w' = \ell'(x)$. The left-hand
+    side integrates to zero against the stationary density $m$, because
+    $m$ solves the adjoint equation
+    $-\nu m'' - (m \, \partial_p H_0(u'))' = 0$. Hence
+    $\int \ell' \, m \, dx = h \, P(X > 0) - b \, P(X < 0) = 0$, and
+
+    $$
+    P(X < 0) = \frac{h}{h + b} ,
+    $$
+
+    whatever the demand, the fill factor, the volatility and the ordering
+    cost. This is the critical ratio of the newsvendor model (Arrow, Harris
+    and Marschak, 1951), in which a firm is in stock with probability
+    $b / (h + b)$. The identity holds on the real line. On a grid the
+    reflecting ends and the scheme leave an error that the tests bound.
+
+    Args:
+        holding_cost: Holding cost $h > 0$.
+        backlog_cost: Backlog cost $b > 0$.
+
+    Returns:
+        The stockout probability $h / (h + b)$.
+
+    References:
+        K. J. Arrow, T. Harris and J. Marschak (1951). Optimal inventory
+        policy. *Econometrica*, 19(3), 250-272.
+    """
+    return holding_cost / (holding_cost + backlog_cost)
+
+
+def stationary_network_couplings(
+    supplier: Sequence[int | None],
+    *,
+    holding_cost: Sequence[float],
+    backlog_cost: Sequence[float],
+    demand: Sequence[float],
+    fill_factor: Sequence[float],
+    population_weight: Sequence[float],
+    rationing: bool = True,
+) -> tuple[list[float], list[float], list[float]]:
+    r"""Return the stockouts, fill factors and demands of a stationary network.
+
+    The closed form of the couplings of the ergodic network of order-rate
+    games without a coupling cost, on the real line. The stockout
+    probability of every node is `newsvendor_stockout_probability`, so the
+    fill factor of a node $w$ with supplier $s(w)$ is
+    $\varphi_w = \varphi^0_w (1 - \pi_{s(w)})$ with rationing, and
+    $\varphi^0_w$ at the root and without rationing. In the stationary
+    regime the mean inventory does not move, so the filled orders of a firm
+    balance its demand, $\varphi_w \int q_w m_w \, dx = D_w$, and the demand
+    of a node is
+
+    $$
+    D_v = d_v + \sum_{w \in C(v)} \kappa_w \, \frac{D_w}{\varphi_w} ,
+    $$
+
+    computed here from the leaves to the root, one node at a time.
+
+    Args:
+        supplier: Supplier of each node, `None` for the root.
+        holding_cost: Holding cost $h_v$ of every node.
+        backlog_cost: Backlog cost $b_v$ of every node.
+        demand: Exogenous demand $d_v$ of every node.
+        fill_factor: Exogenous fill factor $\varphi^0_v$ of every node.
+        population_weight: Mass $\kappa_v$ of every node.
+        rationing: Whether the stockouts of a supplier lower the fill factor
+            of its customers.
+
+    Returns:
+        The stockout probability, the fill factor and the demand of every
+        node.
+    """
+    count = len(supplier)
+    stockout = [
+        newsvendor_stockout_probability(holding_cost[node], backlog_cost[node])
+        for node in range(count)
+    ]
+    fill = list(fill_factor)
+    if rationing:
+        for node, node_supplier in enumerate(supplier):
+            if node_supplier is not None:
+                fill[node] = fill_factor[node] * (1.0 - stockout[node_supplier])
+    levels = node_levels(supplier)
+    total = list(demand)
+    for node in sorted(range(count), key=lambda node: -levels[node]):
+        node_supplier = supplier[node]
+        if node_supplier is not None:
+            total[node_supplier] += population_weight[node] * total[node] / fill[node]
+    return stockout, fill, total

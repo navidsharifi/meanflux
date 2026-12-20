@@ -209,8 +209,36 @@ def module_inputs_ergodic_problem(device: torch.device) -> list[ModuleInput]:
                 demand=parameter(2.0, device),
                 volatility=parameter(0.5, device),
                 coupling_cost=LocalCouplingCost(parameter(1.0, device)),
+                fill_factor=parameter(0.8, device),
             ),
             desc="every-coefficient-a-parameter",
+        ),
+        ModuleInput(
+            lambda: ErgodicProblem(
+                hamiltonian=OrderRateHamiltonian(1.0, 0.1, 1.0, device=device),
+                grid=grid,
+                demand=torch.full((3,), 0.5, device=device),
+                volatility=0.5,
+                fill_factor=torch.full((3,), 0.8, device=device),
+                network=SupplyNetwork([None, 0, 0], device=device),
+                population_weight=torch.full((3,), 0.5, device=device),
+            ),
+            desc="network",
+        ),
+        ModuleInput(
+            lambda: ErgodicProblem(
+                hamiltonian=OrderRateHamiltonian(
+                    *(nodes(value, device) for value in (1.0, 0.1, 1.0))
+                ),
+                grid=grid,
+                demand=nodes(0.5, device),
+                volatility=nodes(0.5, device),
+                coupling_cost=LocalCouplingCost(nodes(1.0, device)),
+                fill_factor=nodes(0.9, device),
+                network=SupplyNetwork([None, 0, 0], device=device),
+                population_weight=nodes(0.5, device),
+            ),
+            desc="network-parameters",
         ),
     ]
 
@@ -391,6 +419,7 @@ def module_inputs_fixed_point_solver(device: torch.device) -> list[ModuleInput]:
 
 def module_inputs_gauss_seidel_solver(device: torch.device) -> list[ModuleInput]:
     problems = module_inputs_finite_horizon_problem(device)
+    ergodic_problems = module_inputs_ergodic_problem(device)
     return [
         ModuleInput(
             lambda: GaussSeidelSolver(FixedPointSolver(max_iter=2), max_iter=2),
@@ -403,6 +432,16 @@ def module_inputs_gauss_seidel_solver(device: torch.device) -> list[ModuleInput]
             ),
             forward_input=(problems[6].constructor(),),
             desc="every-coefficient-a-parameter",
+        ),
+        ModuleInput(
+            lambda: GaussSeidelSolver(ErgodicSolver(max_iter=2), max_iter=2),
+            forward_input=(ergodic_problems[2].constructor(),),
+            desc="ergodic-network",
+        ),
+        ModuleInput(
+            lambda: GaussSeidelSolver(ErgodicSolver(max_iter=2), max_iter=2),
+            forward_input=(ergodic_problems[3].constructor(),),
+            desc="ergodic-every-coefficient-a-parameter",
         ),
     ]
 

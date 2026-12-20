@@ -18,6 +18,11 @@ The workload of `ErgodicSolver` is two iterations of each of its three
 stages on the congestion game with 16 scenarios on 201 grid points, again
 without a host read. On the GPU, four iterations of each stage with a host
 read after each are timed eagerly and with `cuda_graph=True`.
+
+The workload of `GaussSeidelSolver` on an ergodic network is two sweeps over
+the same distribution network of 7 nodes, with 16 scenarios on 201 grid
+points, each level solved by two iterations of each stage of
+`ErgodicSolver`, without a host read.
 """
 
 from typing import Any
@@ -186,3 +191,31 @@ def test_ergodic_solver_with_host_reads(
     result = guarded_benchmark(lambda: solver.solve(problem), host_syncs=12)
 
     assert result.density.shape == (ERGODIC_SCENARIOS, 1, GRID)
+
+
+def ergodic_network_problem(device: str) -> ErgodicProblem:
+    """Return the ergodic network of the workload, one scenario per backlog cost."""
+    network = SupplyNetwork.distribution([2, 2])
+    backlog = torch.linspace(2.0, 6.0, NETWORK_SCENARIOS, dtype=torch.float64)
+    backlog = backlog[:, None].expand(-1, network.num_nodes)
+    leaves = torch.tensor([0.0, 0.0, 0.0, 0.3, 0.3, 0.3, 0.3], dtype=torch.float64)
+    return ErgodicProblem(
+        hamiltonian=OrderRateHamiltonian(1.0, 0.1, backlog, dtype=torch.float64),
+        grid=Grid(lower=-6.0, upper=8.0, size=GRID),
+        demand=leaves,
+        volatility=0.6,
+        coupling_cost=LocalCouplingCost(0.5, dtype=torch.float64),
+        network=network,
+    ).to(device)
+
+
+def test_gauss_seidel_solver_on_an_ergodic_network(
+    guarded_benchmark: GuardedBenchmark,
+) -> None:
+    problem = ergodic_network_problem(DEVICE)
+    node_solver = ErgodicSolver(max_iter=2, tol=1e-300, check_interval=5)
+    solver = GaussSeidelSolver(node_solver, max_iter=2, tol=1e-300, check_interval=5)
+
+    result = guarded_benchmark(lambda: solver.solve(problem), host_syncs=0)
+
+    assert result.density.shape == (NETWORK_SCENARIOS, 7, GRID)

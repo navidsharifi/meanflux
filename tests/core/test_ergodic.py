@@ -17,6 +17,7 @@ from meanflux import (
     LocalCouplingCost,
     MeanTargetCouplingCost,
     OrderRateHamiltonian,
+    SupplyNetwork,
     TimeGrid,
 )
 from meanflux.core import ConvergenceStatus, Hamiltonian
@@ -68,9 +69,11 @@ def test_holds_the_coupling_cost_as_a_submodule() -> None:
     assert sorted(name for name, _ in built.named_buffers()) == [
         "coupling_cost.congestion_cost",
         "demand",
+        "fill_factor",
         "hamiltonian.backlog_cost",
         "hamiltonian.holding_cost",
         "hamiltonian.ordering_cost",
+        "population_weight",
         "volatility",
     ]
 
@@ -91,7 +94,7 @@ def test_python_numbers_take_the_dtype_and_device_of_the_hamiltonian(
 ) -> None:
     built = problem(hamiltonian=hamiltonian(dtype=dtype, device=device))
 
-    for name in ("demand", "volatility"):
+    for name in ("demand", "volatility", "fill_factor", "population_weight"):
         tensor = getattr(built, name)
         assert tensor.dtype == dtype, name
         assert tensor.device.type == device.type, name
@@ -99,14 +102,31 @@ def test_python_numbers_take_the_dtype_and_device_of_the_hamiltonian(
     assert built.volatility.item() == 0.5
 
 
+def test_fill_factor_and_population_weight_default_to_one() -> None:
+    built = problem()
+
+    assert built.fill_factor.item() == 1.0
+    assert built.population_weight.item() == 1.0
+
+
 def test_tensors_are_registered_as_given() -> None:
     demand = torch.tensor([2.0], dtype=torch.float64)
     volatility = torch.tensor([0.5], dtype=torch.float64)
 
-    built = problem(demand=demand, volatility=volatility)
+    fill_factor = torch.tensor([0.9], dtype=torch.float64)
+    population_weight = torch.tensor([2.0], dtype=torch.float64)
+
+    built = problem(
+        demand=demand,
+        volatility=volatility,
+        fill_factor=fill_factor,
+        population_weight=population_weight,
+    )
 
     assert built.demand is demand
     assert built.volatility is volatility
+    assert built.fill_factor is fill_factor
+    assert built.population_weight is population_weight
 
 
 def test_parameters_are_the_set_a_calibration_optimises() -> None:
@@ -131,9 +151,11 @@ def test_state_dict_round_trips_every_tensor() -> None:
 
     assert sorted(source.state_dict()) == [
         "demand",
+        "fill_factor",
         "hamiltonian.backlog_cost",
         "hamiltonian.holding_cost",
         "hamiltonian.ordering_cost",
+        "population_weight",
         "volatility",
     ]
     assert target.volatility.item() == 0.7
@@ -152,12 +174,7 @@ def test_holds_the_node_data_of_the_finite_horizon_problem() -> None:
     ergodic_names = set(problem().state_dict())
     finite_names = set(finite.state_dict())
 
-    assert finite_names - ergodic_names == {
-        "fill_factor",
-        "initial_density",
-        "population_weight",
-        "terminal_cost",
-    }
+    assert finite_names - ergodic_names == {"initial_density", "terminal_cost"}
     assert ergodic_names <= finite_names
 
 
@@ -230,21 +247,183 @@ def test_rejects_a_python_number_that_is_not_finite() -> None:
         problem(volatility=math.inf)
 
 
+# Nodes and the network.
+
+
+def test_the_number_of_nodes_is_one_for_scalars() -> None:
+    assert problem().num_nodes == 1
+
+
 @pytest.mark.parametrize(
     ("name", "make"),
     [
         ("demand", lambda: torch.ones(3, dtype=torch.float64)),
         ("volatility", lambda: torch.ones(2, 3, dtype=torch.float64)),
+        ("fill_factor", lambda: torch.ones(3, dtype=torch.float64)),
+        ("population_weight", lambda: torch.ones(3, dtype=torch.float64)),
+        (
+            "hamiltonian",
+            lambda: OrderRateHamiltonian(
+                torch.ones(3, dtype=torch.float64), 0.1, 1.0, dtype=torch.float64
+            ),
+        ),
+        (
+            "coupling_cost",
+            lambda: LocalCouplingCost(torch.ones(3, dtype=torch.float64)),
+        ),
+    ],
+)
+def test_the_number_of_nodes_follows_the_coefficients(
+    name: str, make: Callable[[], object]
+) -> None:
+    built = problem(**{name: make()})
+
+    assert built.num_nodes == 3
+    assert built.batch_shape == torch.Size([2] if name == "volatility" else [])
+
+
+@pytest.mark.parametrize(
+    ("name", "make"),
+    [
+        ("volatility", lambda: torch.ones(2, dtype=torch.float64)),
+        ("fill_factor", lambda: torch.ones(4, 1, dtype=torch.float64)),
+        ("population_weight", lambda: torch.ones(2, dtype=torch.float64)),
+        (
+            "hamiltonian.ordering_cost",
+            lambda: OrderRateHamiltonian(
+                torch.ones(2, dtype=torch.float64), 0.1, 1.0, dtype=torch.float64
+            ),
+        ),
         (
             "coupling_cost.congestion_cost",
             lambda: LocalCouplingCost(torch.ones(2, dtype=torch.float64)),
         ),
     ],
 )
-def test_rejects_more_than_one_node(name: str, make: Callable[[], object]) -> None:
+def test_rejects_coefficients_of_another_number_of_nodes(
+    name: str, make: Callable[[], object]
+) -> None:
     argument = name.split(".")[0]
-    with pytest.raises(ValueError, match=rf"{name} of shape \(\*batch, 1\)"):
-        problem(**{argument: make()})
+    with pytest.raises(ValueError, match=rf"{name} of shape \(\*batch, 3\)"):
+        problem(**{"demand": torch.ones(3, dtype=torch.float64), argument: make()})
+
+
+def test_holds_the_network_as_a_submodule_and_takes_its_number_of_nodes() -> None:
+    network = SupplyNetwork([None, 0, 0])
+
+    built = problem(network=network)
+
+    assert built.network is network
+    assert built.num_nodes == 3
+    assert dict(built.named_children()) == {
+        "hamiltonian": built.hamiltonian,
+        "network": network,
+    }
+    # The buffers of the network are not persistent, so the state of the
+    # problem does not depend on them.
+    assert not any(name.startswith("network") for name in built.state_dict())
+
+
+def test_network_defaults_to_none() -> None:
+    assert problem().network is None
+
+
+def test_rejects_a_network_of_another_size_than_the_coefficients() -> None:
+    with pytest.raises(ValueError, match=r"demand of shape \(\*batch, 3\)"):
+        problem(
+            network=SupplyNetwork([None, 0, 0]),
+            demand=torch.ones(2, dtype=torch.float64),
+        )
+
+
+def test_rejects_a_network_of_the_wrong_type() -> None:
+    with pytest.raises(TypeError, match="network to be a SupplyNetwork or None"):
+        problem(network=[None, 0])
+
+
+@pytest.mark.gpu
+def test_rejects_a_network_on_another_device() -> None:
+    with pytest.raises(ValueError, match="Expected the network on cpu"):
+        problem(network=SupplyNetwork([None, 0], device="cuda"))
+
+
+def test_rationing_defaults_to_true_and_shows_with_a_network() -> None:
+    alone = problem()
+    networked = problem(network=SupplyNetwork([None, 0]), rationing=False)
+
+    assert alone.rationing is True
+    assert "rationing" not in repr(alone)
+    assert networked.rationing is False
+    assert "rationing=False" in repr(networked)
+
+
+def test_rejects_a_rationing_flag_that_is_not_a_bool() -> None:
+    with pytest.raises(TypeError, match="rationing to be a bool"):
+        problem(rationing=1)
+
+
+def three_nodes(**overrides: object) -> ErgodicProblem:
+    """Return a problem of three nodes with every kind of tensor."""
+    arguments: dict[str, object] = {
+        "hamiltonian": OrderRateHamiltonian(
+            torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64),
+            0.1,
+            torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=torch.float64),
+            dtype=torch.float64,
+        ),
+        "demand": torch.arange(3.0, dtype=torch.float64),
+        "fill_factor": torch.tensor([0.5, 0.75, 1.0], dtype=torch.float64),
+        "network": SupplyNetwork([None, 0, 0]),
+        "population_weight": torch.tensor([1.0, 0.5, 2.0], dtype=torch.float64),
+    }
+    arguments.update(overrides)
+    return problem(**arguments)
+
+
+def test_node_tensors_select_the_node_dimension_of_every_coefficient() -> None:
+    built = three_nodes()
+    index = torch.tensor([2, 0])
+
+    tensors = built._node_tensors(index)
+
+    # Scalars broadcast over any selection.
+    assert sorted(tensors) == [
+        "demand",
+        "fill_factor",
+        "hamiltonian.backlog_cost",
+        "hamiltonian.ordering_cost",
+        "population_weight",
+    ]
+    assert torch.equal(tensors["demand"], torch.tensor([2.0, 0.0]).double())
+    assert torch.equal(tensors["fill_factor"], torch.tensor([1.0, 0.5]).double())
+    assert torch.equal(
+        tensors["hamiltonian.backlog_cost"],
+        built.get_buffer("hamiltonian.backlog_cost")[:, [2, 0]],
+    )
+    assert torch.equal(tensors["population_weight"], torch.tensor([2.0, 1.0]).double())
+
+
+def test_independent_nodes_share_every_tensor_without_the_network() -> None:
+    built = three_nodes()
+
+    nodes = built._independent_nodes()
+
+    assert nodes.network is None
+    assert nodes.num_nodes == 3
+    assert nodes.hamiltonian is built.hamiltonian
+    assert nodes.coupling_cost is built.coupling_cost
+    for name in ("demand", "volatility", "fill_factor", "population_weight"):
+        assert getattr(nodes, name) is getattr(built, name), name
+
+
+def test_independent_nodes_keep_the_nodes_of_a_network_of_scalars() -> None:
+    built = problem(network=SupplyNetwork([None, 0, 1]))
+
+    nodes = built._independent_nodes()
+
+    assert nodes.num_nodes == 3
+    assert nodes.demand.shape == (3,)
+    assert nodes.demand.data_ptr() == built.demand.data_ptr()
 
 
 def test_rejects_batch_shapes_that_do_not_broadcast() -> None:
@@ -281,7 +460,7 @@ def test_validation_reads_the_device_once_per_check(
     with host_sync_counter() as syncs:
         problem(validate=True)
 
-    assert syncs == ["__bool__"] * 2
+    assert syncs == ["__bool__"] * 4
 
 
 @pytest.mark.parametrize(
@@ -294,8 +473,19 @@ def test_validation_reads_the_device_once_per_check(
             {"demand": torch.tensor([math.nan], dtype=torch.float64)},
             "demand to be finite and nonnegative",
         ),
+        ({"fill_factor": 1.5}, r"fill_factor to be in \[0, 1\]"),
+        ({"fill_factor": -0.1}, r"fill_factor to be in \[0, 1\]"),
+        ({"population_weight": 0.0}, "population_weight to be finite and positive"),
     ],
-    ids=["negative-demand", "zero-volatility", "negative-volatility", "nan-demand"],
+    ids=[
+        "negative-demand",
+        "zero-volatility",
+        "negative-volatility",
+        "nan-demand",
+        "fill-factor-above-one",
+        "negative-fill-factor",
+        "zero-population-weight",
+    ],
 )
 def test_validation_rejects_values_out_of_range(
     overrides: dict[str, object], message: str
@@ -305,7 +495,8 @@ def test_validation_rejects_values_out_of_range(
 
 
 def test_validation_accepts_the_extremes_of_every_range() -> None:
-    problem(validate=True, demand=0.0, volatility=1e-12)
+    problem(validate=True, demand=0.0, volatility=1e-12, fill_factor=0.0)
+    problem(validate=True, fill_factor=1.0, population_weight=1e-12)
 
 
 def test_result_is_a_frozen_record() -> None:
