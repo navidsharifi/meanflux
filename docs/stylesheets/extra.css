@@ -229,6 +229,13 @@
   border-left: 0.05rem solid var(--md-default-fg-color--lightest);
 }
 
+/* Seven choices fit a 390 px screen, which `overflow: hidden` would clip. */
+@media screen and (max-width: 30em) {
+  .md-typeset .mf-segmented .mf-button {
+    padding: 0.25rem 0.45rem;
+  }
+}
+
 .md-typeset .mf-button:hover,
 .md-typeset .mf-button:focus-visible {
   color: var(--md-accent-fg-color);
@@ -722,4 +729,18 @@
 .md-typeset .mf-key--gap::before {
   background: var(--mf-orders);
   opacity: 0.45;
+}
+
+/* Newsvendor figure: rings of the nodes around one point. */
+.md-typeset .mf-ring {
+  fill: none;
+  stroke-width: 1.6;
+}
+
+/* A second chart inside one figure, which places its own tooltip. */
+.md-typeset .mf-part {
+  position: relative;
+  margin-top: 1.2rem;
+  padding-top: 0.8rem;
+  border-top: 0.05rem solid var(--md-default-fg-color--lightest);
 }

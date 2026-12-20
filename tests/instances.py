@@ -57,6 +57,54 @@ ERGODIC_MEAN_TARGET_GAME: dict[str, Any] = {
 """The same game without its initial law, in the keywords of
 `ergodic_linear_quadratic_equilibrium`."""
 
+NEWSVENDOR_NODES: dict[str, tuple[float, ...]] = {
+    "ordering_cost": (1.0, 1.0, 0.5, 2.0),
+    "demand": (0.3, 1.0, 0.6, 0.5),
+    "volatility": (0.5, 0.8, 0.6, 0.7),
+    "fill_factor": (1.0, 0.5, 0.8, 0.9),
+}
+"""Four order-rate nodes that differ in everything but the running cost.
+
+Without a coupling cost their stationary stockout probabilities all equal
+the newsvendor ratio $h / (h + b)$ (`tests.oracles.newsvendor_stockout_probability`).
+"""
+
+
+def newsvendor_problem(
+    cost_pairs: Sequence[tuple[float, float]], *, size: int
+) -> ErgodicProblem:
+    """Return the ergodic problem of the nodes of `NEWSVENDOR_NODES`.
+
+    The grid $[-8, 10]$ is long enough that the density of every node stays
+    away from both reflecting ends for critical ratios up to $3/4$.
+
+    Args:
+        cost_pairs: One pair of holding and backlog costs per scenario,
+            shared by the four nodes.
+        size: Number of grid points.
+
+    Returns:
+        The problem of batch shape `(len(cost_pairs),)` and four nodes, in
+        float64.
+    """
+    shape = (len(cost_pairs), len(NEWSVENDOR_NODES["demand"]))
+    nodes = {
+        key: torch.tensor(values, dtype=torch.float64).expand(shape)
+        for key, values in NEWSVENDOR_NODES.items()
+    }
+    costs = torch.tensor(cost_pairs, dtype=torch.float64)
+    holding_cost, backlog_cost = (column[:, None].expand(shape) for column in costs.T)
+    return ErgodicProblem(
+        hamiltonian=OrderRateHamiltonian(
+            nodes["ordering_cost"], holding_cost, backlog_cost
+        ),
+        grid=Grid(lower=-8.0, upper=10.0, size=size),
+        demand=nodes["demand"],
+        volatility=nodes["volatility"],
+        fill_factor=nodes["fill_factor"],
+    )
+
+
 LOWER = -6.0
 """Lower end of the inventory grid of every instance."""
 

@@ -21,6 +21,12 @@ largest errors of `meanflux.ErgodicSolver` against the closed form of
 `tests.oracles`, whose stationary density is that of an Ornstein-Uhlenbeck
 process, with the observed order between successive grids, the error of
 the mass and the smallest density.
+
+A third figure solves the four nodes of `tests.instances.NEWSVENDOR_NODES`
+without a coupling cost for several pairs of holding and backlog costs, and
+compares their stationary stockout probabilities $P(X < 0)$ with the
+newsvendor ratio $h / (h + b)$ of `tests.oracles`, with the largest error
+per node on grids that halve the spacing.
 """
 
 from dataclasses import replace
@@ -34,15 +40,23 @@ from meanflux import (
     FixedPointSolver,
     MeanTargetCouplingCost,
 )
-from meanflux.numerics import midpoint
-from tests.instances import CONGESTION, ERGODIC_MEAN_TARGET_GAME, MEAN_TARGET, Instance
+from meanflux.numerics import lower_partial_moment, midpoint
+from tests.instances import (
+    CONGESTION,
+    ERGODIC_MEAN_TARGET_GAME,
+    MEAN_TARGET,
+    NEWSVENDOR_NODES,
+    Instance,
+    newsvendor_problem,
+)
 from tests.oracles import (
     ErgodicLinearQuadraticEquilibrium,
     ergodic_linear_quadratic_equilibrium,
+    newsvendor_stockout_probability,
 )
 from tools.figures.solvers import observed_orders
 
-__all__ = ["convergence", "figure", "solve"]
+__all__ = ["convergence", "figure", "newsvendor", "solve"]
 
 _GAME = replace(CONGESTION, size=61, coupling=1.0)
 _HORIZONS = (2.0, 4.0, 8.0, 16.0)
@@ -57,6 +71,18 @@ _CONVERGENCE_TOL = 1e-11
 # Quantities that converge at first order. The mean converges faster and
 # is reported on its own.
 _FIRST_ORDER = ("value", "order_rate", "ergodic_constant", "variance", "density")
+# Critical ratios 0.05, 0.1, 0.25, 0.4, 0.5, 0.6 and 0.75.
+_COST_PAIRS = (
+    (0.1, 1.9),
+    (0.2, 1.8),
+    (0.5, 1.5),
+    (0.8, 1.2),
+    (1.0, 1.0),
+    (1.2, 0.8),
+    (1.5, 0.5),
+)
+_NEWSVENDOR_SIZE = 145
+_NEWSVENDOR_SIZES = (73, 145, 289, 577)
 
 
 def solve(game: Instance) -> dict[str, Any]:
@@ -157,15 +183,85 @@ def convergence() -> dict[str, Any]:
     }
 
 
+def _stockouts(size: int) -> tuple[torch.Tensor, torch.Tensor, bool]:
+    """Solve the newsvendor nodes for every cost pair on one grid.
+
+    Returns:
+        The stationary densities, shape `(pairs, nodes, size)`, the
+        stockout probabilities, shape `(pairs, nodes)`, and whether every
+        node converged.
+    """
+    problem = newsvendor_problem(_COST_PAIRS, size=size)
+    result = ErgodicSolver(tol=_CONVERGENCE_TOL).solve(problem)
+    stockout = lower_partial_moment(result.density, 0.0, grid=problem.grid)
+    return result.density, stockout, bool(result.status.converged.all())
+
+
+def newsvendor() -> dict[str, Any]:
+    r"""Compare the stationary stockout probabilities with the newsvendor ratio.
+
+    Returns:
+        The grid, the data of the four nodes, per cost pair the costs, the
+        ratio $h / (h + b)$, and per node the stockout probability and the
+        stationary density, and per grid the largest distance of each node
+        from the ratio over the cost pairs, with the observed orders.
+    """
+    ratio = torch.tensor(
+        [newsvendor_stockout_probability(*pair) for pair in _COST_PAIRS],
+        dtype=torch.float64,
+    )
+    density, stockout, converged = _stockouts(_NEWSVENDOR_SIZE)
+    rows = []
+    for size in _NEWSVENDOR_SIZES:
+        _, refined, refined_converged = _stockouts(size)
+        largest = (refined - ratio[:, None]).abs().amax(dim=0)
+        rows.append(
+            {
+                "size": size,
+                "spacing": newsvendor_problem(_COST_PAIRS[:1], size=size).grid.spacing,
+                "converged": refined_converged,
+                "errors": {
+                    f"node {node}": float(f"{error:.3e}")
+                    for node, error in enumerate(largest.tolist())
+                },
+            }
+        )
+    grid = newsvendor_problem(_COST_PAIRS[:1], size=_NEWSVENDOR_SIZE).grid
+    return {
+        "lower": grid.lower,
+        "upper": grid.upper,
+        "size": grid.size,
+        "converged": converged,
+        "nodes": [
+            dict(zip(NEWSVENDOR_NODES, values, strict=True))
+            for values in zip(*NEWSVENDOR_NODES.values(), strict=True)
+        ],
+        "pairs": [
+            {
+                "holding_cost": holding,
+                "backlog_cost": backlog,
+                "ratio": round(float(ratio[index]), _DIGITS + 2),
+                "stockout": [
+                    round(value, _DIGITS + 2) for value in stockout[index].tolist()
+                ],
+                "density": [_rounded(row) for row in density[index].tolist()],
+            }
+            for index, (holding, backlog) in enumerate(_COST_PAIRS)
+        ],
+        "refinement": {"rows": rows, "orders": observed_orders(rows)},
+    }
+
+
 def figure() -> dict[str, Any]:
-    """Return the data of the long-horizon and the convergence figures.
+    """Return the data of the long-horizon, convergence and newsvendor figures.
 
     Returns:
         The grid, the options of the solver, the stationary density and the
         ergodic constant, and per horizon the density, its distance to the
         stationary density over time, the expected cost, the average cost
         and the slope of the cost, and the errors of the ergodic solver
-        under grid refinement (`convergence`).
+        under grid refinement (`convergence`), and the stockout
+        probabilities against the newsvendor ratio (`newsvendor`).
     """
     runs = [
         solve(replace(_GAME, horizon=horizon, steps=int(_STEPS_PER_UNIT * horizon)))
@@ -212,4 +308,5 @@ def figure() -> dict[str, Any]:
         },
         "runs": records,
         "convergence": convergence(),
+        "newsvendor": newsvendor(),
     }

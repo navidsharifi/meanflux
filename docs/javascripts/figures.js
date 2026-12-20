@@ -121,6 +121,11 @@
     return ticks;
   }
 
+  /** A tick of a logarithmic axis, in decimals down to 0.001 and as a power of ten below. */
+  function logLabel(tick) {
+    return tick >= 1e-3 ? String(Number(tick.toPrecision(3))) : tick.toExponential(0);
+  }
+
   /** A duration in seconds with the unit that keeps it between 1 and 1000. */
   function formatSeconds(seconds) {
     const units = [[1, "s"], [1e-3, "ms"], [1e-6, "µs"], [1e-9, "ns"]];
@@ -2054,6 +2059,8 @@
     select(0);
   }
 
+  const ORDINALS = ["zeroth", "first", "second", "third"];
+
   /** Smallest and largest observed order between the two finest grids. */
   function finestOrders(orders) {
     const last = Object.values(orders).map((values) => values[values.length - 1]);
@@ -2062,11 +2069,12 @@
 
   /**
    * Largest errors against a closed form on grids that halve the spacing,
-   * on logarithmic axes, with a guide of slope one. `quantities` lists the
-   * keys of `row.errors` with their labels, `describe(row)` heads the
-   * tooltip and `facts` follow the observed orders under the chart.
+   * on logarithmic axes, with a guide of slope `order` (one by default).
+   * `quantities` lists the keys of `row.errors` with their labels,
+   * `describe(row)` heads the tooltip and `facts` follow the observed
+   * orders under the chart.
    */
-  function convergenceChart(container, study, { quantities, axis, describe, facts }) {
+  function convergenceChart(container, study, { quantities, axis, describe, facts, order = 1 }) {
     const rows = study.rows;
     const bar = html("div", { class: "mf-toolbar" }, container);
     const legend = html("div", { class: "mf-legend mf-legend--toggles" }, bar);
@@ -2082,7 +2090,7 @@
       toggle.style.setProperty("--mf-series", `var(--mf-series-${index})`);
     });
     const guideKey = html("div", { class: "mf-legend" }, bar);
-    html("span", { class: "mf-key mf-key--exact" }, guideKey, "first order, slope 1");
+    html("span", { class: "mf-key mf-key--exact" }, guideKey, `${ORDINALS[order]} order, slope ${order}`);
     const stage = html("div", { class: "mf-stage" }, container);
     const factsRow = html("div", { class: "mf-facts" }, container);
     const tip = tooltip(container);
@@ -2095,7 +2103,7 @@
     const errors = rows.flatMap((row) => Object.values(row.errors));
     const [eLow, eHigh] = [Math.min(...errors) / 2.5, Math.max(...errors) * 1.6];
     const y = logScale(eHigh, eLow, top, height - bottom);
-    const guide = (h) => (0.5 * Math.min(...Object.values(rows[rows.length - 1].errors)) * h) / hLow;
+    const guide = (h) => 0.5 * Math.min(...Object.values(rows[rows.length - 1].errors)) * (h / hLow) ** order;
 
     function draw() {
       const figure = svg("svg", {
@@ -2107,7 +2115,7 @@
       for (const tick of logTicks(eLow, eHigh)) {
         svg("line", { x1: left, x2: width - right, y1: y(tick), y2: y(tick), class: "mf-grid" }, figure);
         const label = svg("text", { x: left - 6, y: y(tick), class: "mf-axis-label", "text-anchor": "end", dy: "0.35em" }, figure);
-        label.textContent = format(tick, 3);
+        label.textContent = logLabel(tick);
       }
       spacings.forEach((h) => {
         const label = svg("text", { x: x(h), y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, figure);
@@ -2209,6 +2217,182 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* Newsvendor ratio: without a coupling cost the stationary stockout   */
+  /* probability of every node is h / (h + b).                           */
+  /* ------------------------------------------------------------------ */
+
+  /** Largest distance of the stockout probabilities of a cost pair from its newsvendor ratio. */
+  function newsvendorGap(pair) {
+    return Math.max(...pair.stockout.map((value) => Math.abs(value - pair.ratio)));
+  }
+
+  /** Short description of a node by its ordering cost, demand, volatility and fill factor. */
+  function nodeLabel(node) {
+    return `c ${node.ordering_cost}, D ${node.demand}, σ ${node.volatility}, φ ${node.fill_factor}`;
+  }
+
+  function renderErgodicNewsvendor(container, data) {
+    const study = data.newsvendor;
+    const pairs = study.pairs;
+    const nodes = study.nodes;
+    const bar = html("div", { class: "mf-toolbar" }, container);
+    html("span", { class: "mf-toolbar__label" }, bar, "Critical ratio h / (h + b)");
+    const group = html("div", { class: "mf-segmented", role: "group", "aria-label": "Critical ratio" }, bar);
+    const choices = pairs.map((pair, index) => button(group, format(pair.ratio, 2), () => choose(index), index === 0));
+    const legend = html("div", { class: "mf-legend mf-legend--wide" }, container);
+    nodes.forEach((node, index) => {
+      const key = html("span", { class: "mf-key mf-key--series" }, legend, nodeLabel(node));
+      key.style.setProperty("--mf-series", `var(--mf-series-${index})`);
+    });
+    html("span", { class: "mf-key mf-key--exact" }, legend, "h / (h + b)");
+    const layout = html("div", { class: "mf-split" }, container);
+    const facts = html("div", { class: "mf-facts" }, container);
+    const tip = tooltip(container);
+    const points = gridPoints(study.lower, study.upper, study.size);
+    const [width, height] = [340, 250];
+    const [left, right, top, bottom] = [40, 10, 26, 40];
+    const [xLow, xHigh] = densityBand(points, pairs.flatMap((pair) => pair.density), 0.002);
+    const densityTicks = linearTicks(Math.max(...pairs.flatMap((pair) => pair.density.flat())));
+    const yMax = densityTicks[densityTicks.length - 1];
+    const xDensity = (value) => left + ((width - left - right) * (value - xLow)) / (xHigh - xLow);
+    const yDensity = (value) => height - bottom - ((height - top - bottom) * value) / yMax;
+    const ratioTicks = linearTicks(Math.max(...pairs.flatMap((pair) => [pair.ratio, ...pair.stockout])));
+    const ratioMax = ratioTicks[ratioTicks.length - 1];
+    const xRatio = (value) => left + ((width - left - right) * value) / ratioMax;
+    const yRatio = (value) => height - bottom - ((height - top - bottom) * value) / ratioMax;
+    const shown = points.map((x, point) => [x, point]).filter(([x]) => x >= xLow && x <= xHigh);
+    const below = shown.filter(([x]) => x <= 0);
+
+    function panel(title, axis) {
+      const chart = svg("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": title, class: "mf-svg" }, html("div", {}, layout));
+      const heading = svg("text", { x: left, y: top - 12, class: "mf-axis-label" }, chart);
+      heading.textContent = title;
+      const label = svg("text", { x: (left + width - right) / 2, y: height - 4, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+      label.textContent = axis;
+      return chart;
+    }
+
+    const densityChart = panel("stationary density m(x), P(X < 0) shaded", "inventory x");
+    densityTicks.forEach((tick) => {
+      svg("line", { x1: left, x2: width - right, y1: yDensity(tick), y2: yDensity(tick), class: "mf-grid" }, densityChart);
+      const label = svg("text", { x: left - 6, y: yDensity(tick), class: "mf-axis-label", "text-anchor": "end", dy: "0.35em" }, densityChart);
+      label.textContent = format(tick);
+    });
+    for (let tick = xLow; tick <= xHigh; tick += 2) {
+      const label = svg("text", { x: xDensity(tick), y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, densityChart);
+      label.textContent = String(tick);
+    }
+    svg("line", { x1: xDensity(0), x2: xDensity(0), y1: top, y2: height - bottom, class: "mf-guide" }, densityChart);
+    const areas = nodes.map((node, index) => svg("path", { style: `fill: var(--mf-series-${index}); opacity: 0.14` }, densityChart));
+    const curves = nodes.map((node, index) => svg("path", { class: "mf-line mf-line--series", style: `stroke: var(--mf-series-${index})` }, densityChart));
+
+    const ratioChart = panel("stockout probability P(X < 0)", "newsvendor ratio h / (h + b)");
+    ratioTicks.forEach((tick) => {
+      svg("line", { x1: left, x2: width - right, y1: yRatio(tick), y2: yRatio(tick), class: "mf-grid" }, ratioChart);
+      const label = svg("text", { x: left - 6, y: yRatio(tick), class: "mf-axis-label", "text-anchor": "end", dy: "0.35em" }, ratioChart);
+      label.textContent = format(tick);
+      const axisLabel = svg("text", { x: xRatio(tick), y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, ratioChart);
+      axisLabel.textContent = format(tick);
+    });
+    svg("path", { d: `M${xRatio(0)},${yRatio(0)}L${xRatio(ratioMax)},${yRatio(ratioMax)}`, class: "mf-line mf-line--exact" }, ratioChart);
+    // One ring per node, of growing radius, so that coinciding points stay visible.
+    const dots = pairs.map((pair) =>
+      pair.stockout.map((value, node) => svg("circle", { cx: xRatio(pair.ratio), cy: yRatio(value), class: "mf-ring", style: `stroke: var(--mf-series-${node})` }, ratioChart))
+    );
+
+    function describe(index) {
+      const pair = pairs[index];
+      return [
+        `h = ${pair.holding_cost}, b = ${pair.backlog_cost}, h / (h + b) = ${format(pair.ratio, 4)}`,
+        ...pair.stockout.map((value, node) => `${nodeLabel(nodes[node])}: P(X < 0) = ${format(value, 4)}`),
+      ];
+    }
+
+    let chosen = 0;
+    let clock = 0;
+
+    function paint(share) {
+      const [pair, next] = [pairs[chosen], pairs[(chosen + 1) % pairs.length]];
+      nodes.forEach((node, index) => {
+        const value = (point) => (1 - share) * pair.density[index][point] + share * next.density[index][point];
+        curves[index].setAttribute("d", shown.map(([x, point], order) => `${order ? "L" : "M"}${xDensity(x).toFixed(1)},${yDensity(value(point)).toFixed(1)}`).join(""));
+        const edge = below.map(([x, point]) => `L${xDensity(x).toFixed(1)},${yDensity(value(point)).toFixed(1)}`).join("");
+        areas[index].setAttribute("d", `M${xDensity(below[0][0]).toFixed(1)},${yDensity(0)}${edge}L${xDensity(0).toFixed(1)},${yDensity(0)}Z`);
+      });
+    }
+
+    function select(index) {
+      chosen = index;
+      clock = 0;
+      press(choices, index);
+      dots.forEach((row, point) => row.forEach((dot, node) => {
+        dot.setAttribute("r", String((point === index ? 3 : 1.5) + (point === index ? 2.2 : 1) * node));
+        dot.style.opacity = point === index ? "1" : "0.4";
+      }));
+      const pair = pairs[index];
+      facts.replaceChildren(
+        ...[
+          `h = ${pair.holding_cost}, b = ${pair.backlog_cost}`,
+          `h / (h + b) = ${format(pair.ratio, 4)}`,
+          `P(X < 0) from ${format(Math.min(...pair.stockout), 4)} to ${format(Math.max(...pair.stockout), 4)}`,
+          `largest gap ${newsvendorGap(pair).toExponential(1)} on ${study.size} points`,
+        ].map((text) => html("span", {}, null, text))
+      );
+      paint(0);
+    }
+
+    ratioChart.addEventListener("pointermove", (event) => {
+      const box = ratioChart.getBoundingClientRect();
+      const drawn = ((event.clientX - box.left) / box.width) * width;
+      let index = 0;
+      pairs.forEach((pair, point) => {
+        if (Math.abs(xRatio(pair.ratio) - drawn) < Math.abs(xRatio(pairs[index].ratio) - drawn)) index = point;
+      });
+      tip.show(describe(index), event.clientX, event.clientY);
+    });
+    ratioChart.addEventListener("pointerleave", () => tip.hide());
+    ratioChart.addEventListener("click", (event) => {
+      const box = ratioChart.getBoundingClientRect();
+      const drawn = ((event.clientX - box.left) / box.width) * width;
+      const distances = pairs.map((pair) => Math.abs(xRatio(pair.ratio) - drawn));
+      choose(distances.indexOf(Math.min(...distances)));
+    });
+    densityChart.addEventListener("pointermove", (event) => tip.show(describe(chosen), event.clientX, event.clientY));
+    densityChart.addEventListener("pointerleave", () => tip.hide());
+
+    const hold = 1.4;
+    const glide = 0.6;
+    function tick(seconds) {
+      clock += seconds;
+      if (clock < hold) return;
+      if (clock < hold + glide) {
+        paint((clock - hold) / glide);
+        return;
+      }
+      select((chosen + 1) % pairs.length);
+    }
+
+    const state = animate(container, tick);
+    const relabel = playButton(bar, state);
+    function choose(index) {
+      state.playing = false;
+      relabel();
+      select(index);
+    }
+
+    select(0);
+    const errors = html("div", { class: "mf-part" }, container);
+    const refinement = study.refinement;
+    convergenceChart(errors, refinement, {
+      quantities: nodes.map((node, index) => [`node ${index}`, nodeLabel(node)]),
+      axis: "grid spacing h",
+      describe: (row) => `${row.size} points, largest gap over ${pairs.length} cost pairs`,
+      facts: [`|P(X < 0) - h / (h + b)| over h / (h + b) from ${format(pairs[0].ratio, 2)} to ${format(pairs[pairs.length - 1].ratio, 2)}`],
+      order: 2,
+    });
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Mounting                                                            */
   /* ------------------------------------------------------------------ */
 
@@ -2223,6 +2407,7 @@
     "coupling-congestion": renderCouplingCongestion,
     ergodic: renderErgodic,
     "ergodic-convergence": renderErgodicConvergence,
+    "ergodic-newsvendor": renderErgodicNewsvendor,
     hamiltonians: renderHamiltonians,
     network: renderNetwork,
     operators: renderOperators,
@@ -2266,6 +2451,7 @@
       coveredWidth,
       logScale,
       logTicks,
+      logLabel,
       linearTicks,
       formatSeconds,
       formatResidual,
@@ -2278,6 +2464,8 @@
       stockoutChange,
       settledSpan,
       densityBand,
+      newsvendorGap,
+      nodeLabel,
     };
   } else if (typeof document$ !== "undefined") {
     document$.subscribe(mountAll);
