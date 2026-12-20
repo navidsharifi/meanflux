@@ -1206,3 +1206,35 @@ def test_repr_shows_the_node_solver_and_the_options() -> None:
         "GaussSeidelSolver(\n  max_iter=7, tol=1e-08, check_interval=1"
     )
     assert "(solver): FixedPointSolver(" in text
+
+
+def test_sweeps_report_a_supplier_whose_customers_truncate_the_grid() -> None:
+    # The case of D228: on [-4, 8] the root has three leaves of demand 1
+    # and a backlog cost of 0.5. Its stockouts leave the leaves short, the
+    # densities pile up at the ends, and the sweeps alternate without
+    # converging. The node solver says why (issue #73).
+    float64 = torch.float64
+    problem = ErgodicProblem(
+        hamiltonian=OrderRateHamiltonian(
+            1.0,
+            0.5,
+            torch.tensor([0.5, 1.0, 1.0, 1.0], dtype=float64),
+            dtype=float64,
+        ),
+        grid=Grid(lower=-4.0, upper=8.0, size=49),
+        demand=torch.tensor([0.0, 1.0, 1.0, 1.0], dtype=float64),
+        volatility=0.5,
+        network=SupplyNetwork([None, 0, 0, 0]),
+    )
+    solver = GaussSeidelSolver(
+        ErgodicSolver(tol=1e-10, validate=True), tol=1e-9, max_iter=12
+    )
+
+    with pytest.warns(UserWarning, match="the grid truncates it"):
+        result = solver.solve(problem)
+
+    assert not bool(result.status.converged)
+    ratios = result.relative_boundary_density()
+    # The leaves pile up at the lower end and the root at the upper one.
+    assert float(ratios[..., 1:, 0].min()) == pytest.approx(1.0, abs=1e-12)
+    assert float(ratios[..., 0, 1]) == pytest.approx(1.0, abs=1e-12)

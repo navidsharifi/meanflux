@@ -235,3 +235,39 @@ class ErgodicResult:
     order_rate: torch.Tensor
     ergodic_constant: torch.Tensor
     status: ConvergenceStatus
+
+    def relative_boundary_density(self) -> torch.Tensor:
+        r"""Return the density at both ends of the grid relative to its largest value.
+
+        Both ends of the grid reflect, so a density that the grid truncates
+        keeps its mass at an end instead of losing it. The ratios
+        $m_0 / \max_i m_i$ and $m_{N_x - 1} / \max_i m_i$ do not depend on
+        the grid spacing. They are 1 when the mass piles up at an end, as
+        for a node whose ordering at the demand costs more than the largest
+        backlog on the grid, whose stockout probability is then 1. A
+        density that decays inside the grid gives ratios many orders of
+        magnitude smaller. The computation reads no value on the host.
+
+        Returns:
+            The ratios at the lower and the upper end, shape
+            `(*batch, V, 2)`, in the dtype of the density.
+
+        Example:
+            A uniform density reaches its largest value at both ends.
+
+            >>> import torch
+            >>> from meanflux import ErgodicResult
+            >>> from meanflux.core import ConvergenceStatus
+            >>> density = torch.tensor([[0.25, 0.25, 0.25, 0.25, 0.25]])
+            >>> result = ErgodicResult(
+            ...     value=torch.zeros(1, 5),
+            ...     density=density,
+            ...     order_rate=torch.zeros(1, 5),
+            ...     ergodic_constant=torch.zeros(1),
+            ...     status=ConvergenceStatus.start(torch.zeros(1), tol=1.0),
+            ... )
+            >>> result.relative_boundary_density()
+            tensor([[1., 1.]])
+        """
+        ends = self.density[..., [0, -1]]
+        return ends / self.density.amax(dim=-1, keepdim=True)

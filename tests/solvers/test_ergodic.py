@@ -1421,6 +1421,7 @@ def test_a_graph_solve_allocates_no_more_than_the_eager_solve() -> None:
         ({"tol": float("nan")}, ValueError, "tol"),
         ({"tol": "small"}, TypeError, "tol"),
         ({"check_interval": 0}, ValueError, "check_interval"),
+        ({"validate": 1}, TypeError, "validate"),
     ],
 )
 def test_options_are_validated(
@@ -1437,6 +1438,98 @@ def test_a_problem_of_another_type_is_rejected() -> None:
 
 def test_repr_shows_the_options() -> None:
     assert repr(ErgodicSolver(max_iter=7)) == (
-        "ErgodicSolver(max_iter=7, tol=1e-08, check_interval=1, cuda_graph=False)"
+        "ErgodicSolver(max_iter=7, tol=1e-08, check_interval=1, cuda_graph=False, "
+        "validate=False)"
     )
-    assert repr(ErgodicSolver(cuda_graph=True)).endswith("cuda_graph=True)")
+    assert repr(ErgodicSolver(validate=True)).endswith("validate=True)")
+    assert "cuda_graph=True" in repr(ErgodicSolver(cuda_graph=True))
+
+
+# Truncation by the grid (D228, D230).
+
+TRUNCATING_GRID = Grid(lower=-4.0, upper=8.0, size=49)
+
+
+def truncated_problem(demand: torch.Tensor | float = 2.0) -> ErgodicProblem:
+    """Return nodes whose ordering at the demand costs more than any backlog.
+
+    Ordering at the demand 2 costs $c D^2 / 2 = 2$ per unit of time, and the
+    backlog at the lower end of `TRUNCATING_GRID` costs $b |x_0| = 2$, so
+    the density settles at that end. A demand of 0.5 stays inside the grid.
+    """
+    return ErgodicProblem(
+        hamiltonian=OrderRateHamiltonian(1.0, 0.5, 0.5, dtype=torch.float64),
+        grid=TRUNCATING_GRID,
+        demand=demand,
+        volatility=0.5,
+    )
+
+
+def test_validate_warns_when_the_grid_truncates_the_density() -> None:
+    solver = ErgodicSolver(tol=1e-10, validate=True)
+
+    with pytest.warns(
+        UserWarning, match=r"100% .* lower end of the grid \[-4.0, 8.0\]"
+    ):
+        result = solver.solve(truncated_problem())
+
+    # The mass piles up at the lower end, so the stockout probability is 1.
+    assert bool(result.status.converged)
+    ratios = result.relative_boundary_density()
+    assert float(ratios[..., 0]) == 1.0
+    assert float(ratios[..., 1]) < 1e-20
+    stockout = lower_partial_moment(result.density, 0.0, grid=TRUNCATING_GRID)
+    assert float(stockout) == pytest.approx(1.0, abs=1e-6)
+
+
+def test_without_validate_a_truncated_density_raises_no_warning() -> None:
+    # Warnings are errors in the test suite.
+    result = ErgodicSolver(tol=1e-10).solve(truncated_problem())
+
+    assert float(result.relative_boundary_density()[..., 0]) == 1.0
+
+
+def test_validate_is_silent_when_every_density_decays_inside_the_grid() -> None:
+    result = ErgodicSolver(tol=1e-10, validate=True).solve(nodes_problem())
+
+    assert bool(result.status.converged)
+    assert float(result.relative_boundary_density().max()) < 1e-3
+
+
+def test_validate_warns_once_per_end_for_one_truncated_node_among_several() -> None:
+    problem = truncated_problem(torch.tensor([0.5, 2.0, 0.5], dtype=torch.float64))
+
+    with pytest.warns(UserWarning, match="lower end") as caught:
+        result = ErgodicSolver(tol=1e-10, validate=True).solve(problem)
+
+    assert len(caught) == 1
+    ratios = result.relative_boundary_density()
+    assert ratios.shape == (3, 2)
+    assert ratios[1, 0].item() == 1.0
+    assert float(ratios[[0, 2]].max()) < 1e-3
+
+
+def test_validate_reads_one_value_on_the_host(
+    host_sync_counter: HostSyncCounter,
+) -> None:
+    problem = nodes_problem()
+
+    with host_sync_counter() as plain:
+        ErgodicSolver(tol=1e-10).solve(problem)
+    with host_sync_counter() as validated:
+        ErgodicSolver(tol=1e-10, validate=True).solve(problem)
+
+    assert validated == [*plain, "tolist"]
+
+
+def test_validate_is_skipped_inside_vmap() -> None:
+    solver = ErgodicSolver(tol=1e-10, validate=True)
+
+    def ratios(demand: torch.Tensor) -> torch.Tensor:
+        return solver.solve(truncated_problem(demand)).relative_boundary_density()
+
+    # No value can be read under the map, so no warning, and no error.
+    mapped = torch.func.vmap(ratios)(torch.tensor([2.0, 2.5], dtype=torch.float64))
+
+    assert mapped.shape == (2, 1, 2)
+    assert mapped[:, 0, 0].tolist() == [1.0, 1.0]
