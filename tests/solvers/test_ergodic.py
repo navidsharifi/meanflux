@@ -51,6 +51,7 @@ from tests.instances import (
     MEAN_TARGET,
     UPPER_END,
     Instance,
+    newsvendor_problem,
 )
 from tests.oracles import (
     ergodic_linear_quadratic_equilibrium,
@@ -828,25 +829,14 @@ def test_without_any_fill_the_inventory_drifts_down_at_the_demand() -> None:
 def stockout_errors(size: int) -> torch.Tensor:
     """Return the distance of the stockouts of four nodes from the critical ratio.
 
-    The nodes share the holding cost 0.2 and the backlog cost 2 and differ
-    in the demand, the fill factor, the volatility and the ordering cost.
+    The nodes of `NEWSVENDOR_NODES` share the holding cost 0.2 and the
+    backlog cost 2 and differ in the demand, the fill factor, the volatility
+    and the ordering cost.
     """
-    grid = Grid(lower=-8.0, upper=10.0, size=size)
-    problem = ErgodicProblem(
-        hamiltonian=OrderRateHamiltonian(
-            torch.tensor([1.0, 1.0, 0.5, 2.0], dtype=torch.float64),
-            0.2,
-            2.0,
-            dtype=torch.float64,
-        ),
-        grid=grid,
-        demand=torch.tensor([0.3, 1.0, 0.6, 0.5], dtype=torch.float64),
-        volatility=torch.tensor([0.5, 0.8, 0.6, 0.7], dtype=torch.float64),
-        fill_factor=torch.tensor([1.0, 0.5, 0.8, 0.9], dtype=torch.float64),
-    )
+    problem = newsvendor_problem([(0.2, 2.0)], size=size)
     result = ErgodicSolver(tol=1e-11).solve(problem)
-    assert bool(result.status.converged)
-    stockout = lower_partial_moment(result.density, 0.0, grid=grid)
+    assert bool(result.status.converged.all())
+    stockout = lower_partial_moment(result.density, 0.0, grid=problem.grid)
     return (stockout - newsvendor_stockout_probability(0.2, 2.0)).abs()
 
 

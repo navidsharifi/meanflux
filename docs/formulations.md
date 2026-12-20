@@ -399,6 +399,41 @@ reading under which the upwind scheme conserves the mass $h \sum_i m_i$.
 MeanFlux computes these moments exactly for that density at any threshold,
 so the stockout threshold $x = 0$ need not be a grid point.
 
+Without a coupling cost the stationary stockout probability of the
+order-rate game has a closed form. Differentiating the ergodic HJB equation
+in $x$ shows that $w = u'$ solves
+
+$$
+-\nu \, w'' + H_0'(w) \, w' = \ell'(x) .
+$$
+
+Multiply by the stationary density and integrate by parts. The left-hand
+side becomes $\int w \, \big( -\nu \, m'' - (m \, H_0'(w))' \big) \, dx = 0$,
+because $m$ solves the adjoint equation. Since $\ell' = c_h$ above zero and
+$-c_b$ below it, this leaves $c_h (1 - \pi) = c_b \, \pi$, that is
+
+$$
+\pi = \frac{c_h}{c_h + c_b} ,
+$$
+
+the critical ratio of the newsvendor model[^20] [^13], whatever $H_0$ and
+the volatility. The argument holds on the real line. On the grid the
+scheme and the reflecting ends leave an error, which the figure measures.
+
+<div class="mf-figure" data-figure="ergodic-newsvendor" data-src="../assets/figures/ergodic.json"></div>
+<p class="mf-caption">Stationary densities and stockout probabilities of
+four nodes without a coupling cost, solved by <code>ErgodicSolver</code>
+and integrated with <code>lower_partial_moment</code> at build time. The
+nodes differ in the ordering cost c, the demand D, the volatility
+&sigma; and the fill factor &phi; of the
+<a href="api/hamiltonians.md">order-rate Hamiltonian</a>, so their
+densities differ, but for each cost pair the shaded mass below zero is
+the same, and every point lies on the diagonal. The lower chart gives the
+largest gap per node over the seven cost pairs on four grids. It falls
+faster than first order, and the dashed line has slope two. Choose a
+ratio or click a point, play the animation, and hover for the
+values.</p>
+
 [^1]: J.-M. Lasry and P.-L. Lions (2007). Mean field games. *Japanese Journal of Mathematics*, 2(1), 229-260.
 [^2]: M. Huang, R. P. Malhamé and P. E. Caines (2006). Large population stochastic dynamic games. *Communications in Information and Systems*, 6(3), 221-252.
 [^3]: Y. Achdou and I. Capuzzo-Dolcetta (2010). Mean field games: numerical methods. *SIAM Journal on Numerical Analysis*, 48(3), 1136-1162.
@@ -418,3 +453,4 @@ so the stockout threshold $x = 0$ need not be a grid point.
 [^17]: P. Cardaliaguet, J.-M. Lasry, P.-L. Lions and A. Porretta (2012). Long time average of mean field games. *Networks and Heterogeneous Media*, 7(2), 279-301.
 [^18]: M. Bardi (2012). Explicit solutions of some linear-quadratic mean field games. *Networks and Heterogeneous Media*, 7(2), 243-261.
 [^19]: B. M. Irons and R. C. Tuck (1969). A version of the Aitken accelerator for computer iteration. *International Journal for Numerical Methods in Engineering*, 1(3), 275-277. The form used here is the dynamic relaxation of U. Küttler and W. A. Wall (2008). Fixed-point fluid-structure interaction solvers with dynamic relaxation. *Computational Mechanics*, 43, 61-72.
+[^20]: K. J. Arrow, T. Harris and J. Marschak (1951). Optimal inventory policy. *Econometrica*, 19(3), 250-272.

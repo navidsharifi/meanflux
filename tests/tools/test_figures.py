@@ -15,8 +15,13 @@ import torch
 
 import meanflux
 from meanflux import SupplyNetwork
-from tests.instances import CONGESTION
-from tests.oracles import looped_customer_sum, node_levels
+from meanflux.numerics import lower_partial_moment
+from tests.instances import CONGESTION, NEWSVENDOR_NODES, newsvendor_problem
+from tests.oracles import (
+    looped_customer_sum,
+    newsvendor_stockout_probability,
+    node_levels,
+)
 from tools.figures import (
     FIGURES,
     benchmarks,
@@ -36,14 +41,19 @@ from tools.figures.__main__ import main
 SCRIPT = Path(__file__).parents[2] / "docs" / "javascripts" / "figures.js"
 CPU = torch.device("cpu")
 SMALL_GAME = replace(CONGESTION, coupling=1.0)
+SMALL_COST_PAIRS = ((0.1, 1.9), (1.0, 1.0), (1.5, 0.5))
 SMALL_ERGODIC = {
     "_GAME": SMALL_GAME,
     "_HORIZONS": (1.0, 2.0),
     "_STEPS_PER_UNIT": 4,
     "_SIZES": (101, 201),
+    "_COST_PAIRS": SMALL_COST_PAIRS,
+    "_NEWSVENDOR_SIZE": 73,
+    "_NEWSVENDOR_SIZES": (73, 145),
 }
-"""Two short horizons of the long-horizon figure on the coarse test grid, and
-two grids of the convergence figure."""
+"""Two short horizons of the long-horizon figure on the coarse test grid, two
+grids of the convergence figure, and three cost pairs on two grids of the
+newsvendor figure."""
 
 
 @pytest.fixture
@@ -452,6 +462,60 @@ def test_ergodic_solves_converge_to_the_closed_form_at_first_order(
     ]
     for name, (order,) in data["orders"].items():
         assert 0.85 < order < 1.1
+        assert order == pytest.approx(
+            math.log2(coarse["errors"][name] / fine["errors"][name]), abs=0.01
+        )
+
+
+def test_newsvendor_figure_holds_the_stockouts_of_the_library(
+    ergodic_figure: dict[str, Any],
+) -> None:
+    data = ergodic_figure["newsvendor"]
+    pairs = SMALL_COST_PAIRS
+    problem = newsvendor_problem(pairs, size=73)
+    result = meanflux.ErgodicSolver(tol=1e-11).solve(problem)
+    stockout = lower_partial_moment(result.density, 0.0, grid=problem.grid)
+
+    assert (data["lower"], data["upper"], data["size"]) == (-8.0, 10.0, 73)
+    assert data["converged"]
+    assert data["nodes"] == [
+        dict(zip(NEWSVENDOR_NODES, values, strict=True))
+        for values in zip(*NEWSVENDOR_NODES.values(), strict=True)
+    ]
+    assert [
+        (pair["holding_cost"], pair["backlog_cost"]) for pair in data["pairs"]
+    ] == list(pairs)
+    for index, pair in enumerate(data["pairs"]):
+        assert pair["ratio"] == pytest.approx(
+            newsvendor_stockout_probability(*pairs[index]), abs=1e-6
+        )
+        assert pair["stockout"] == pytest.approx(stockout[index].tolist(), abs=1e-6)
+        assert len(pair["density"]) == len(NEWSVENDOR_NODES["demand"])
+        for row, expected in zip(
+            pair["density"], result.density[index].tolist(), strict=True
+        ):
+            assert row == pytest.approx(expected, abs=1e-4)
+            assert 0.25 * sum(row) == pytest.approx(1.0, abs=1e-3)
+            # The density stays away from both reflecting ends.
+            assert max(row[0], row[-1]) < 1e-3
+        # Within three points of the ratio on the coarse grid (measured 2.8e-2).
+        assert max(abs(value - pair["ratio"]) for value in pair["stockout"]) < 0.03
+
+
+def test_newsvendor_gap_falls_faster_than_first_order(
+    ergodic_figure: dict[str, Any],
+) -> None:
+    refinement = ergodic_figure["newsvendor"]["refinement"]
+    coarse, fine = refinement["rows"]
+
+    assert [row["size"] for row in refinement["rows"]] == [73, 145]
+    assert [row["spacing"] for row in refinement["rows"]] == [0.25, 0.125]
+    assert list(coarse["errors"]) == [f"node {node}" for node in range(4)]
+    assert coarse["converged"]
+    assert fine["converged"]
+    for name, (order,) in refinement["orders"].items():
+        # Measured 1.30 to 3.03 between 73 and 145 points.
+        assert order > 1.1
         assert order == pytest.approx(
             math.log2(coarse["errors"][name] / fine["errors"][name]), abs=0.01
         )
@@ -1005,6 +1069,25 @@ def test_browser_helper_reads_the_orders_of_the_finest_grids() -> None:
     )
 
     assert json.loads(result.stdout) == [0.96, 1.01]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_browser_helpers_measure_the_gap_to_the_ratio_and_name_a_node() -> None:
+    pair = {"ratio": 0.25, "stockout": [0.2504, 0.2489, 0.25]}
+    node = dict(zip(NEWSVENDOR_NODES, (0.5, 0.6, 0.6, 0.8), strict=True))
+    check = f"""
+    const figures = require({json.dumps(str(SCRIPT))});
+    const gap = figures.newsvendorGap({json.dumps(pair)});
+    console.log(JSON.stringify([gap, figures.nodeLabel({json.dumps(node)})]));
+    """
+
+    result = subprocess.run(
+        ["node", "-e", check], capture_output=True, encoding="utf-8", check=True
+    )
+
+    gap, label = json.loads(result.stdout)
+    assert gap == pytest.approx(0.0011)
+    assert label == "c 0.5, D 0.6, \u03c3 0.6, \u03c6 0.8"
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")

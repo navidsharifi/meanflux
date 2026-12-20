@@ -10,6 +10,7 @@ from meanflux import (
     LinearQuadraticHamiltonian,
     LocalCouplingCost,
     MeanTargetCouplingCost,
+    OrderRateHamiltonian,
 )
 from meanflux.numerics import midpoint
 from tests.instances import (
@@ -19,9 +20,11 @@ from tests.instances import (
     INSTANCES,
     MEAN_TARGET,
     MEAN_TARGET_GAME,
+    NEWSVENDOR_NODES,
     Instance,
     batch_key,
     batched_problem,
+    newsvendor_problem,
 )
 from tests.oracles import (
     ergodic_linear_quadratic_equilibrium,
@@ -169,3 +172,27 @@ def test_instances_of_different_coupling_kinds_have_different_keys() -> None:
     }
 
     assert len(keys) == 3
+
+
+def test_newsvendor_problem_holds_one_scenario_per_cost_pair() -> None:
+    problem = newsvendor_problem([(0.2, 2.0), (1.0, 1.0)], size=37)
+    hamiltonian = problem.hamiltonian
+    assert isinstance(hamiltonian, OrderRateHamiltonian)
+
+    assert problem.batch_shape == (2,)
+    assert problem.num_nodes == len(NEWSVENDOR_NODES["demand"])
+    assert (problem.grid.lower, problem.grid.upper, problem.grid.size) == (
+        -8.0,
+        10.0,
+        37,
+    )
+    assert hamiltonian.holding_cost.tolist() == [[0.2] * 4, [1.0] * 4]
+    assert hamiltonian.backlog_cost.tolist() == [[2.0] * 4, [1.0] * 4]
+    for name, tensor in (
+        ("ordering_cost", hamiltonian.ordering_cost),
+        ("demand", problem.demand),
+        ("volatility", problem.volatility),
+        ("fill_factor", problem.fill_factor),
+    ):
+        assert tensor.dtype == torch.float64
+        assert tensor.tolist() == [list(NEWSVENDOR_NODES[name])] * 2
