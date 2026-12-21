@@ -116,7 +116,7 @@ from meanflux.core._validation import positive_float, validate_count
 from meanflux.core.convergence import ConvergenceStatus
 from meanflux.core.finite_horizon import FiniteHorizonProblem, FiniteHorizonResult
 from meanflux.core.solver_base import Solver
-from meanflux.solvers._problem_adapter import _ProblemAdapter
+from meanflux.solvers._chunks import solve_in_chunks
 from meanflux.solvers._scheme import _Scheme
 
 __all__ = ["FixedPointSolver"]
@@ -295,57 +295,7 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
         scenarios = problem.batch_shape.numel()
         if self.chunk_size is None or scenarios <= self.chunk_size:
             return self._solve(problem)
-        return self._solve_in_chunks(problem, self.chunk_size)
-
-    def _solve_in_chunks(
-        self, problem: FiniteHorizonProblem, chunk_size: int
-    ) -> FiniteHorizonResult:
-        """Solve `chunk_size` scenarios of the flattened batch at a time.
-
-        Each chunk is solved under `torch.func.functional_call` with the
-        slices of the batched tensors of the problem, those of its
-        Hamiltonian and coupling cost included, and is written into its
-        slice of the outputs. The outputs are allocated from the first
-        chunk, so they are batched as the chunks are under `torch.func.vmap`.
-        """
-        batch_shape = problem.batch_shape
-        scenarios = batch_shape.numel()
-        tensors = problem._scenario_tensors()
-        adapter = _ProblemAdapter(problem)
-        outputs: list[torch.Tensor] = []
-        statuses: list[ConvergenceStatus] = []
-        for start in range(0, scenarios, chunk_size):
-            chunk: FiniteHorizonResult = torch.func.functional_call(
-                adapter,
-                {
-                    f"problem.{name}": tensor[start : start + chunk_size]
-                    for name, tensor in tensors.items()
-                },
-                (self._solve,),
-            )
-            fields = (chunk.value, chunk.density, chunk.order_rate)
-            if not outputs:
-                outputs = [
-                    field.new_empty((scenarios, *field.shape[1:])) for field in fields
-                ]
-            for output, field in zip(outputs, fields, strict=True):
-                output[start : start + chunk_size] = field
-            statuses.append(chunk.status)
-            # Freed before the next chunk is solved, not after.
-            del chunk, fields
-        value, density, order_rate = (
-            output.reshape(*batch_shape, *output.shape[1:]) for output in outputs
-        )
-        return FiniteHorizonResult(
-            value=value,
-            density=density,
-            order_rate=order_rate,
-            status=ConvergenceStatus(
-                converged=_concatenate(statuses, "converged", batch_shape),
-                num_iterations=_concatenate(statuses, "num_iterations", batch_shape),
-                residual=_concatenate(statuses, "residual", batch_shape),
-            ),
-        )
+        return solve_in_chunks(self._solve, problem, self.chunk_size)
 
     def _solve(self, problem: FiniteHorizonProblem) -> FiniteHorizonResult:
         """Solve every scenario of `problem` at once.
@@ -467,15 +417,6 @@ def _iterate_with_aitken(
         status.freeze(density, update),
         next_gap,
         _aitken_relaxation(gap, next_gap, relaxation),
-    )
-
-
-def _concatenate(
-    statuses: list[ConvergenceStatus], name: str, batch_shape: torch.Size
-) -> torch.Tensor:
-    """Concatenate one field of the statuses of the chunks into the batch shape."""
-    return torch.cat([getattr(status, name) for status in statuses]).reshape(
-        batch_shape
     )
 
 

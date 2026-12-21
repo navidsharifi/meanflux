@@ -3,7 +3,7 @@
 `torch.func.functional_call` swaps the tensors of a module for the duration
 of its `forward` and restores them after. A problem has no `forward`, so
 the solvers wrap it in `_ProblemAdapter` to solve it with other tensors:
-`FixedPointSolver` with the scenarios of one chunk, and `GaussSeidelSolver`
+`solve_in_chunks` with the scenarios of one chunk, and `GaussSeidelSolver`
 with the nodes of one level of a network.
 """
 

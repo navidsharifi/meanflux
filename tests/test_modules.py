@@ -432,6 +432,12 @@ def module_inputs_newton_solver(device: torch.device) -> list[ModuleInput]:
             desc="parameters",
         ),
         ModuleInput(
+            # Two chunks of one scenario, each solved with swapped tensors.
+            lambda: NewtonSolver(max_iter=1, gmres_iterations=2, chunk_size=1),
+            forward_input=(problems[1].constructor(),),
+            desc="chunks",
+        ),
+        ModuleInput(
             lambda: NewtonSolver(max_iter=2, gmres_iterations=2),
             forward_input=(problems[3].constructor(),),
             desc="every-coefficient-a-parameter",
