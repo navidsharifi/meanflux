@@ -44,6 +44,9 @@ SOLVERS: dict[str, Solver[Any, FiniteHorizonResult]] = {
     "NewtonSolver": NewtonSolver(
         max_iter=2, tol=1e-300, gmres_iterations=2, newton_iterations=8
     ),
+    "NewtonSolver-chunks": NewtonSolver(
+        max_iter=2, tol=1e-300, gmres_iterations=2, newton_iterations=8, chunk_size=2
+    ),
 }
 """Every finite-horizon solver, with a fixed number of iterations, by name."""
 

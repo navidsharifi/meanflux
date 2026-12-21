@@ -191,9 +191,21 @@ result = solver.solve(problem)
 A game without a coupling cost is solved by the start of the iteration,
 one HJB sweep and one FP sweep. The nodes of a problem are independent
 games with their own Krylov space, step length and convergence flag, as in
-`ErgodicSolver`. `FixedPointSolver` remains the solver for scenario sets
-that need `chunk_size` and for launch-bound solves with `cuda_graph`, which
-`NewtonSolver` does not have.
+`ErgodicSolver`.
+
+`NewtonSolver` takes the two options of `FixedPointSolver` described
+above, for large and for small batches. With `chunk_size` it solves that
+many scenarios at a time, and the peak is the three outputs of the batch
+and the peak of one chunk. With `cuda_graph` it captures the iterations
+between two host reads once and replays them, so that every later block is
+one launch. A captured block agrees bit for bit with the eager one that
+takes the same reduction levels, and the allocated peak stays that of the
+eager solve.
+
+```python
+solver = NewtonSolver(tol=1e-10, chunk_size=256)
+solver = NewtonSolver(tol=1e-10, check_interval=2, cuda_graph=True)
+```
 
 ::: meanflux.solvers.newton
     options:

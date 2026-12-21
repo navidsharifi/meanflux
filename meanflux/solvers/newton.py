@@ -106,7 +106,23 @@ the tridiagonal solver. A batch that fills the device has $\ell = 0$, 32
 trajectories with the default of ten GMRES iterations, and a small batch up
 to $\lceil \log_2 N_x \rceil$ levels. The line search holds the values and
 the densities of its six step lengths, about 25 trajectories with the
-temporaries of one evaluation of the equations.
+temporaries of one evaluation of the equations. With `chunk_size` $c$ the
+solver flattens the batch and solves $c$ scenarios at a time, as
+`FixedPointSolver` does, writing each chunk into the three output
+trajectories. The peak then falls to the three outputs of the batch and the
+peak of one chunk, and each chunk stops on its own flags.
+
+On a GPU a small solve is bound by kernel launches, several thousand per
+iteration. Between two host reads of the flags an iteration has no Python
+branch on tensor values, so with `cuda_graph` the solver captures one block
+of `check_interval` iterations as a CUDA graph and replays it, one launch
+per block, as `FixedPointSolver` does. The graph reads and writes the
+value, the density, the equations and the status in place, and its private
+memory pool holds the temporaries of one block until the solve returns.
+`torch.cuda.graph` synchronises the device once per capture, and with
+`chunk_size` every chunk captures its own graph. Under capture the
+tridiagonal factorisation picks its own number of reduction levels, so the
+result differs from the eager one by rounding only.
 
 References:
     Y. Achdou and I. Capuzzo-Dolcetta (2010). Mean field games: numerical
@@ -132,10 +148,12 @@ References:
 """
 
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 import torch.nn.functional as F
 
+from meanflux.core._cuda_graphs import capturable, capture_block
 from meanflux.core._validation import positive_float, validate_count
 from meanflux.core.convergence import ConvergenceStatus
 from meanflux.core.finite_horizon import FiniteHorizonProblem, FiniteHorizonResult
@@ -148,6 +166,7 @@ from meanflux.numerics._tridiagonal_factorization import (
 )
 from meanflux.numerics._tridiagonal_product import transposed_product
 from meanflux.numerics.operators import one_sided_differences, upwind_generator
+from meanflux.solvers._chunks import solve_in_chunks
 from meanflux.solvers._line_search import armijo_index
 from meanflux.solvers._scheme import _Scheme
 
@@ -187,9 +206,24 @@ class NewtonSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
             sweeps each.
         newton_iterations: Newton iterations of each implicit HJB step of
             the start, at least 1 (see `meanflux.numerics.hjb_step`).
+        chunk_size: Number of scenarios solved at a time, at least 1, or
+            `None` to solve the whole batch at once. The result does not
+            depend on it beyond rounding, and the convergence flags are read
+            once per checkpoint of each chunk.
+        cuda_graph: Whether to capture the `check_interval` iterations
+            between two checkpoints once as a CUDA graph and replay it for
+            every later full block. The first block runs eagerly, as the
+            warm-up that PyTorch asks for before a capture, and so does a
+            last block shorter than `check_interval`. The graph is used on a
+            CUDA device only, and not when autograd records the solve or a
+            `torch.func` transform wraps it. The solver then runs eagerly,
+            so the option never changes what a solve can do. The result
+            equals the eager one up to rounding (see the module
+            description).
 
     Raises:
-        TypeError: If an option is not a Python number of the right kind.
+        TypeError: If an option is not a Python number or bool of the right
+            kind.
         ValueError: If an option is out of range.
 
     Example:
@@ -229,6 +263,8 @@ class NewtonSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
         check_interval: int = 1,
         gmres_iterations: int = 10,
         newton_iterations: int = 4,
+        chunk_size: int | None = None,
+        cuda_graph: bool = False,
     ) -> None:
         """Check and store the options."""
         super().__init__()
@@ -239,11 +275,19 @@ class NewtonSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
             ("newton_iterations", newton_iterations),
         ):
             validate_count(count, name, minimum=1)
+        if chunk_size is not None:
+            validate_count(chunk_size, "chunk_size", minimum=1)
+        if not isinstance(cuda_graph, bool):
+            raise TypeError(
+                f"Expected cuda_graph to be a bool, got {type(cuda_graph).__name__}."
+            )
         self.max_iter = max_iter
         self.tol = positive_float(tol, "tol")
         self.check_interval = check_interval
         self.gmres_iterations = gmres_iterations
         self.newton_iterations = newton_iterations
+        self.chunk_size = chunk_size
+        self.cuda_graph = cuda_graph
 
     def extra_repr(self) -> str:
         """Show the options."""
@@ -251,7 +295,8 @@ class NewtonSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
             f"max_iter={self.max_iter}, tol={self.tol}, "
             f"check_interval={self.check_interval}, "
             f"gmres_iterations={self.gmres_iterations}, "
-            f"newton_iterations={self.newton_iterations}"
+            f"newton_iterations={self.newton_iterations}, "
+            f"chunk_size={self.chunk_size}, cuda_graph={self.cuda_graph}"
         )
 
     def forward(self, problem: FiniteHorizonProblem) -> FiniteHorizonResult:
@@ -280,24 +325,61 @@ class NewtonSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
                 "NewtonSolver solves independent nodes, and the problem has "
                 "a network. Solve it with GaussSeidelSolver(NewtonSolver())."
             )
+        scenarios = problem.batch_shape.numel()
+        if self.chunk_size is None or scenarios <= self.chunk_size:
+            return self._solve(problem)
+        return solve_in_chunks(self._solve, problem, self.chunk_size)
+
+    def _solve(self, problem: FiniteHorizonProblem) -> FiniteHorizonResult:
+        """Solve every scenario of `problem` at once.
+
+        The iterations run in blocks of `check_interval`, each followed by a
+        checkpoint. With `cuda_graph`, the second full block is captured and
+        every later full block is a replay of that graph.
+        """
         scheme = _Scheme.of(problem, newton_iterations=self.newton_iterations)
         held = scheme.initial.unsqueeze(-2).expand(scheme.trajectory_shape)
         value = scheme.hjb_sweep(scheme.cost(held))
         density = scheme.fokker_planck_sweep(value)
-        equations = _equations(scheme, value, density)
-        status = ConvergenceStatus.start(_size(equations), tol=self.tol)
-        search = scheme.stacked(_STEP_LENGTHS)
-        for iteration in range(self.max_iter):
-            value, density, equations = _step(
-                scheme,
-                search,
-                (value, density, equations),
-                status,
-                gmres_iterations=self.gmres_iterations,
-            )
-            status = status.update(_size(equations), tol=self.tol)
-            if status.should_stop(iteration, check_interval=self.check_interval):
+        state = (value, density, _equations(scheme, value, density))
+        del held, value, density
+        status = ConvergenceStatus.start(_residual(*state), tol=self.tol)
+        step = partial(
+            _step,
+            scheme,
+            scheme.stacked(_STEP_LENGTHS),
+            gmres_iterations=self.gmres_iterations,
+        )
+        graph: torch.cuda.CUDAGraph | None = None
+        for start in range(0, self.max_iter, self.check_interval):
+            count = min(self.check_interval, self.max_iter - start)
+            full = count == self.check_interval
+            if (
+                graph is None
+                and full
+                and start > 0
+                and self.cuda_graph
+                and capturable(*state)
+            ):
+                graph = capture_block(
+                    step,
+                    _residual,
+                    state,
+                    status,
+                    count=self.check_interval,
+                    tol=self.tol,
+                )
+            if graph is not None and full:
+                graph.replay()
+            else:
+                for _ in range(count):
+                    state = step(*state, status)
+                    status = status.update(_residual(*state), tol=self.tol)
+            if status.should_stop(
+                start + count - 1, check_interval=self.check_interval
+            ):
                 break
+        value, density, _ = state
         dtype = problem.initial_density.dtype
         return FiniteHorizonResult(
             value=value.to(dtype),
@@ -476,6 +558,17 @@ def _size(equations: torch.Tensor) -> torch.Tensor:
     return equations.abs().amax(dim=_NODE_DIMS)
 
 
+def _residual(
+    value: torch.Tensor, density: torch.Tensor, equations: torch.Tensor
+) -> torch.Tensor:
+    """Return the residual of the state of an iteration, the size of its equations.
+
+    The density of an iterate solves the FP equations, so the HJB equations
+    are all that is left of the discrete system.
+    """
+    return _size(equations)
+
+
 def _merit(equations: torch.Tensor) -> torch.Tensor:
     """Return half the sum of the squared equations per node and scenario."""
     return 0.5 * equations.square().sum(dim=_NODE_DIMS)
@@ -484,7 +577,9 @@ def _merit(equations: torch.Tensor) -> torch.Tensor:
 def _step(
     scheme: _Scheme,
     search: _Scheme,
-    state: _State,
+    value: torch.Tensor,
+    density: torch.Tensor,
+    equations: torch.Tensor,
     status: ConvergenceStatus,
     *,
     gmres_iterations: int,
@@ -495,14 +590,16 @@ def _step(
         scheme: The discrete system.
         search: The same system with one copy of every scenario per step
             length, for the line search.
-        state: The value, its density and its HJB equations.
+        value: Value function of the iterate, shape
+            `(*batch, V, Nt + 1, Nx)`.
+        density: Its density, of the same shape.
+        equations: Its HJB equations, shape `(*batch, V, Nt, Nx)`.
         status: Status per node and scenario.
         gmres_iterations: GMRES iterations of the Newton system.
 
     Returns:
         The next value, its density and its HJB equations.
     """
-    value, density, equations = state
     linearisation = _Linearisation.at(scheme, value, density)
     source = gmres(
         linearisation.preconditioned_product,

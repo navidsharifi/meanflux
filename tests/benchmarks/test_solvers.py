@@ -10,8 +10,9 @@ GPU, four iterations with a host read after each are timed eagerly and with
 `cuda_graph=True`, where the solver captures one iteration and replays it.
 
 The workload of `NewtonSolver` is two iterations on the same game, each
-with the default of ten GMRES iterations, without a host read. On the GPU,
-four iterations with a host read after each are timed too.
+with the default of ten GMRES iterations, without a host read, and the same
+solve in chunks of 16 scenarios. On the GPU, four iterations with a host
+read after each are timed eagerly and with `cuda_graph=True`.
 
 The workload of `GaussSeidelSolver` is two sweeps over a distribution
 network of 7 nodes in three levels, with 16 scenarios on 201 grid points and
@@ -135,10 +136,24 @@ def test_newton_solver(guarded_benchmark: GuardedBenchmark) -> None:
     assert result.density.shape == (SCENARIOS, 1, STEPS + 1, GRID)
 
 
+def test_newton_solver_in_chunks(guarded_benchmark: GuardedBenchmark) -> None:
+    problem = mean_target_problem(DEVICE)
+    solver = NewtonSolver(
+        max_iter=2, tol=1e-300, check_interval=5, chunk_size=CHUNK_SIZE
+    )
+
+    result = guarded_benchmark(lambda: solver.solve(problem), host_syncs=0)
+
+    assert result.density.shape == (SCENARIOS, 1, STEPS + 1, GRID)
+
+
 @pytest.mark.gpu
-def test_newton_solver_with_host_reads(guarded_benchmark: GuardedBenchmark) -> None:
+@pytest.mark.parametrize("cuda_graph", [False, True], ids=["eager", "graph"])
+def test_newton_solver_with_host_reads(
+    guarded_benchmark: GuardedBenchmark, cuda_graph: bool
+) -> None:
     problem = mean_target_problem("cuda")
-    solver = NewtonSolver(**CHECKED)
+    solver = NewtonSolver(**CHECKED, cuda_graph=cuda_graph)
 
     result = guarded_benchmark(lambda: solver.solve(problem), host_syncs=4)
 
