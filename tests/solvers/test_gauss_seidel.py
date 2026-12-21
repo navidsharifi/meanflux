@@ -1139,17 +1139,16 @@ def test_operation_count_per_ergodic_sweep_is_fixed(
             GaussSeidelSolver(
                 UNROLLED_ERGODIC_NODES, max_iter=max_iter, tol=1e-300, check_interval=5
             ).solve(problem)
-        counts.append(sum(name.startswith("aten::") for name in operations))
+        counts.append(len(operations))
     with operation_counter() as operations:
         UNROLLED_ERGODIC_NODES.solve(
             independent_ergodic_problem(node, node.demand, node.fill_factor)
         )
-    node_operations = sum(name.startswith("aten::") for name in operations)
+    node_operations = len(operations)
 
     # A sweep of the serial chain is three node solves, the demand and the
     # fill factor of each level, the writes of its results, the residual and
-    # the freezing. Shapes fix the count. The `prims` namespace is left out,
-    # as for the node solver.
+    # the freezing. Shapes fix the count.
     assert counts[1] - counts[0] - 3 * node_operations == OPERATIONS_PER_ERGODIC_SWEEP
 
 

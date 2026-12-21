@@ -190,11 +190,13 @@ def test_batched_solve_equals_looped_solves(iterations: int) -> None:
                 rhs[first, second],
                 iterations=iterations,
             )
+            # Rounding is relative to the solution, whose entries reach 17.
+            scale = float(alone.abs().max())
             torch.testing.assert_close(
                 batched[first, second],
                 alone,
                 rtol=0.0,
-                atol=rounding_tolerance(torch.float64),
+                atol=rounding_tolerance(torch.float64) * scale,
             )
 
 

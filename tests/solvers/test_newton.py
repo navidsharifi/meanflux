@@ -54,11 +54,11 @@ TIME_GRID = TimeGrid(horizon=1.0, steps=10)
 # Tensor operations of one iteration on `game_problem()` with the default of
 # ten GMRES iterations, and of one more GMRES iteration, pinned (see
 # `test_operation_count_per_iteration_is_fixed`).
-OPERATIONS_PER_ITERATION = 15192
-OPERATIONS_PER_GMRES_ITERATION = 1310
+OPERATIONS_PER_ITERATION = 15066
+OPERATIONS_PER_GMRES_ITERATION = 1298
 # Operations of one iteration without a coupling cost, where the matrix of
 # the Newton system is the identity and no sweep is made for it.
-OPERATIONS_PER_UNCOUPLED_ITERATION = 1247
+OPERATIONS_PER_UNCOUPLED_ITERATION = 1241
 
 # A solve with a fixed number of iterations: the flags are never read.
 UNROLLED: dict[str, Any] = {"max_iter": 2, "tol": 1e-300, "check_interval": 5}

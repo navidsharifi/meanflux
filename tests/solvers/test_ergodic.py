@@ -61,13 +61,11 @@ from tests.strategies import EXAMPLES, instances
 from tests.tolerances import rounding_tolerance
 from tools.cuda_graphs import GraphSpy, as_if_captured
 
-# ATen operations of one iteration of each stage on the uncoupled game of
+# Tensor operations of one iteration of each stage on the uncoupled game of
 # `uncoupled_problem`, pinned (see
 # `test_operation_count_per_iteration_is_fixed`): 232 for a Newton iteration
 # of the HJB stage, 243 for one of the coupled stage, and 210 for a policy
-# iteration. Through PyTorch 2.15 the forward-mode derivative of the
-# Jacobian also dispatches `prims::mul` and `prims::add` operations, which
-# PyTorch 2.16 does not, so the pin leaves the `prims` namespace out.
+# iteration.
 OPERATIONS_PER_ITERATION = 685
 
 # Newton iterations of the HJB stage on the uncoupled game, with the
@@ -1213,7 +1211,7 @@ def test_operation_count_per_iteration_is_fixed(
             ErgodicSolver(max_iter=max_iter, tol=1e-300, check_interval=5).solve(
                 problem
             )
-        counts.append(sum(name.startswith("aten::") for name in operations))
+        counts.append(len(operations))
 
     # One more iteration of the HJB stage, of the coupled stage and of the
     # policy iteration. The coupled stage builds a Jacobian and solves a

@@ -148,3 +148,20 @@ def test_forward_mode_products_with_python_numbers_run_under_the_recorder(
     for value, reference in zip(recorded, expected, strict=True):
         assert value.dtype == reference.dtype
         assert torch.equal(value, reference)
+
+
+def test_a_zero_tangent_has_one_operation_count_on_every_release() -> None:
+    constant = torch.linspace(0.0, 1.0, 5)
+    primal = torch.linspace(1.0, 2.0, 5)
+    tangent = torch.ones(5)
+
+    with OperationRecorder() as recorder:
+        torch.func.jvp(lambda x: x + constant, (primal,), (tangent,))
+
+    # The sum, the zero tangent of the constant, and the tangent of the sum.
+    assert recorder.names == [
+        "aten::add.Tensor",
+        "aten::_efficientzerotensor",
+        "aten::_to_copy",
+    ]
+    assert recorder.elements == 15

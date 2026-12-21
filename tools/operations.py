@@ -120,7 +120,11 @@ class OperationRecorder(TorchDispatchMode):
 
     An operation that only returns a view of its input, such as a slice,
     launches no kernel and is left out. So is one that returns no tensor,
-    such as the promotion of two dtypes.
+    such as the promotion of two dtypes, and an operator of the `prims`
+    namespace. PyTorch up to 2.15 routes the arithmetic of a forward-mode
+    product with a zero tangent through `prims.add` and `prims.mul`, which
+    only call the operators that do the work, and PyTorch 2.16 calls those
+    directly. Leaving the wrappers out gives one count on every release.
 
     Attributes:
         names: Name of each recorded operation, in the order of execution.
@@ -164,7 +168,7 @@ class OperationRecorder(TorchDispatchMode):
             for value in returns
         )
         makes_tensor = any("Tensor" in str(value.type) for value in returns)
-        if makes_tensor and not is_view:
+        if makes_tensor and not is_view and func.namespace != "prims":
             self.names.append(func.name())
             outputs = result if isinstance(result, (tuple, list)) else (result,)
             self.elements += sum(
