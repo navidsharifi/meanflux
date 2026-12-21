@@ -7,8 +7,10 @@ exercises the hybrid path, where the batch alone occupies the device. The
 upwind operators run on the same shape, once on their own and once as the
 assembly and solve of a whole implicit step, and so do the quadratures of
 the density and the two time steps of the MFG scheme (the HJB step with its
-default Newton iterations, and the Fokker-Planck step). All of them run on
-the GPU when one is available. The replay of
+default Newton iterations, and the Fokker-Planck step). The factorisation
+of the main workload and a solve with its factors, for the matrices and for
+their transposes, are the work of a Krylov product of `NewtonSolver`. All
+of them run on the GPU when one is available. The replay of
 a solve captured in a CUDA graph is timed on a GPU only.
 """
 
@@ -24,6 +26,10 @@ from meanflux.numerics import (
     one_sided_differences,
     solve_tridiagonal,
     upwind_generator,
+)
+from meanflux.numerics._tridiagonal_factorization import (
+    factor_tridiagonal,
+    solve_factored_tridiagonal,
 )
 from tests.fixture_types import GuardedBenchmark
 from tests.oracles import tridiagonal_system, upwind_coefficients
@@ -76,6 +82,29 @@ def test_tridiagonal_forward_and_jvp(guarded_benchmark: GuardedBenchmark) -> Non
 
     assert solution.shape == (SCENARIOS, NODES, GRID)
     assert tangent.shape == (SCENARIOS, NODES, GRID)
+
+
+def test_tridiagonal_factorization(guarded_benchmark: GuardedBenchmark) -> None:
+    *matrix, _ = tridiagonal_system(SCENARIOS, NODES, size=GRID, device=DEVICE)
+
+    factorization = guarded_benchmark(lambda: factor_tridiagonal(*matrix), host_syncs=0)
+
+    assert factorization.thomas.shape[-2:] == (SCENARIOS, NODES)
+
+
+@pytest.mark.parametrize("adjoint", [False, True], ids=["plain", "adjoint"])
+def test_factored_tridiagonal_solve(
+    guarded_benchmark: GuardedBenchmark, adjoint: bool
+) -> None:
+    *matrix, rhs = tridiagonal_system(SCENARIOS, NODES, size=GRID, device=DEVICE)
+    factorization = factor_tridiagonal(*matrix)
+
+    solution = guarded_benchmark(
+        lambda: solve_factored_tridiagonal(factorization, rhs, adjoint=adjoint),
+        host_syncs=0,
+    )
+
+    assert solution.shape == (SCENARIOS, NODES, GRID)
 
 
 def test_one_sided_differences(guarded_benchmark: GuardedBenchmark) -> None:

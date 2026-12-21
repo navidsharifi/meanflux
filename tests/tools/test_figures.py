@@ -687,8 +687,11 @@ def test_residual_figure_holds_newton_and_the_three_modes_of_the_fixed_point(
         assert all(len(row) == len(costs) for row in series["residual"])
     newton, plain, _, aitken = data["series"]
     # An iteration of Newton's method is ten GMRES iterations of two sweeps
-    # each, and Aitken's rule adds a few operations to a plain iteration.
-    assert newton["operations"] > 2 * plain["operations"]
+    # each. Their solves are substitutions with one factorisation, so it
+    # costs less than two plain iterations, whose HJB steps solve again in
+    # each of their Newton iterations. Aitken's rule adds a few operations to
+    # a plain iteration.
+    assert plain["operations"] < newton["operations"] < 2 * plain["operations"]
     assert plain["operations"] < aitken["operations"] < plain["operations"] + 50
 
 

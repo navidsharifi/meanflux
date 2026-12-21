@@ -34,6 +34,7 @@ from meanflux.numerics import (
     midpoint,
     one_sided_differences,
 )
+from meanflux.numerics.tridiagonal import _reduction_levels
 from tests.fixture_types import HostSyncCounter, OperationCounter
 from tests.instances import (
     CONGESTION,
@@ -55,11 +56,11 @@ TIME_GRID = TimeGrid(horizon=1.0, steps=10)
 # Tensor operations of one iteration on `game_problem()` with the default of
 # ten GMRES iterations, and of one more GMRES iteration, pinned (see
 # `test_operation_count_per_iteration_is_fixed`).
-OPERATIONS_PER_ITERATION = 15066
-OPERATIONS_PER_GMRES_ITERATION = 1298
+OPERATIONS_PER_ITERATION = 7406
+OPERATIONS_PER_GMRES_ITERATION = 478
 # Operations of one iteration without a coupling cost, where the matrix of
 # the Newton system is the identity and no sweep is made for it.
-OPERATIONS_PER_UNCOUPLED_ITERATION = 1241
+OPERATIONS_PER_UNCOUPLED_ITERATION = 1403
 
 # A solve with a fixed number of iterations: the flags are never read.
 UNROLLED: dict[str, Any] = {"max_iter": 2, "tol": 1e-300, "check_interval": 5}
@@ -927,13 +928,15 @@ def test_solve_has_no_synchronising_operator_on_a_gpu() -> None:
     ("scenarios", "steps", "gmres_iterations"),
     [(64, 10, 10), (16, 40, 10), (64, 10, 5)],
 )
-def test_peak_memory_of_a_solve_stays_within_two_trajectories_per_gmres_iteration(
+def test_peak_memory_of_a_solve_stays_within_the_krylov_basis_and_the_factors(
     scenarios: int, steps: int, gmres_iterations: int
 ) -> None:
-    # Measured 29.3, 31.3 and 24.3 trajectories, and 24.7 for the last on
-    # the GPU. The Krylov basis of k + 1 vectors is copied once while a
-    # vector is added, and the line search holds about 25 trajectories
-    # whatever k is.
+    # Measured 41.5, 48.7 and 36.0 trajectories with 5, 7 and 5 reduction
+    # levels (8 threads), and 30.2 without a level. The Krylov basis of
+    # k + 1 vectors is copied once while a vector is added, the factors of
+    # the linearisation are two trajectories per level and three more, and
+    # the line search holds about 25 trajectories whatever k is, after the
+    # factors are freed.
     problem = game_problem(
         grid=Grid(lower=-6.0, upper=8.0, size=201),
         time_grid=TimeGrid(horizon=1.0, steps=steps),
@@ -942,13 +945,14 @@ def test_peak_memory_of_a_solve_stays_within_two_trajectories_per_gmres_iteratio
     solver = NewtonSolver(
         max_iter=1, tol=1e-300, check_interval=2, gmres_iterations=gmres_iterations
     )
+    levels = _reduction_levels(problem.grid.size, scenarios, torch.device("cpu"))
 
     with MemoryRecorder() as memory:
         solver.solve(problem)
 
     trajectory = 8 * scenarios * (steps + 1) * problem.grid.size
-    bound = max(2 * gmres_iterations + 12, 27) * trajectory
-    assert memory.max_memory_allocated <= bound
+    bound = max(2 * gmres_iterations + 12, 27) + 2 * levels + 4
+    assert memory.max_memory_allocated <= bound * trajectory
     assert memory.memory_allocated == 0
 
 
@@ -967,9 +971,12 @@ def test_operation_count_per_iteration_is_fixed(
     ]
     uncoupled = [count(uncoupled_problem(), max_iter=max_iter) for max_iter in (1, 2)]
 
-    # An iteration is a linearisation, ten GMRES iterations of two sweeps of
-    # 10 steps each, the sweep of the step, an FP sweep on six step lengths
-    # and their equations. Shapes fix the count.
+    # An iteration is a linearisation with the factorisation of its 10
+    # matrices, ten GMRES iterations of two sweeps of 10 substitutions each,
+    # the sweep of the step, an FP sweep on six step lengths and their
+    # equations. Shapes fix the count. With a tridiagonal solve in every
+    # sweep the three counts were 15066, 1298 and 1241: without a coupling
+    # cost the factors serve one sweep only.
     assert counts[1] - counts[0] == OPERATIONS_PER_ITERATION
     assert counts[2] - counts[1] == OPERATIONS_PER_ITERATION
     assert krylov[1] - krylov[0] == OPERATIONS_PER_GMRES_ITERATION
