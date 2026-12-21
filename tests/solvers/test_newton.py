@@ -45,6 +45,7 @@ from tests.instances import (
 from tests.oracles import linear_quadratic_equilibrium
 from tests.strategies import EXAMPLES, instances, replay
 from tests.tolerances import rounding_tolerance
+from tools.operations import MemoryRecorder
 
 GAME = MEAN_TARGET_GAME
 
@@ -922,7 +923,6 @@ def test_solve_has_no_synchronising_operator_on_a_gpu() -> None:
         torch.cuda.set_sync_debug_mode(previous)
 
 
-@pytest.mark.gpu
 @pytest.mark.parametrize(
     ("scenarios", "steps", "gmres_iterations"),
     [(64, 10, 10), (16, 40, 10), (64, 10, 5)],
@@ -930,29 +930,26 @@ def test_solve_has_no_synchronising_operator_on_a_gpu() -> None:
 def test_peak_memory_of_a_solve_stays_within_two_trajectories_per_gmres_iteration(
     scenarios: int, steps: int, gmres_iterations: int
 ) -> None:
-    # Measured 31.2, 29.4 and 25.7 trajectories. The Krylov basis of k + 1
-    # vectors is copied once while a vector is added, and the line search
-    # holds about 25 trajectories whatever k is.
+    # Measured 29.3, 31.3 and 24.3 trajectories, and 24.7 for the last on
+    # the GPU. The Krylov basis of k + 1 vectors is copied once while a
+    # vector is added, and the line search holds about 25 trajectories
+    # whatever k is.
     problem = game_problem(
         grid=Grid(lower=-6.0, upper=8.0, size=201),
         time_grid=TimeGrid(horizon=1.0, steps=steps),
-        mean_weight=torch.linspace(
-            -1.0, 1.0, scenarios, dtype=torch.float64, device="cuda"
-        )[:, None],
-        device="cuda",
+        mean_weight=torch.linspace(-1.0, 1.0, scenarios, dtype=torch.float64)[:, None],
     )
     solver = NewtonSolver(
         max_iter=1, tol=1e-300, check_interval=2, gmres_iterations=gmres_iterations
     )
-    before = torch.cuda.memory_allocated()
-    torch.cuda.reset_peak_memory_stats()
 
-    result = solver.solve(problem)
-    peak = torch.cuda.max_memory_allocated() - before
+    with MemoryRecorder() as memory:
+        solver.solve(problem)
 
     trajectory = 8 * scenarios * (steps + 1) * problem.grid.size
-    assert result.value.shape == (scenarios, 1, steps + 1, 201)
-    assert peak <= max(2 * gmres_iterations + 12, 27) * trajectory
+    bound = max(2 * gmres_iterations + 12, 27) * trajectory
+    assert memory.max_memory_allocated <= bound
+    assert memory.memory_allocated == 0
 
 
 def test_operation_count_per_iteration_is_fixed(
