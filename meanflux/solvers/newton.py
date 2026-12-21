@@ -40,9 +40,12 @@ $$
 whose solution is $z = M'(u) \, w$, and the Jacobian of the equations is
 $R'(u) = L - F \, M'(u)$ with $F$ the derivative of the coupling cost in
 the density. Both $L$ and the FP operator are block bidiagonal in time, so
-$L^{-1}$ is a backward sweep and $M'(u)$ a forward sweep of the tridiagonal
-solves of `meanflux.numerics.solve_tridiagonal`. The Jacobian itself is
-dense in space and time when the game is coupled, and it is never formed.
+$L^{-1}$ is a backward sweep and $M'(u)$ a forward sweep of tridiagonal
+solves, with the matrices $I - \Delta t \, A_n$ and their transposes. These
+matrices belong to the linearisation, so the solver factors them once per
+Newton iteration, and every sweep of that iteration is a substitution with
+the same factors, for the matrix and for its transpose. The Jacobian itself
+is dense in space and time when the game is coupled, and it is never formed.
 A Newton step $\delta u = L^{-1} y$ solves
 
 $$
@@ -87,15 +90,23 @@ together return what each returns alone, and the status of a scenario
 reports the largest residual and iteration count of its nodes. A problem
 with a `meanflux.SupplyNetwork` is rejected.
 
-One iteration with $k$ GMRES iterations costs $2k + 1$ sweeps of
-tridiagonal solves on the batch and one FP sweep on six copies of it, where
-an iteration of `FixedPointSolver` costs one FP sweep and one HJB sweep of
-several Newton iterations per step. A solve of $B$ scenarios holds at its
-peak about $2k + 11$ trajectories of shape `(B, V, Nt + 1, Nx)`, 31 with
-the default of ten GMRES iterations, since the Krylov basis of $k + 1$
-vectors is copied once while a vector is added. The line search holds the
-values and the densities of its six step lengths, about 25 trajectories
-with the temporaries of one evaluation of the equations.
+One iteration with $k$ GMRES iterations costs one factorisation of the
+matrices of every time step, $2k + 1$ sweeps of substitutions on the batch
+and one FP sweep on six copies of it, where an iteration of
+`FixedPointSolver` costs one FP sweep and one HJB sweep of several Newton
+iterations per step. A substitution takes between a quarter and a half
+of the tensor operations of a tridiagonal solve, and an iteration about
+half of those it took with a solve in every sweep.
+
+A solve of $B$ scenarios holds at its peak about $2k + 2\ell + 12$
+trajectories of shape `(B, V, Nt + 1, Nx)`. The Krylov basis of $k + 1$
+vectors is copied once while a vector is added, and the factors are
+$2\ell + 3$ trajectories, with $\ell$ the number of reduction levels of
+the tridiagonal solver. A batch that fills the device has $\ell = 0$, 32
+trajectories with the default of ten GMRES iterations, and a small batch up
+to $\lceil \log_2 N_x \rceil$ levels. The line search holds the values and
+the densities of its six step lengths, about 25 trajectories with the
+temporaries of one evaluation of the equations.
 
 References:
     Y. Achdou and I. Capuzzo-Dolcetta (2010). Mean field games: numerical
@@ -130,9 +141,13 @@ from meanflux.core.convergence import ConvergenceStatus
 from meanflux.core.finite_horizon import FiniteHorizonProblem, FiniteHorizonResult
 from meanflux.core.solver_base import Solver
 from meanflux.numerics._gmres import gmres
+from meanflux.numerics._tridiagonal_factorization import (
+    TridiagonalFactorization,
+    factor_tridiagonal,
+    solve_factored_tridiagonal,
+)
 from meanflux.numerics._tridiagonal_product import transposed_product
 from meanflux.numerics.operators import one_sided_differences, upwind_generator
-from meanflux.numerics.tridiagonal import solve_tridiagonal
 from meanflux.solvers._line_search import armijo_index
 from meanflux.solvers._scheme import _Scheme
 
@@ -144,7 +159,6 @@ _STEP_LENGTHS = 6
 # Dimensions of the equations that belong to one node: time and grid.
 _NODE_DIMS = (-2, -1)
 
-_Diagonals = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 # The value, the density and the HJB equations of an iterate.
 _State = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 
@@ -304,8 +318,10 @@ class _Linearisation:
     Attributes:
         scheme: The discrete system.
         density: The density $M(u)$, shape `(*batch, V, Nt + 1, Nx)`.
-        implicit: Diagonals of $I - \Delta t \, A_n$ for every time step,
-            time first, each of shape `(Nt, *batch, V, Nx)`.
+        implicit: The matrices $I - \Delta t \, A_n$ of the time steps with
+            their factors, one entry per step, each for systems of shape
+            `(*batch, V, Nx)`. The backward sweeps solve with them and the
+            forward sweeps with their transposes.
         slopes: Derivatives of the upward drift in the forward difference
             and of the downward drift in the backward difference, each of
             shape `(*batch, V, Nt, Nx)`.
@@ -313,7 +329,7 @@ class _Linearisation:
 
     scheme: _Scheme
     density: torch.Tensor
-    implicit: _Diagonals
+    implicit: tuple[TridiagonalFactorization, ...]
     slopes: tuple[torch.Tensor, torch.Tensor]
 
     @classmethod
@@ -347,13 +363,20 @@ class _Linearisation:
         lower, diagonal, upper = upwind_generator(
             upward, downward, scheme.diffusion.unsqueeze(-1), spacing=spacing
         )
+        implicit = (
+            torch.mul(lower, -step_size),
+            torch.mul(diagonal, -step_size).add_(1.0),
+            torch.mul(upper, -step_size),
+        )
+        # One factorisation per time step, since a sweep solves one step at
+        # a time and the number of reduction levels follows the systems of
+        # one solve.
         return cls(
             scheme=scheme,
             density=density,
-            implicit=(
-                torch.mul(lower, -step_size),
-                torch.mul(diagonal, -step_size).add_(1.0),
-                torch.mul(upper, -step_size),
+            implicit=tuple(
+                factor_tridiagonal(*(band[index] for band in implicit))
+                for index in range(steps)
             ),
             slopes=(scheme.time_last(slopes[0]), scheme.time_last(slopes[1])),
         )
@@ -371,14 +394,11 @@ class _Linearisation:
             $w^0, \dots, w^{N_t - 1}$, of the same shape.
         """
         step_size = self.scheme.problem.time_grid.step_size
-        lower, diagonal, upper = self.implicit
         response = torch.zeros_like(source[..., 0, :])
         responses = []
         for index in range(source.shape[-2] - 1, -1, -1):
-            response = solve_tridiagonal(
-                lower[index],
-                diagonal[index],
-                upper[index],
+            response = solve_factored_tridiagonal(
+                self.implicit[index],
                 torch.add(response, source[..., index, :], alpha=step_size),
             )
             responses.append(response)
@@ -413,14 +433,11 @@ class _Linearisation:
             spacing=problem.grid.spacing,
         )
         source = transposed_product(*change, self.density[..., 1:, :])
-        lower, diagonal, upper = self.implicit
         response = torch.zeros_like(source[..., 0, :])
         responses = [response]
         for index in range(source.shape[-2]):
-            response = solve_tridiagonal(
-                lower[index],
-                diagonal[index],
-                upper[index],
+            response = solve_factored_tridiagonal(
+                self.implicit[index],
                 torch.add(response, source[..., index, :], alpha=step_size),
                 adjoint=True,
             )

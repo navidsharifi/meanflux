@@ -182,10 +182,10 @@ result = solver.solve(problem)
 
 | One iteration with $k$ GMRES iterations | Cost |
 | --- | --- |
-| Linearisation | one forward-mode product through the upwind drifts |
-| GMRES | $2k$ sweeps of tridiagonal solves over the time grid, and $k$ forward-mode products through the coupling cost |
+| Linearisation | one forward-mode product through the upwind drifts, and one factorisation of the tridiagonal matrices of the time steps |
+| GMRES | $2k$ sweeps of substitutions with those factors over the time grid, and $k$ forward-mode products through the coupling cost |
 | Line search | one FP sweep on six step lengths, and the HJB equations of each |
-| Peak memory | about $2k + 11$ trajectories of shape `(B, V, Nt + 1, Nx)`, 31 with the default $k = 10$ |
+| Peak memory | about $2k + 2\ell + 12$ trajectories of shape `(B, V, Nt + 1, Nx)`, with $\ell$ the reduction levels of the tridiagonal solver. A batch that fills the device has $\ell = 0$, 32 trajectories with the default $k = 10$ |
 | Host reads | one per checkpoint, none inside an iteration |
 
 A game without a coupling cost is solved by the start of the iteration,
