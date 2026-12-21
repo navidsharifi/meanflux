@@ -42,6 +42,7 @@ from tests.instances import (
     CONGESTION,
     INSTANCES,
     MEAN_TARGET_GAME,
+    UPPER_END,
     Instance,
     batched_problem,
 )
@@ -1443,6 +1444,138 @@ def test_a_graph_solve_allocates_no_more_than_the_eager_solve() -> None:
     assert peaks[1] <= peaks[0]
 
 
+# Truncation by the grid (issue #77).
+
+TRUNCATING_GRID = Grid(lower=-4.0, upper=8.0, size=49)
+
+
+def truncated_problem(demand: torch.Tensor | float = 2.0) -> FiniteHorizonProblem:
+    """Return nodes whose ordering at the demand costs more than any backlog.
+
+    Ordering at the demand 2 costs $c D^2 / 2 = 2$ per unit of time, and the
+    backlog at the lower end of `TRUNCATING_GRID` costs $b |x_0| = 2$, so
+    the density moves to that end within the horizon and stays there. With
+    a demand of 0.5 it stays inside the grid. A tensor of demands has one
+    entry per node.
+    """
+    points = TRUNCATING_GRID.points(dtype=torch.float64)
+    density = torch.exp(-2.0 * (points - 1.0) ** 2)
+    density = density / midpoint(density, spacing=TRUNCATING_GRID.spacing)
+    nodes = demand.numel() if isinstance(demand, torch.Tensor) else 1
+    return FiniteHorizonProblem(
+        hamiltonian=OrderRateHamiltonian(1.0, 0.5, 0.5, dtype=torch.float64),
+        grid=TRUNCATING_GRID,
+        time_grid=TimeGrid(horizon=4.0, steps=16),
+        demand=demand.reshape(nodes, 1) if isinstance(demand, torch.Tensor) else demand,
+        volatility=0.5,
+        initial_density=density.expand(nodes, -1),
+    )
+
+
+def test_validate_warns_when_the_grid_truncates_the_density() -> None:
+    solver = NewtonSolver(tol=1e-10, validate=True)
+
+    with pytest.warns(
+        UserWarning,
+        match=r"time point reaches 100% .* lower end of the grid \[-4.0, 8.0\]",
+    ):
+        result = solver.solve(truncated_problem())
+
+    # The solve converges and every density has mass one, so neither shows
+    # that the mass has piled up at the lower end.
+    assert bool(result.status.converged)
+    mass = midpoint(result.density, spacing=TRUNCATING_GRID.spacing)
+    torch.testing.assert_close(mass, torch.ones_like(mass), rtol=0.0, atol=1e-12)
+    ratios = result.relative_boundary_density()
+    assert ratios.shape == (1, 17, 2)
+    assert float(ratios[0, 0, 0]) < 1e-20
+    assert float(ratios[0, -1, 0]) == 1.0
+    assert bool((ratios[0, 1:, 0] >= ratios[0, :-1, 0]).all())
+    assert float(ratios[..., 1].max()) < 1e-10
+
+
+def test_without_validate_a_truncated_density_raises_no_warning() -> None:
+    # Warnings are errors in the test suite.
+    result = NewtonSolver(tol=1e-10).solve(truncated_problem())
+
+    assert float(result.relative_boundary_density()[0, -1, 0]) == 1.0
+
+
+def test_validate_is_silent_when_every_density_decays_inside_the_grid() -> None:
+    result = NewtonSolver(tol=1e-10, validate=True).solve(game_problem())
+
+    assert bool(result.status.converged)
+    assert float(result.relative_boundary_density().max()) < 1e-10
+
+
+def test_validate_reports_the_named_game_that_stays_at_the_upper_end() -> None:
+    # Measured 0.8% of the peak at the upper end, where the initial density
+    # of the game already has 0.7%.
+    with pytest.warns(
+        UserWarning, match=r"upper end of the grid \[-6.0, 8.0\]"
+    ) as caught:
+        result = NewtonSolver(tol=1e-9, validate=True).solve(UPPER_END.problem())
+
+    assert len(caught) == 1
+    assert bool(result.status.converged.all())
+    ratios = result.relative_boundary_density()
+    assert 1e-3 < float(ratios[..., 1].max()) < 1e-2
+    assert float(ratios[..., 0].max()) < 1e-20
+
+
+def test_validate_warns_once_per_end_for_one_truncated_node_among_several() -> None:
+    problem = truncated_problem(torch.tensor([0.5, 2.0, 0.5], dtype=torch.float64))
+
+    with pytest.warns(UserWarning, match="lower end") as caught:
+        result = NewtonSolver(tol=1e-10, validate=True).solve(problem)
+
+    assert len(caught) == 1
+    ratios = result.relative_boundary_density()
+    assert ratios.shape == (3, 17, 2)
+    assert float(ratios[1, -1, 0]) == 1.0
+    assert float(ratios[[0, 2]].max()) < 1e-3
+
+
+@pytest.mark.parametrize("chunk_size", [None, 2])
+def test_validate_reads_one_value_on_the_host(
+    host_sync_counter: HostSyncCounter, chunk_size: int | None
+) -> None:
+    weights = torch.tensor([[-1.0], [0.0], [1.0]], dtype=torch.float64)
+    problem = game_problem(mean_weight=weights)
+    options: dict[str, Any] = {"tol": 1e-10, "chunk_size": chunk_size}
+
+    with host_sync_counter() as plain:
+        NewtonSolver(**options).solve(problem)
+    with host_sync_counter() as validated:
+        NewtonSolver(**options, validate=True).solve(problem)
+
+    # One read for the whole batch, also when it is solved in two chunks.
+    assert validated == [*plain, "tolist"]
+
+
+def test_validate_is_skipped_inside_vmap() -> None:
+    solver = NewtonSolver(max_iter=1, tol=1e-300, check_interval=5, validate=True)
+
+    def ratios(demand: torch.Tensor) -> torch.Tensor:
+        return solver.solve(truncated_problem(demand)).relative_boundary_density()
+
+    # No value can be read under the map, so no warning, and no error.
+    mapped = torch.func.vmap(ratios)(torch.tensor([2.0, 2.5], dtype=torch.float64))
+
+    assert mapped.shape == (2, 1, 17, 2)
+    assert mapped[:, 0, -1, 0].tolist() == [1.0, 1.0]
+
+
+def test_validate_warns_on_a_density_that_is_not_a_number() -> None:
+    # Written as `not ratio <= bound`, so a solve that has blown up warns.
+    problem = truncated_problem()
+    with torch.no_grad():
+        problem.initial_density[0, 3] = float("nan")
+
+    with pytest.warns(UserWarning, match="reaches nan%"):
+        NewtonSolver(max_iter=1, validate=True).solve(problem)
+
+
 # Options.
 
 
@@ -1463,6 +1596,7 @@ def test_a_graph_solve_allocates_no_more_than_the_eager_solve() -> None:
         ({"chunk_size": 0}, ValueError, "chunk_size"),
         ({"chunk_size": 2.0}, TypeError, "chunk_size"),
         ({"cuda_graph": 1}, TypeError, "cuda_graph"),
+        ({"validate": 1}, TypeError, "validate"),
     ],
 )
 def test_options_are_validated(
@@ -1480,8 +1614,8 @@ def test_a_problem_of_another_type_is_rejected() -> None:
 def test_repr_shows_the_options() -> None:
     assert repr(NewtonSolver(max_iter=7, gmres_iterations=5)) == (
         "NewtonSolver(max_iter=7, tol=1e-08, check_interval=1, gmres_iterations=5, "
-        "newton_iterations=4, chunk_size=None, cuda_graph=False)"
+        "newton_iterations=4, chunk_size=None, cuda_graph=False, validate=False)"
     )
-    assert repr(NewtonSolver(chunk_size=64, cuda_graph=True)).endswith(
-        "chunk_size=64, cuda_graph=True)"
+    assert repr(NewtonSolver(chunk_size=64, cuda_graph=True, validate=True)).endswith(
+        "chunk_size=64, cuda_graph=True, validate=True)"
     )

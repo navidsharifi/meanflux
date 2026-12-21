@@ -60,6 +60,7 @@ from meanflux.core._coefficients import (
     coefficient_dtypes,
 )
 from meanflux.core._node_problem import _NodeProblem
+from meanflux.core._truncation import relative_boundary_density
 from meanflux.core.convergence import ConvergenceStatus
 from meanflux.core.coupling_cost_base import CouplingCost
 from meanflux.core.grid import Grid
@@ -269,5 +270,4 @@ class ErgodicResult:
             >>> result.relative_boundary_density()
             tensor([[1., 1.]])
         """
-        ends = self.density[..., [0, -1]]
-        return ends / self.density.amax(dim=-1, keepdim=True)
+        return relative_boundary_density(self.density)

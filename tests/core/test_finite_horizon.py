@@ -9,6 +9,7 @@ import torch
 from torch import nn
 
 from meanflux import (
+    ErgodicResult,
     FiniteHorizonProblem,
     FiniteHorizonResult,
     Grid,
@@ -667,3 +668,112 @@ def test_result_is_a_frozen_record() -> None:
         "order_rate",
         "status",
     ]
+
+
+def result_of(density: torch.Tensor) -> FiniteHorizonResult:
+    """Return a result record that holds `density`, shape `(*batch, V, Nt + 1, Nx)`."""
+    zeros = torch.zeros_like(density)
+    return FiniteHorizonResult(
+        value=zeros,
+        density=density,
+        order_rate=zeros,
+        status=ConvergenceStatus.start(zeros[..., 0, 0, 0], tol=1e-8),
+    )
+
+
+def test_relative_boundary_density_divides_both_ends_by_the_peak_of_each_time(
+    device: torch.device, dtype: torch.dtype
+) -> None:
+    # Two nodes at three time points. The first moves to the upper end, and
+    # the second leaves the lower one.
+    density = torch.tensor(
+        [
+            [
+                [1.0, 2.0, 4.0, 2.0, 0.5],
+                [0.0, 1.0, 3.0, 3.0, 3.0],
+                [0.0, 0.0, 0.0, 1.0, 8.0],
+            ],
+            [
+                [2.0, 2.0, 1.0, 1.0, 1.0],
+                [1.0, 4.0, 1.0, 1.0, 0.0],
+                [0.0, 1.0, 1.0, 1.0, 1.0],
+            ],
+        ],
+        dtype=dtype,
+        device=device,
+    )
+
+    ratios = result_of(density).relative_boundary_density()
+
+    # Powers of two, so every ratio is exact in every dtype.
+    expected = torch.tensor(
+        [
+            [[0.25, 0.125], [0.0, 1.0], [0.0, 1.0]],
+            [[1.0, 0.5], [0.25, 0.0], [0.0, 1.0]],
+        ],
+        dtype=dtype,
+        device=device,
+    )
+    assert ratios.shape == (2, 3, 2)
+    assert ratios.dtype == dtype
+    assert ratios.device == density.device
+    torch.testing.assert_close(ratios, expected, rtol=0.0, atol=0.0)
+
+
+def test_relative_boundary_density_of_a_batch_equals_that_of_each_scenario() -> None:
+    density = torch.rand(
+        3, 2, 4, 7, dtype=torch.float64, generator=torch.Generator().manual_seed(0)
+    )
+
+    batched = result_of(density).relative_boundary_density()
+    looped = torch.stack(
+        [result_of(item).relative_boundary_density() for item in density]
+    )
+
+    assert batched.shape == (3, 2, 4, 2)
+    torch.testing.assert_close(batched, looped, rtol=0.0, atol=0.0)
+
+
+def test_relative_boundary_density_of_a_time_point_equals_the_stationary_one() -> None:
+    # The same routine serves `ErgodicResult`, whose density has no time
+    # dimension.
+    density = torch.rand(
+        2, 4, 7, dtype=torch.float64, generator=torch.Generator().manual_seed(1)
+    )
+    zeros = torch.zeros(2, 7, dtype=torch.float64)
+
+    ratios = result_of(density).relative_boundary_density()
+
+    for index in range(4):
+        stationary = ErgodicResult(
+            value=zeros,
+            density=density[:, index],
+            order_rate=zeros,
+            ergodic_constant=zeros[:, 0],
+            status=ConvergenceStatus.start(zeros[0, 0], tol=1e-8),
+        )
+        assert torch.equal(ratios[:, index], stationary.relative_boundary_density())
+
+
+def test_relative_boundary_density_is_differentiable() -> None:
+    density = torch.rand(
+        1, 3, 5, dtype=torch.float64, generator=torch.Generator().manual_seed(2)
+    ).add_(0.5)
+    density.requires_grad_()
+
+    def ratios(density: torch.Tensor) -> torch.Tensor:
+        return result_of(density).relative_boundary_density()
+
+    assert torch.autograd.gradcheck(ratios, (density,))
+    assert torch.autograd.gradgradcheck(ratios, (density,))
+
+
+def test_relative_boundary_density_reads_nothing_on_the_host(
+    host_sync_counter: HostSyncCounter,
+) -> None:
+    result = result_of(torch.ones(2, 3, 4, 5, dtype=torch.float64))
+
+    with host_sync_counter() as syncs:
+        result.relative_boundary_density()
+
+    assert syncs == []
