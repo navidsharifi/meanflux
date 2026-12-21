@@ -11,8 +11,8 @@ and time to stockout) as differentiable functions of the model parameters.
 
 > No release with functionality is on PyPI yet. The numerical core is
 > being built on `main`, where the equilibrium of one node can already be
-> solved over a finite horizon (`FixedPointSolver`) and in the ergodic
-> regime (`ErgodicSolver`). The
+> solved over a finite horizon (`FixedPointSolver`, `NewtonSolver`) and in
+> the ergodic regime (`ErgodicSolver`). The
 > [API reference](https://navidsharifi.github.io/meanflux/api/) lists what
 > is implemented today.
 

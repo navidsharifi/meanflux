@@ -167,13 +167,12 @@ from meanflux.core.precision import working_dtype
 from meanflux.core.solver_base import Solver
 from meanflux.numerics.operators import one_sided_differences, upwind_generator
 from meanflux.numerics.tridiagonal import solve_tridiagonal
+from meanflux.solvers._line_search import armijo_index
 
 __all__ = ["ErgodicSolver"]
 
 # Number of step lengths of the line search, 1 down to 2^-9.
 _STEP_LENGTHS = 10
-# Sufficient decrease of the Armijo condition (Nocedal and Wright, 2006).
-_ARMIJO = 1e-4
 
 _Residual = Callable[[torch.Tensor], torch.Tensor]
 # A direction maps the unknowns and their equations to a Newton direction.
@@ -737,12 +736,7 @@ def _damped_step(
     candidate_equations = residual(candidates)
     merit = 0.5 * equations.square().sum(dim=-1)
     merits = 0.5 * candidate_equations.square().sum(dim=-1)
-    steps = lengths.reshape(-1, *(1,) * merit.dim())
-    accepted = merits <= (1.0 - 2.0 * _ARMIJO * steps) * merit
-    lowest = torch.nan_to_num(merits, nan=torch.inf).argmin(dim=0)
-    chosen = torch.where(
-        accepted.any(dim=0), accepted.to(torch.int8).argmax(dim=0), lowest
-    )
+    chosen = armijo_index(merit, merits, lengths)
     index = chosen.reshape(1, *chosen.shape, 1)
     return (
         candidates.gather(0, index.expand(1, *unknowns.shape)).squeeze(0),

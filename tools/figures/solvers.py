@@ -26,6 +26,13 @@ A fourth figure refines the grid of the mean-target game with
 $\Delta t = h / 2$ and records the largest errors against the Gaussian
 equilibrium of `tests.oracles`, the observed order of convergence between
 successive grids, the drift of the mass and the smallest density.
+
+A fifth figure follows the residual of the discrete system over the
+iterations of `meanflux.NewtonSolver` and of the three modes of
+`FixedPointSolver`, on the inventory game with a congestion cost that
+grows from scenario to scenario. A solver returns the residual of its last
+iterate only, so the history comes from solves with a growing budget of
+iterations, each batched over the congestion costs.
 """
 
 import itertools
@@ -35,7 +42,13 @@ from typing import Any, Literal
 
 import torch
 
-from meanflux import FiniteHorizonProblem, FixedPointSolver
+from meanflux import (
+    FiniteHorizonProblem,
+    FiniteHorizonResult,
+    FixedPointSolver,
+    NewtonSolver,
+)
+from meanflux.core import Solver
 from meanflux.numerics import (
     fokker_planck_step,
     hjb_step,
@@ -43,7 +56,12 @@ from meanflux.numerics import (
     one_sided_differences,
     solve_tridiagonal,
 )
-from tests.instances import MEAN_TARGET, MEAN_TARGET_GAME, batched_problem
+from tests.instances import (
+    CONGESTION,
+    MEAN_TARGET,
+    MEAN_TARGET_GAME,
+    batched_problem,
+)
 from tests.oracles import linear_quadratic_equilibrium
 from tools.operations import MemoryRecorder, OperationRecorder
 
@@ -55,6 +73,7 @@ __all__ = [
     "figure",
     "launches",
     "observed_orders",
+    "residuals",
 ]
 
 _MEAN_WEIGHTS = (-2.0, -1.0, 0.0, 0.5, 1.0)
@@ -69,6 +88,14 @@ _LAUNCH_GAME = replace(MEAN_TARGET, size=201, steps=10)
 _CHUNK_SIZES = (64, 32, 16, 8)
 _REFINEMENTS = ((71, 10), (141, 20), (281, 40), (561, 80))
 _BULK = (-2.5, 4.0)
+_CONGESTION_COSTS = (2.0, 8.0, 32.0)
+# Budgets of iterations at which the residual is recorded, per kind of
+# solver. Newton's method is followed at every iteration.
+_RESIDUAL_COUNTS: dict[str, tuple[int, ...]] = {
+    "NewtonSolver": tuple(range(1, 11)),
+    "FixedPointSolver": (1, 2, 3, 4, 6, 8, 12, 16, 24, 32),
+}
+_RESIDUAL_LEVEL = 1e-10
 
 
 def _problem() -> FiniteHorizonProblem:
@@ -340,6 +367,77 @@ def convergence() -> dict[str, Any]:
     }
 
 
+def _unrolled(
+    solver: str, count: int, options: dict[str, Any]
+) -> Solver[FiniteHorizonProblem, FiniteHorizonResult]:
+    """Return a solver that runs `count` iterations and never reads its flags."""
+    budget: dict[str, Any] = {
+        "max_iter": count,
+        "tol": 1e-300,
+        "check_interval": count + 1,
+    }
+    if solver == "NewtonSolver":
+        return NewtonSolver(**budget, **options)
+    return FixedPointSolver(**budget, **options)
+
+
+def _residual_history(
+    problem: FiniteHorizonProblem, solver: str, options: dict[str, Any]
+) -> dict[str, Any]:
+    """Return the residual of every scenario of `problem` after each budget."""
+    counts = _RESIDUAL_COUNTS[solver]
+    history = [
+        _unrolled(solver, count, options).solve(problem).status.residual.tolist()
+        for count in counts
+    ]
+    return {
+        "solver": solver,
+        "relaxation": options.get("relaxation", 1.0),
+        "acceleration": options.get("acceleration"),
+        "operations": _operations(lambda: _unrolled(solver, 2, options).solve(problem))
+        - _operations(lambda: _unrolled(solver, 1, options).solve(problem)),
+        "iterations": list(counts),
+        "residual": [[float(f"{value:.2e}") for value in row] for row in history],
+    }
+
+
+def residuals() -> dict[str, Any]:
+    r"""Follow the residual of the discrete system over the iterations.
+
+    Every solve stops at its budget of iterations and never reads its
+    flags, with the default options of its solver otherwise. Both solvers
+    report the largest absolute value of the discrete equations, in units
+    per time.
+
+    Returns:
+        The shape of the game, its congestion costs $\beta$, the level a
+        solve is asked to reach, and one series per solver and mode: the
+        solver, its relaxation and acceleration, the tensor operations of
+        one iteration, the budgets of iterations, and per budget the
+        residual of every congestion cost.
+    """
+    game = CONGESTION
+    problem = batched_problem(
+        [replace(game, coupling=cost) for cost in _CONGESTION_COSTS]
+    )
+    modes: list[tuple[str, dict[str, Any]]] = [
+        ("NewtonSolver", {}),
+        ("FixedPointSolver", {}),
+        ("FixedPointSolver", {"relaxation": 0.5}),
+        ("FixedPointSolver", {"acceleration": "aitken"}),
+    ]
+    return {
+        "size": game.size,
+        "steps": game.steps,
+        "horizon": game.horizon,
+        "congestion_costs": list(_CONGESTION_COSTS),
+        "level": _RESIDUAL_LEVEL,
+        "series": [
+            _residual_history(problem, solver, options) for solver, options in modes
+        ],
+    }
+
+
 def figure() -> dict[str, Any]:
     """Return the data of the solver figure.
 
@@ -348,8 +446,9 @@ def figure() -> dict[str, Any]:
         one column per relaxation and one for Aitken's rule, the exact mean
         per weight, the
         operations of one iteration by part (`launches`), and the memory and
-        operations of a solve in chunks (`chunks`), and the errors under
-        grid refinement (`convergence`).
+        operations of a solve in chunks (`chunks`), the errors under grid
+        refinement (`convergence`), and the residual over the iterations of
+        every solver (`residuals`).
     """
     exact = [
         linear_quadratic_equilibrium(
@@ -375,4 +474,5 @@ def figure() -> dict[str, Any]:
         "launches": launches(),
         "chunks": chunks(),
         "convergence": convergence(),
+        "residuals": residuals(),
     }

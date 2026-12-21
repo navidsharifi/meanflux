@@ -1977,6 +1977,143 @@
     ].forEach((text) => html("span", {}, facts, text));
   }
 
+  /** First budget of iterations at which a residual is below `level`, or null. */
+  function firstBelow(iterations, residuals, level) {
+    const index = residuals.findIndex((value) => value < level);
+    return index < 0 ? null : iterations[index];
+  }
+
+  /** Name of a series of the residual figure: Newton's method, or the fixed point with its relaxation. */
+  function solverLabel(series) {
+    return series.solver === "NewtonSolver" ? "Newton" : `fixed point, ${relaxationPhrase(series)}`;
+  }
+
+  function renderSolverResiduals(container, data) {
+    const study = data.residuals;
+    const all = study.series;
+    const bar = html("div", { class: "mf-toolbar" }, container);
+    html("span", { class: "mf-toolbar__label" }, bar, "Congestion cost β");
+    const costGroup = html("div", { class: "mf-segmented", role: "group", "aria-label": "Congestion cost" }, bar);
+    const costChoices = study.congestion_costs.map((cost, index) =>
+      button(costGroup, String(cost), () => select(index, measure), index === 0),
+    );
+    html("span", { class: "mf-toolbar__label" }, bar, "Against");
+    const axisGroup = html("div", { class: "mf-segmented", role: "group", "aria-label": "Horizontal axis" }, bar);
+    const axisChoices = ["iterations", "tensor operations"].map((label, index) =>
+      button(axisGroup, label, () => select(chosen, index), index === 0),
+    );
+    const legend = html("div", { class: "mf-legend mf-legend--toggles" }, container);
+    const visible = new Set(all.map((_, index) => index));
+    all.forEach((series, index) => {
+      const toggle = button(legend, solverLabel(series), () => {
+        if (visible.has(index)) visible.delete(index);
+        else visible.add(index);
+        toggle.setAttribute("aria-pressed", String(visible.has(index)));
+        draw();
+      }, true);
+      toggle.classList.add("mf-button--series");
+      toggle.style.setProperty("--mf-series", `var(--mf-series-${index})`);
+    });
+    html(
+      "span",
+      { class: "mf-key mf-key--exact" },
+      html("div", { class: "mf-legend" }, container),
+      `residual ${study.level.toExponential(0)}`,
+    );
+    const stage = html("div", { class: "mf-stage" }, container);
+    const facts = html("div", { class: "mf-facts" }, container);
+    const tip = tooltip(container);
+    const width = Math.round(Math.max(380, Math.min(680, container.clientWidth)));
+    const height = 300;
+    const [left, right, top, bottom] = [52, 16, 14, 42];
+    const values = all.flatMap((series) => series.residual.flat());
+    const [low, high] = [Math.min(...values) / 4, Math.max(...values) * 4];
+    const y = logScale(high, low, top, height - bottom);
+    const thousands = (value) => (value >= 1e4 ? `${format(value / 1e3, 0)}k` : format(value, 0));
+    let [chosen, measure] = [0, 0];
+
+    /** Work of a series after `count` iterations, in the unit of the chosen axis. */
+    const work = (series, count) => (measure ? count * series.operations : count);
+
+    function draw() {
+      const reach = Math.max(...all.map((series) => work(series, series.iterations[series.iterations.length - 1])));
+      const ticks = linearTicks(reach, 5).filter((tick) => tick <= reach);
+      const x = (value) => left + ((width - left - right - 8) * value) / reach;
+      const figure = svg("svg", {
+        viewBox: `0 0 ${width} ${height}`,
+        role: "img",
+        "aria-label": `Residual of the discrete system against the ${measure ? "tensor operations" : "iterations"} of every solver, logarithmic axis`,
+        class: "mf-svg",
+      });
+      for (const tick of logTicks(low, high).filter((value) => Math.round(Math.log10(value)) % 2 === 0)) {
+        svg("line", { x1: left, x2: width - right, y1: y(tick), y2: y(tick), class: "mf-grid" }, figure);
+        const label = svg("text", { x: left - 6, y: y(tick), class: "mf-axis-label", "text-anchor": "end", dy: "0.35em" }, figure);
+        label.textContent = `1e${Math.round(Math.log10(tick))}`;
+      }
+      ticks.forEach((tick) => {
+        const label = svg("text", { x: x(tick), y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, figure);
+        label.textContent = thousands(tick);
+      });
+      const axisLabel = svg("text", { x: (left + width - right) / 2, y: height - 4, class: "mf-axis-label", "text-anchor": "middle" }, figure);
+      axisLabel.textContent = measure ? "tensor operations" : "iterations";
+      svg("line", { x1: left, x2: width - right, y1: y(study.level), y2: y(study.level), class: "mf-line mf-line--exact" }, figure);
+      all.forEach((series, index) => {
+        if (!visible.has(index)) return;
+        const colour = `var(--mf-series-${index})`;
+        const points = series.iterations.map((count, point) => [x(work(series, count)), y(series.residual[point][chosen])]);
+        svg("path", {
+          d: points.map(([px, py], point) => `${point ? "L" : "M"}${px.toFixed(1)},${py.toFixed(1)}`).join(""),
+          class: "mf-line mf-line--series",
+          style: `stroke: ${colour}`,
+        }, figure);
+        points.forEach(([px, py]) => svg("circle", { cx: px, cy: py, r: 2.5, style: `fill: ${colour}` }, figure));
+      });
+      const marker = svg("line", { y1: top, y2: height - bottom, class: "mf-guide", visibility: "hidden" }, figure);
+      figure.addEventListener("pointermove", (event) => {
+        const box = figure.getBoundingClientRect();
+        const drawn = Math.max(left, Math.min(width - right, ((event.clientX - box.left) / box.width) * width));
+        marker.setAttribute("x1", drawn);
+        marker.setAttribute("x2", drawn);
+        marker.setAttribute("visibility", "visible");
+        const lines = [`β = ${study.congestion_costs[chosen]}`];
+        all.forEach((series, index) => {
+          if (!visible.has(index)) return;
+          let point = 0;
+          series.iterations.forEach((count, candidate) => {
+            if (Math.abs(x(work(series, count)) - drawn) < Math.abs(x(work(series, series.iterations[point])) - drawn)) point = candidate;
+          });
+          const count = series.iterations[point];
+          const after = measure ? `${thousands(count * series.operations)} operations` : `${count} iterations`;
+          lines.push(`${solverLabel(series)}: ${formatResidual(series.residual[point][chosen])} after ${after}`);
+        });
+        tip.show(lines, event.clientX, event.clientY);
+      });
+      figure.addEventListener("pointerleave", () => {
+        marker.setAttribute("visibility", "hidden");
+        tip.hide();
+      });
+      stage.replaceChildren(figure);
+    }
+
+    function select(cost, axis) {
+      [chosen, measure] = [cost, axis];
+      press(costChoices, chosen);
+      press(axisChoices, measure);
+      facts.replaceChildren();
+      all.forEach((series) => {
+        const count = firstBelow(series.iterations, series.residual.map((row) => row[chosen]), study.level);
+        const reached = count === null
+          ? `not within ${series.iterations[series.iterations.length - 1]} iterations`
+          : `${count} iterations, ${thousands(count * series.operations)} operations`;
+        html("span", {}, facts, `${series.solver === "NewtonSolver" ? "Newton" : relaxationPhrase(series)}: ${reached}`);
+      });
+      html("span", {}, facts, `${study.size} points, ${study.steps} steps, T = ${study.horizon}`);
+      draw();
+    }
+
+    select(0, 0);
+  }
+
   /** Peak memory in percent of one chunk, and operations as a multiple of it. */
   function chunkTradeOff(rows, index) {
     const [whole, row] = [rows[0], rows[index]];
@@ -2416,6 +2553,7 @@
     "solver-chunks": renderSolverChunks,
     "solver-convergence": renderSolverConvergence,
     "solver-launches": renderSolverLaunches,
+    "solver-residuals": renderSolverResiduals,
     time_steps: renderTimeSteps,
     tridiagonal: renderTridiagonal,
   };
@@ -2461,6 +2599,8 @@
       shares,
       chunkTradeOff,
       finestOrders,
+      firstBelow,
+      solverLabel,
       stockoutChange,
       settledSpan,
       densityBand,

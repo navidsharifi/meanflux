@@ -14,6 +14,7 @@ also available from the package root.
 | Solver | Problem | Algorithm |
 | --- | --- | --- |
 | `FixedPointSolver` | `FiniteHorizonProblem` | damped fixed-point iteration on the density trajectory |
+| `NewtonSolver` | `FiniteHorizonProblem` | Newton's method on the HJB equations of all time steps, with the density eliminated and each step computed by GMRES |
 | `ErgodicSolver` | `ErgodicProblem` | Newton's method on the value, the stationary density and the ergodic constant, then policy iteration for the scenarios it leaves unsolved |
 
 <div class="mf-figure" data-figure="solvers" data-src="../../assets/figures/solvers.json"></div>
@@ -145,6 +146,59 @@ every CI runner.
     options:
       members:
         - FixedPointSolver
+
+## Newton's method
+
+`NewtonSolver` solves the discrete system that `FixedPointSolver` solves, by
+Newton's method on the HJB equations of all time steps at once (Achdou and
+Laurière, 2020). The FP equations are linear in the density, so a value
+function has one density, a forward sweep that is nonnegative and of mass
+one, and the solver eliminates the density this way, as `ErgodicSolver`
+does. The Jacobian is dense in space and time when the game is coupled, and
+it is never formed. Each step applies a fixed number of GMRES iterations to
+the Newton system, preconditioned by the linearised HJB sweep of the control
+problem, and a line search on the sum of the squared equations sets its
+length.
+
+<div class="mf-figure" data-figure="solver-residuals" data-src="../../assets/figures/solvers.json"></div>
+<p class="mf-caption">The residual of the discrete system after each
+iteration of <code>NewtonSolver</code> and of the three modes of
+<code>FixedPointSolver</code>, on the inventory game with
+<code>LocalCouplingCost</code>, computed with MeanFlux at build time with
+the default options of both solvers. Newton's method lowers the residual
+slowly while it is far from the solution and then reaches rounding within
+a few iterations. The plain fixed-point iteration stops converging from
+&beta;&nbsp;=&nbsp;8 on, and a relaxation of one half at
+&beta;&nbsp;=&nbsp;32, where Aitken's rule keeps a linear rate. An
+iteration of Newton's method costs more tensor operations than a
+fixed-point iteration, which the second axis accounts for. The dashed line
+marks the residual 10<sup>&minus;10</sup>. Choose &beta; and the axis,
+click a solver to hide it, and hover for values.</p>
+
+```python
+solver = NewtonSolver(tol=1e-10)
+result = solver.solve(problem)
+```
+
+| One iteration with $k$ GMRES iterations | Cost |
+| --- | --- |
+| Linearisation | one forward-mode product through the upwind drifts |
+| GMRES | $2k$ sweeps of tridiagonal solves over the time grid, and $k$ forward-mode products through the coupling cost |
+| Line search | one FP sweep on six step lengths, and the HJB equations of each |
+| Peak memory | about $2k + 11$ trajectories of shape `(B, V, Nt + 1, Nx)`, 31 with the default $k = 10$ |
+| Host reads | one per checkpoint, none inside an iteration |
+
+A game without a coupling cost is solved by the start of the iteration,
+one HJB sweep and one FP sweep. The nodes of a problem are independent
+games with their own Krylov space, step length and convergence flag, as in
+`ErgodicSolver`. `FixedPointSolver` remains the solver for scenario sets
+that need `chunk_size` and for launch-bound solves with `cuda_graph`, which
+`NewtonSolver` does not have.
+
+::: meanflux.solvers.newton
+    options:
+      members:
+        - NewtonSolver
 
 ## Ergodic solver
 
