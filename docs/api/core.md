@@ -79,6 +79,17 @@ function, the density and the order rate at every time point.
 | Path in time (demand, fill factor) | `(*batch, V, 1)`, `(*batch, V, Nt + 1)` or a scalar |
 | Function on the grid (initial density, terminal cost) | `(*batch, V, Nx)` or `(Nx,)` |
 | Trajectory of the result | `(*batch, V, Nt + 1, Nx)` |
+| `relative_boundary_density()` of the result | `(*batch, V, Nt + 1, 2)` |
+
+Both ends of the grid reflect, so a density that reaches an end during the
+horizon keeps its mass there instead of losing it, and the solve still
+converges with mass one. `relative_boundary_density()` gives the density at
+both ends divided by its largest value at every time point, which is 1 when
+the mass piles up at an end and very small while the density decays inside
+the grid. `FixedPointSolver(validate=True)` and `NewtonSolver(validate=True)`
+warn when it exceeds $10^{-3}$ at any time point. The
+[ergodic problem](#ergodic-problem) reports its stationary density in the
+same way.
 
 ::: meanflux.core.finite_horizon
     options:

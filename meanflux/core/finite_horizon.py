@@ -72,6 +72,7 @@ import torch
 
 from meanflux.core._coefficients import check_values, register_coefficient
 from meanflux.core._node_problem import _NodeProblem
+from meanflux.core._truncation import relative_boundary_density
 from meanflux.core.convergence import ConvergenceStatus
 from meanflux.core.coupling_cost_base import CouplingCost
 from meanflux.core.grid import Grid, TimeGrid
@@ -333,3 +334,46 @@ class FiniteHorizonResult:
     density: torch.Tensor
     order_rate: torch.Tensor
     status: ConvergenceStatus
+
+    def relative_boundary_density(self) -> torch.Tensor:
+        r"""Return the density at both ends of the grid relative to its largest value.
+
+        Both ends of the grid reflect, so a density that the grid truncates
+        keeps its mass at an end instead of losing it. At every time point
+        the ratios $m^n_0 / \max_i m^n_i$ and
+        $m^n_{N_x - 1} / \max_i m^n_i$ do not depend on the grid spacing.
+        They are 1 when the mass piles up at an end, and many orders of
+        magnitude smaller while the density decays inside the grid. The
+        largest ratio over the time points tells whether the grid truncates
+        the trajectory, the first time point included, where the density is
+        the initial one of the problem. The computation reads no value on
+        the host.
+
+        Returns:
+            The ratios at the lower and the upper end at every time point,
+            shape `(*batch, V, Nt + 1, 2)`, in the dtype of the density.
+
+        Example:
+            A density that moves from the middle of the grid to its upper
+            end over two time steps.
+
+            >>> import torch
+            >>> from meanflux import FiniteHorizonResult
+            >>> from meanflux.core import ConvergenceStatus
+            >>> density = torch.tensor(
+            ...     [[[0.0, 1.0, 2.0, 1.0, 0.0],
+            ...       [0.0, 0.0, 1.0, 2.0, 1.0],
+            ...       [0.0, 0.0, 0.0, 2.0, 2.0]]]
+            ... )
+            >>> result = FiniteHorizonResult(
+            ...     value=torch.zeros(1, 3, 5),
+            ...     density=density,
+            ...     order_rate=torch.zeros(1, 3, 5),
+            ...     status=ConvergenceStatus.start(torch.zeros(()), tol=1.0),
+            ... )
+            >>> result.relative_boundary_density()
+            tensor([[[0.0000, 0.0000],
+                     [0.0000, 0.5000],
+                     [0.0000, 1.0000]]])
+        """
+        return relative_boundary_density(self.density)

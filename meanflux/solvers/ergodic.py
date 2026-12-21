@@ -150,7 +150,6 @@ References:
     edition. Springer.
 """
 
-import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
@@ -160,6 +159,7 @@ import torch.nn.functional as F
 
 from meanflux.core._cuda_graphs import capturable, capture_block
 from meanflux.core._transforms import transform_active, vmap_active
+from meanflux.core._truncation import warn_if_truncated
 from meanflux.core._validation import positive_float, validate_count
 from meanflux.core.convergence import ConvergenceStatus
 from meanflux.core.ergodic import ErgodicProblem, ErgodicResult
@@ -179,32 +179,6 @@ _Residual = Callable[[torch.Tensor], torch.Tensor]
 _Direction = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 # A step maps the unknowns and their equations to the next ones.
 _Step = Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
-
-
-# Largest density at an end of the grid, relative to the peak, that
-# `validate` accepts. On the named games a density that decays inside the
-# grid gives 4e-6 at most, and one that piles up at an end gives 1 (D230).
-_BOUNDARY_RATIO = 1e-3
-
-
-def _warn_if_truncated(result: ErgodicResult, problem: ErgodicProblem) -> None:
-    """Warn when a stationary density reaches an end of the grid.
-
-    One host read, of the largest ratio at each end over the scenarios and
-    the nodes. Written as `not ratio <= bound`, so that `nan` warns too.
-    """
-    ratios = result.relative_boundary_density().flatten(end_dim=-2).amax(dim=0)
-    grid = problem.grid
-    for end, ratio in zip(("lower", "upper"), ratios.tolist(), strict=True):
-        if not ratio <= _BOUNDARY_RATIO:
-            warnings.warn(
-                f"The stationary density reaches {100 * ratio:.3g}% of its "
-                f"largest value at the {end} end of the grid [{grid.lower}, "
-                f"{grid.upper}], so the grid truncates it. Widen the grid "
-                "until ErgodicResult.relative_boundary_density() is small.",
-                UserWarning,
-                stacklevel=2,
-            )
 
 
 class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
@@ -370,7 +344,12 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
             ),
         )
         if self.validate and not transform_active():
-            _warn_if_truncated(result, problem)
+            warn_if_truncated(
+                result.relative_boundary_density(),
+                problem.grid,
+                density="stationary density",
+                result="ErgodicResult",
+            )
         return result
 
     def _newton(

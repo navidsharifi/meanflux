@@ -154,6 +154,8 @@ import torch
 import torch.nn.functional as F
 
 from meanflux.core._cuda_graphs import capturable, capture_block
+from meanflux.core._transforms import transform_active
+from meanflux.core._truncation import warn_if_truncated
 from meanflux.core._validation import positive_float, validate_count
 from meanflux.core.convergence import ConvergenceStatus
 from meanflux.core.finite_horizon import FiniteHorizonProblem, FiniteHorizonResult
@@ -220,6 +222,13 @@ class NewtonSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
             so the option never changes what a solve can do. The result
             equals the eager one up to rounding (see the module
             description).
+        validate: Whether to warn when the grid truncates the density, that
+            is when the density at an end of the grid exceeds $10^{-3}$ of
+            its largest value at a time point
+            (`FiniteHorizonResult.relative_boundary_density`). The check
+            reads one value on the host after the solve, whatever the number
+            of chunks. It is skipped inside `torch.func` transforms, where
+            no value can be read.
 
     Raises:
         TypeError: If an option is not a Python number or bool of the right
@@ -265,6 +274,7 @@ class NewtonSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
         newton_iterations: int = 4,
         chunk_size: int | None = None,
         cuda_graph: bool = False,
+        validate: bool = False,
     ) -> None:
         """Check and store the options."""
         super().__init__()
@@ -277,10 +287,11 @@ class NewtonSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
             validate_count(count, name, minimum=1)
         if chunk_size is not None:
             validate_count(chunk_size, "chunk_size", minimum=1)
-        if not isinstance(cuda_graph, bool):
-            raise TypeError(
-                f"Expected cuda_graph to be a bool, got {type(cuda_graph).__name__}."
-            )
+        for name, flag in (("cuda_graph", cuda_graph), ("validate", validate)):
+            if not isinstance(flag, bool):
+                raise TypeError(
+                    f"Expected {name} to be a bool, got {type(flag).__name__}."
+                )
         self.max_iter = max_iter
         self.tol = positive_float(tol, "tol")
         self.check_interval = check_interval
@@ -288,6 +299,7 @@ class NewtonSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
         self.newton_iterations = newton_iterations
         self.chunk_size = chunk_size
         self.cuda_graph = cuda_graph
+        self.validate = validate
 
     def extra_repr(self) -> str:
         """Show the options."""
@@ -296,7 +308,8 @@ class NewtonSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
             f"check_interval={self.check_interval}, "
             f"gmres_iterations={self.gmres_iterations}, "
             f"newton_iterations={self.newton_iterations}, "
-            f"chunk_size={self.chunk_size}, cuda_graph={self.cuda_graph}"
+            f"chunk_size={self.chunk_size}, cuda_graph={self.cuda_graph}, "
+            f"validate={self.validate}"
         )
 
     def forward(self, problem: FiniteHorizonProblem) -> FiniteHorizonResult:
@@ -314,6 +327,10 @@ class NewtonSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
             TypeError: If `problem` is not a `FiniteHorizonProblem`.
             ValueError: If `problem` has a network, whose couplings between
                 the nodes this solver does not compute.
+
+        Warns:
+            UserWarning: With `validate`, if the grid truncates the density
+                of a node at a time point.
         """
         if not isinstance(problem, FiniteHorizonProblem):
             raise TypeError(
@@ -327,8 +344,17 @@ class NewtonSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
             )
         scenarios = problem.batch_shape.numel()
         if self.chunk_size is None or scenarios <= self.chunk_size:
-            return self._solve(problem)
-        return solve_in_chunks(self._solve, problem, self.chunk_size)
+            result = self._solve(problem)
+        else:
+            result = solve_in_chunks(self._solve, problem, self.chunk_size)
+        if self.validate and not transform_active():
+            warn_if_truncated(
+                result.relative_boundary_density(),
+                problem.grid,
+                density="density at a time point",
+                result="FiniteHorizonResult",
+            )
+        return result
 
     def _solve(self, problem: FiniteHorizonProblem) -> FiniteHorizonResult:
         """Solve every scenario of `problem` at once.

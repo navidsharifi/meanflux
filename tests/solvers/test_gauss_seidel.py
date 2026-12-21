@@ -1237,3 +1237,38 @@ def test_sweeps_report_a_supplier_whose_customers_truncate_the_grid() -> None:
     # The leaves pile up at the lower end and the root at the upper one.
     assert float(ratios[..., 1:, 0].min()) == pytest.approx(1.0, abs=1e-12)
     assert float(ratios[..., 0, 1]) == pytest.approx(1.0, abs=1e-12)
+
+
+def test_sweeps_report_a_node_whose_trajectory_the_grid_truncates() -> None:
+    # A supplier and one leaf on [-4, 8]. Ordering at the demand 2 of the
+    # leaf costs more than the largest backlog on the grid, so its density
+    # reaches the lower end within the horizon. The node solver warns from
+    # the level of the leaf in every sweep (issue #77).
+    float64 = torch.float64
+    grid = Grid(lower=-4.0, upper=8.0, size=49)
+    points = grid.points(dtype=float64)
+    density = torch.exp(-2.0 * (points - 1.0) ** 2)
+    density = density / midpoint(density, spacing=grid.spacing)
+    problem = FiniteHorizonProblem(
+        hamiltonian=OrderRateHamiltonian(1.0, 0.5, 0.5, dtype=float64),
+        grid=grid,
+        time_grid=TimeGrid(horizon=4.0, steps=16),
+        demand=torch.tensor([[0.0], [2.0]], dtype=float64),
+        volatility=0.5,
+        initial_density=density.expand(2, -1),
+        network=SupplyNetwork([None, 0]),
+    )
+    solver = GaussSeidelSolver(
+        FixedPointSolver(tol=1e-10, validate=True), tol=1e-9, max_iter=2
+    )
+
+    with pytest.warns(
+        UserWarning, match="time point reaches 100% .* lower end"
+    ) as caught:
+        result = solver.solve(problem)
+
+    assert len(caught) == 2
+    ratios = result.relative_boundary_density()
+    assert ratios.shape == (2, 17, 2)
+    assert float(ratios[1, -1, 0]) == 1.0
+    assert float(ratios[0].max()) < 1e-3
