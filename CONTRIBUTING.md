@@ -114,9 +114,9 @@ checked by the linter or by `tests/test_architecture.py`.
   `CUDA_VISIBLE_DEVICES=-1` and read its coverage before a pull request.
 - The peak memory of a solver is pinned in trajectories with
   `tools.operations.MemoryRecorder`, which counts the storage of the
-  tensors a block allocates on any device, so the budget holds on the CPU
-  runners of CI. A GPU test checks that it agrees with
-  `torch.cuda.max_memory_allocated`.
+  tensors a block allocates on any device, also inside the transforms of
+  `torch.func`, so the budget holds on the CPU runners of CI. A GPU test
+  checks that it agrees with `torch.cuda.max_memory_allocated`.
 
 ## Naming
 
