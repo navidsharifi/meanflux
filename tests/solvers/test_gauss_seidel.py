@@ -4,7 +4,8 @@ The finite-horizon network is checked against a solve node by node and
 against the public couplings `order_flow` and `fill_factor`. The ergodic
 network is checked in the same two ways, against the closed form of its
 couplings in `tests/oracles.py`, and as a stationary solution of the
-finite-horizon network.
+finite-horizon network. The finite-horizon network with rationing is also
+compared with a Monte Carlo simulation of finitely many firms per node.
 """
 
 import functools
@@ -28,6 +29,7 @@ from meanflux import (
     LinearQuadraticHamiltonian,
     LocalCouplingCost,
     MeanTargetCouplingCost,
+    NewtonSolver,
     OrderRateHamiltonian,
     SupplyNetwork,
     TimeGrid,
@@ -36,12 +38,14 @@ from meanflux.coupling import fill_factor, order_flow
 from meanflux.numerics import lower_partial_moment, midpoint
 from tests.fixture_types import HostSyncCounter, OperationCounter
 from tests.oracles import (
+    FirmSimulation,
     gaussian_density,
     node_levels,
     sequential_network_solution,
+    simulate_firms,
     stationary_network_couplings,
 )
-from tests.tolerances import rounding_tolerance
+from tests.tolerances import confidence_band, rounding_tolerance
 
 GRID = Grid(lower=-4.0, upper=8.0, size=41)
 TIME_GRID = TimeGrid(horizon=1.5, steps=6)
@@ -1272,3 +1276,177 @@ def test_sweeps_report_a_node_whose_trajectory_the_grid_truncates() -> None:
     assert ratios.shape == (2, 17, 2)
     assert float(ratios[1, -1, 0]) == 1.0
     assert float(ratios[0].max()) < 1e-3
+
+
+# Agreement with a simulation of finitely many firms.
+
+# A root, node 1, with two customers, one of which supplies a fourth node,
+# so the network has a chain of three tiers and a node with several
+# customers, and its labels are not in level order. The game is solved on
+# two refinements. The second halves the grid spacing and the time step of
+# the first, so that a quantity of the first-order scheme can be
+# extrapolated from the pair. The firms start nearer to zero than in the
+# tests above, so that the stockouts of a supplier ration its customers
+# from the first time step, and a population weight of one half keeps the
+# demand of the upper tiers of the order of that of the leaves.
+FIRM_NETWORK: list[int | None] = [1, None, 1, 0]
+FIRM_GRIDS = (
+    Grid(lower=-8.0, upper=8.0, size=161),
+    Grid(lower=-8.0, upper=8.0, size=321),
+)
+FIRM_TIME_GRIDS = (TimeGrid(horizon=1.0, steps=20), TimeGrid(horizon=1.0, steps=40))
+# The sweeps stop when the fill factor changes by less than 5e-4, which
+# moves the compared quantities by far less than the band of the simulation.
+FIRM_SOLVER = GaussSeidelSolver(NewtonSolver(tol=1e-8), tol=5e-4)
+RISK_FIELDS = ("stockout_probability", "expected_backlog", "expected_order_rate")
+
+
+def refined_problem(level: int, *, rationing: bool) -> FiniteHorizonProblem:
+    """Return the game of the firms on refinement `level` of the grids."""
+    grid = FIRM_GRIDS[level]
+    points = grid.points(dtype=torch.float64)
+    return network_problem(
+        FIRM_NETWORK,
+        grid=grid,
+        time_grid=FIRM_TIME_GRIDS[level],
+        initial_density=gaussian_density(points, grid.spacing, mean=0.5, deviation=1.0),
+        population_weight=0.5,
+        rationing=rationing,
+    )
+
+
+@functools.cache
+def refined_solution(level: int, *, rationing: bool) -> FiniteHorizonResult:
+    """Return the equilibrium of `refined_problem`, shared by the tests below.
+
+    `rationing` has no default, because `functools.cache` would keep a
+    call with the default and a call with the value apart and solve twice.
+    """
+    result = FIRM_SOLVER.solve(refined_problem(level, rationing=rationing))
+    assert bool(result.status.converged)
+    return result
+
+
+def risk(level: int, *, rationing: bool) -> dict[str, torch.Tensor]:
+    """Return the stockouts, the backlog and the orders of `refined_solution`.
+
+    Each is the expectation under the density at every time point, shape
+    `(V, Nt + 1)`, named as the fields of `FirmSimulation`.
+    """
+    grid = FIRM_GRIDS[level]
+    result = refined_solution(level, rationing=rationing)
+    density = result.density
+    return {
+        "stockout_probability": lower_partial_moment(density, 0.0, grid=grid),
+        "expected_backlog": lower_partial_moment(density, 0.0, grid=grid, order=1),
+        "expected_order_rate": midpoint(
+            result.order_rate * density, spacing=grid.spacing
+        ),
+    }
+
+
+@functools.cache
+def simulated_firms(level: int) -> FirmSimulation:
+    """Simulate firms that play the order rate of `refined_solution`.
+
+    64 independent systems of 4096 firms per node, rationed by random
+    matching, with two Euler-Maruyama steps per time step on both levels,
+    so that level 1 also halves the step of the simulation. The simulation
+    runs in float32, in which the normal variates are drawn four times
+    faster, and its sample means are returned in float64.
+    """
+    problem = refined_problem(level, rationing=True)
+    single = {
+        name: tensor.to(torch.float32)
+        for name, tensor in (
+            ("order_rate", refined_solution(level, rationing=True).order_rate),
+            ("initial_density", problem.initial_density),
+            ("demand", problem.demand),
+            ("volatility", problem.volatility),
+            ("fill_factor", problem.fill_factor),
+            ("population_weight", problem.population_weight),
+        )
+    }
+    simulation = simulate_firms(
+        **single,
+        supplier=FIRM_NETWORK,
+        lower=problem.grid.lower,
+        spacing=problem.grid.spacing,
+        step_size=problem.time_grid.step_size,
+        rationing=True,
+        num_firms=4096,
+        num_replications=64,
+        substeps=2,
+        generator=torch.Generator().manual_seed(level),
+    )
+    return FirmSimulation(
+        **{name: getattr(simulation, name).double() for name in RISK_FIELDS}
+    )
+
+
+def extrapolated(coarse: torch.Tensor, fine: torch.Tensor) -> torch.Tensor:
+    r"""Return the Richardson extrapolation of a first-order quantity.
+
+    With an error $C \delta + O(\delta^2)$ on the coarse level and
+    $C \delta / 2 + O(\delta^2)$ on the fine one, twice the fine value minus
+    the coarse value has an error $O(\delta^2)$.
+
+    Args:
+        coarse: Values at the time points of level 0, shape `(..., Nt + 1)`.
+        fine: Values at the time points of level 1, shape `(..., 2 Nt + 1)`.
+
+    Returns:
+        The extrapolated values at the time points of level 0.
+    """
+    return 2.0 * fine[..., ::2] - coarse
+
+
+def firm_band(name: str) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the extrapolated mean of a field of the firms and its band.
+
+    Replication `r` of level 1 is paired with replication `r` of level 0.
+    The two runs are independent, so the extrapolated samples are
+    independent as well, and their spread gives the band.
+    """
+    return confidence_band(
+        extrapolated(
+            getattr(simulated_firms(0), name), getattr(simulated_firms(1), name)
+        )
+    )
+
+
+@pytest.mark.slow
+def test_simulated_firms_agree_with_the_equilibrium_of_the_network() -> None:
+    # The scheme is of first order in the grid spacing and the time step,
+    # and the firms play the order rate of the same solve with a first-order
+    # bias of their own, so both sides are extrapolated from the two levels
+    # (Talay and Tubaro, 1990). What is left between them is the statistical
+    # error of the simulation, measured over its replications, and a
+    # remainder of second order, measured below half a standard error with
+    # four million firms per node.
+    for level in (0, 1):
+        # The firms move on the real line, so the grid must hold the density.
+        ends = refined_solution(level, rationing=True).relative_boundary_density()
+        assert float(ends.amax()) < 1e-3
+
+    for name in RISK_FIELDS:
+        mean, width = firm_band(name)
+        limit = extrapolated(
+            risk(0, rationing=True)[name], risk(1, rationing=True)[name]
+        )
+        gap = (mean - limit).abs()
+        assert bool((gap <= width).all()), name
+
+
+@pytest.mark.slow
+def test_simulated_firms_reject_the_equilibrium_without_rationing() -> None:
+    # The firms are rationed by matching, which no density enters. The
+    # equilibrium of the same game without rationing must lie outside their
+    # band, or the comparison above could not tell the two apart.
+    for name in RISK_FIELDS:
+        mean, width = firm_band(name)
+        limit = extrapolated(
+            risk(0, rationing=False)[name], risk(1, rationing=False)[name]
+        )
+        gap = (mean - limit).abs()
+        assert bool((gap > 2.0 * width).any()), name

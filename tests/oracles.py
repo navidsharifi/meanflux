@@ -996,3 +996,234 @@ def stationary_network_couplings(
         if node_supplier is not None:
             total[node_supplier] += population_weight[node] * total[node] / fill[node]
     return stockout, fill, total
+
+
+@dataclass(frozen=True)
+class FirmSimulation:
+    r"""Sample means of simulated firms at the time points of a time grid.
+
+    Each attribute has shape `(num_replications, V, Nt + 1)`. An entry is a
+    mean over the firms of one node in one replication at the time point
+    $t_n$. The replications are independent, so the spread of an attribute
+    along its first dimension gives the standard error of its mean. The
+    firms of one replication are not independent, because they interact
+    through their empirical means.
+
+    Attributes:
+        stockout_probability: Fraction of the firms with $X \le 0$.
+        expected_backlog: Mean of the backlog $X^-$.
+        expected_order_rate: Mean of the order rate $q$.
+    """
+
+    stockout_probability: torch.Tensor
+    expected_backlog: torch.Tensor
+    expected_order_rate: torch.Tensor
+
+
+def simulate_firms(
+    order_rate: torch.Tensor,
+    initial_density: torch.Tensor,
+    *,
+    supplier: Sequence[int | None],
+    lower: float,
+    spacing: float,
+    step_size: float,
+    demand: torch.Tensor,
+    volatility: torch.Tensor,
+    fill_factor: torch.Tensor,
+    population_weight: torch.Tensor,
+    rationing: bool,
+    num_firms: int,
+    num_replications: int,
+    substeps: int,
+    generator: torch.Generator,
+) -> FirmSimulation:
+    r"""Simulate finitely many interacting firms at every node of a network.
+
+    Node $v$ holds $N$ firms. Firm $i$ orders at the rate
+    $q^{v,i}_t = q_v(t, X^{v,i}_t)$, a feedback given on the grid, and its
+    inventory follows
+
+    $$
+    dX^{v,i}_t = \big( \varphi^0_v(t) \, B^{v,i}_t \, q^{v,i}_t
+    - D^N_v(t) \big) \, dt + \sigma_v \, dW^{v,i}_t , \qquad
+    D^N_v(t) = d_v(t) + \sum_{w \in C(v)} \frac{\kappa_w}{N}
+    \sum_{j=1}^{N} q^{w,j}_t ,
+    $$
+
+    with independent Brownian motions $W^{v,i}$. The demand of a firm is
+    the given demand $d_v$ plus the orders of the firms at the customer
+    nodes, shared equally among the firms of $v$. With rationing, $B^{v,i}$
+    is 1 when a firm drawn uniformly from the $N$ firms at the supplier of
+    $v$ holds stock, $X > 0$, and 0 otherwise, with a new draw at every
+    step. At the root and without rationing $B = 1$. This is the random
+    matching behind the fill factor $1 - \pi_{s(v)}$ of the network game,
+    and no density enters the simulation. When the feedback is that of the
+    mean field game, the system is the game of $N$ firms that play the
+    equilibrium strategy (Huang, Malhamé and Caines, 2006). For Lipschitz
+    interactions the empirical measures of such a system converge to the
+    mean field limit as $N$ grows (Sznitman, 1991). The matching reads an
+    indicator, which that theory does not cover, so the limit is what a
+    test against the equilibrium checks.
+
+    The scheme is Euler-Maruyama (Kloeden and Platen, 1992) with `substeps`
+    steps per time step of the time grid. The feedback is the bilinear
+    interpolant of `order_rate`, linear in time between two time points and
+    in the inventory between two grid points, and constant beyond the first
+    and the last grid point. The given demand and fill factor are linear in
+    time between two time points. The initial inventories are drawn from
+    the density that is constant on each cell $[x_i - h/2, x_i + h/2]$. The
+    firms move on the real line, without the reflecting ends of the
+    finite-difference scheme, so the grid has to contain the density. The
+    bias of an expectation is of first order in the step (Talay and Tubaro,
+    1990), the variance that the matching adds to an inventory included.
+
+    Args:
+        order_rate: Feedback $q_v(t_n, x_i)$, shape `(V, Nt + 1, Nx)`.
+        initial_density: Density of the initial inventory at the grid
+            points, shape `(V, Nx)` or `(Nx,)`.
+        supplier: Supplier of each node, `None` for the root.
+        lower: First grid point $x_0$.
+        spacing: Grid spacing $h$.
+        step_size: Time step $\Delta t$ of the time grid.
+        demand: Given demand $d_v$, shape `(V, 1)` or `(V, Nt + 1)`.
+        volatility: Volatility $\sigma_v$, shape `(V,)` or a scalar tensor.
+        fill_factor: Given fill factor $\varphi^0_v$, a path like `demand`.
+        population_weight: Mass $\kappa_v$ of the firms at each node per
+            unit mass at its supplier, shape `(V,)` or a scalar tensor.
+        rationing: Whether a firm is served only by a supplier in stock.
+        num_firms: Number of firms $N$ at every node.
+        num_replications: Number of independent copies of the system.
+        substeps: Number of Euler-Maruyama steps per time step.
+        generator: Source of all randomness, on the device of `order_rate`.
+
+    Returns:
+        The sample means of every replication, in the dtype and on the
+        device of `order_rate`.
+
+    References:
+        M. Huang, R. P. Malhamé and P. E. Caines (2006). Large population
+        stochastic dynamic games. *Communications in Information and
+        Systems*, 6(3), 221-252.
+
+        A.-S. Sznitman (1991). Topics in propagation of chaos. In *École
+        d'Été de Probabilités de Saint-Flour XIX*, Lecture Notes in
+        Mathematics 1464, Springer, 165-251.
+
+        P. E. Kloeden and E. Platen (1992). *Numerical Solution of
+        Stochastic Differential Equations*. Springer.
+
+        D. Talay and L. Tubaro (1990). Expansion of the global error for
+        numerical schemes solving stochastic differential equations.
+        *Stochastic Analysis and Applications*, 8(4), 483-509.
+    """
+    dtype, device = order_rate.dtype, order_rate.device
+    count, num_points, size = order_rate.shape
+    shape = (num_replications, count, num_firms)
+    customers = [node for node, above in enumerate(supplier) if above is not None]
+    customer_index = torch.tensor(customers, dtype=torch.int64, device=device)
+    supplier_index = torch.tensor(
+        [supplier[node] for node in customers], dtype=torch.int64, device=device
+    )
+    # The root is matched with itself and always served.
+    partner_node = torch.tensor(
+        [node if above is None else above for node, above in enumerate(supplier)],
+        device=device,
+    )
+    unrationed = torch.tensor(
+        [above is None for above in supplier], device=device
+    ).unsqueeze(-1)
+
+    cells = torch.multinomial(
+        initial_density.expand(count, size).repeat(num_replications, 1),
+        num_firms,
+        replacement=True,
+        generator=generator,
+    ).view(shape)
+    within = torch.rand(shape, dtype=dtype, device=device, generator=generator)
+    state = lower + spacing * (cells + within - 0.5)
+
+    step = step_size / substeps
+    deviation = (volatility * math.sqrt(step)).expand(count).unsqueeze(-1)
+    weight = population_weight.expand(count)
+    demand = demand.expand(count, num_points)
+    fill_factor = fill_factor.expand(count, num_points)
+    means: list[tuple[torch.Tensor, ...]] = []
+    for index in range(num_points - 1):
+        for substep in range(substeps):
+            fraction = substep / substeps
+            feedback = torch.lerp(
+                order_rate[:, index], order_rate[:, index + 1], fraction
+            )
+            rate = _interpolate(feedback, state, lower=lower, spacing=spacing)
+            if substep == 0:
+                means.append(_sample_means(state, rate))
+            orders = weight * rate.mean(dim=-1)
+            total = torch.lerp(demand[:, index], demand[:, index + 1], fraction)
+            total = total + torch.zeros_like(orders).index_add(
+                -1, supplier_index, orders.index_select(-1, customer_index)
+            )
+            filled = torch.lerp(
+                fill_factor[:, index], fill_factor[:, index + 1], fraction
+            ).unsqueeze(-1)
+            if rationing:
+                partner = torch.randint(
+                    num_firms, shape, device=device, generator=generator
+                )
+                in_stock = state.index_select(-2, partner_node).gather(-1, partner) > 0
+                filled = filled * (in_stock | unrationed)
+            noise = torch.randn(shape, dtype=dtype, device=device, generator=generator)
+            drift = filled * rate - total.unsqueeze(-1)
+            state = state + drift * step + deviation * noise
+    rate = _interpolate(order_rate[:, -1], state, lower=lower, spacing=spacing)
+    means.append(_sample_means(state, rate))
+    stockout, backlog, mean_rate = (
+        torch.stack(parts, dim=-1) for parts in zip(*means, strict=True)
+    )
+    return FirmSimulation(
+        stockout_probability=stockout,
+        expected_backlog=backlog,
+        expected_order_rate=mean_rate,
+    )
+
+
+def _interpolate(
+    values: torch.Tensor, points: torch.Tensor, *, lower: float, spacing: float
+) -> torch.Tensor:
+    """Evaluate grid functions between the grid points by linear interpolation.
+
+    Args:
+        values: Grid functions of the nodes, shape `(V, Nx)`.
+        points: Points of evaluation, shape `(*batch, V, N)`.
+        lower: First grid point.
+        spacing: Grid spacing.
+
+    Returns:
+        The interpolant at the points, constant beyond the first and the
+        last grid point, of the shape of `points`.
+    """
+    size = values.shape[-1]
+    position = ((points - lower) / spacing).clamp(0.0, size - 1.0)
+    left = position.floor().clamp(max=size - 2.0)
+    index = left.to(torch.int64)
+    table = values.expand(*points.shape[:-1], size)
+    return torch.lerp(
+        table.gather(-1, index), table.gather(-1, index + 1), position - left
+    )
+
+
+def _sample_means(state: torch.Tensor, rate: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """Return the stockout fraction, the mean backlog and the mean order rate.
+
+    Args:
+        state: Inventories of the firms, shape `(*batch, V, N)`.
+        rate: Their order rates, of the same shape.
+
+    Returns:
+        The three means over the firms, each of shape `(*batch, V)`.
+    """
+    return (
+        (state <= 0).to(state.dtype).mean(dim=-1),
+        state.clamp(max=0.0).neg().mean(dim=-1),
+        rate.mean(dim=-1),
+    )
