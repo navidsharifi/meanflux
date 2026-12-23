@@ -1120,7 +1120,7 @@ def test_gradients_with_respect_to_the_guess_are_correct() -> None:
     value, _, _ = solve(*inputs)
     (gradient,) = torch.autograd.grad(value.sum(), inputs[0])
     assert bool((gradient[..., 0, :] == 0).all())
-    assert bool((gradient[..., 1:, :] != 0).any())
+    assert float(gradient[..., 1:, :].abs().amax()) > 1e-6
 
 
 def test_a_guess_adds_no_host_sync(host_sync_counter: HostSyncCounter) -> None:

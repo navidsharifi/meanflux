@@ -750,8 +750,8 @@ def test_gradients_with_respect_to_the_guess_are_correct() -> None:
     # The stockouts of the root ration its customer, node 1, and the guess
     # of a node at the first time point is replaced by its initial density.
     assert bool((gradient[..., 0, :] == 0).all())
-    assert bool((gradient[0, 1:] != 0).any())
-    assert bool((gradient[1, 1:] != 0).any())
+    assert float(gradient[0, 1:].abs().amax()) > 1e-6
+    assert float(gradient[1, 1:].abs().amax()) > 1e-6
 
 
 # Budgets.
@@ -1600,9 +1600,11 @@ def test_gradients_with_respect_to_an_ergodic_guess_are_correct() -> None:
 
     assert gradcheck(solve, inputs)
     assert gradgradcheck(solve, inputs)
-    value, *_ = solve(*inputs)
-    (gradient,) = torch.autograd.grad(value.sum(), inputs[0])
-    assert bool((gradient != 0).any(dim=-1).all())
+    # The values are normalised to sum to zero, so the dependence on the
+    # guess of each node is read from the ergodic constants.
+    *_, constant = solve(*inputs)
+    (gradient,) = torch.autograd.grad(constant.sum(), inputs[0])
+    assert bool((gradient.abs().amax(dim=-1) > 1e-3).all()), gradient
 
 
 def test_an_ergodic_guess_adds_no_host_sync(

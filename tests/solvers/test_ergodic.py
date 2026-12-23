@@ -1351,9 +1351,11 @@ def test_gradients_with_respect_to_the_guess_are_correct() -> None:
 
     assert gradcheck(solve, inputs)
     assert gradgradcheck(solve, inputs)
-    value, *_ = solve(*inputs)
-    (gradient,) = torch.autograd.grad(value.sum(), inputs[0])
-    assert bool((gradient != 0).any())
+    # The value is normalised to sum to zero, so the dependence on the
+    # guess is read from the ergodic constant.
+    *_, constant = solve(*inputs)
+    (gradient,) = torch.autograd.grad(constant.sum(), inputs[0])
+    assert float(gradient.abs().amax()) > 1e-3
 
 
 # Budgets.
