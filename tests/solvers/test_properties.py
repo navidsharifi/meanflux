@@ -6,8 +6,10 @@ instance of `tests/instances.py` as an explicit example (lesson L30). The
 solvers run a fixed number of iterations, since the properties hold for
 every iterate of the scheme, converged or not: the density keeps its mass
 and its sign, the value is monotone in the terminal cost and shifts with a
-constant added to it, and a batched solve equals the looped solves. A new
-solver of a `FiniteHorizonProblem` of independent nodes joins `SOLVERS`.
+constant added to it, and a batched solve equals the looped solves. From
+any guess of the density the density keeps its mass and its sign too, and
+it starts at the initial density. A new solver of a `FiniteHorizonProblem`
+of independent nodes joins `SOLVERS`.
 `GaussSeidelSolver` needs a network, and `test_gauss_seidel.py` checks the
 same properties on networks.
 """
@@ -23,7 +25,14 @@ from hypothesis import strategies as st
 from meanflux import FiniteHorizonResult, FixedPointSolver, NewtonSolver
 from meanflux.core import Solver
 from meanflux.numerics import midpoint
-from tests.instances import BATCHES, INSTANCES, Instance, batch_key, batched_problem
+from tests.instances import (
+    BATCHES,
+    INSTANCES,
+    Instance,
+    batch_key,
+    batched_problem,
+    with_density_guess,
+)
 from tests.strategies import EXAMPLES, batches, instances, replay
 from tests.tolerances import rounding_tolerance
 
@@ -61,6 +70,16 @@ def terminal_cost(instance: Instance, seed: int, scale: float) -> torch.Tensor:
     return scale * torch.rand(instance.size, generator=generator, dtype=torch.float64)
 
 
+def density_guess(instance: Instance, seed: int) -> torch.Tensor:
+    """Return random densities of mass one, shape `(1, Nt + 1, Nx)`."""
+    generator = torch.Generator().manual_seed(seed)
+    density = torch.rand(
+        (1, instance.steps + 1, instance.size), generator=generator, dtype=torch.float64
+    )
+    mass = midpoint(density, spacing=instance.grid.spacing)
+    return density / mass.unsqueeze(-1)
+
+
 # Mass and sign.
 
 
@@ -81,6 +100,30 @@ def test_density_keeps_its_mass_and_sign_at_every_time(
         atol=rounding_tolerance(torch.float64),
     )
     assert bool((result.density >= 0).all())
+
+
+@with_every_solver
+@given(instance=instances(), seed=st.integers(0, 2**31 - 1))
+@settings(max_examples=EXAMPLES)
+@replay("instance", INSTANCES, seed=0)
+def test_density_from_a_guess_keeps_its_mass_its_sign_and_its_start(
+    solver: Solver[Any, FiniteHorizonResult], instance: Instance, seed: int
+) -> None:
+    problem = instance.problem()
+    guess = density_guess(instance, seed)
+
+    result = solver.solve(with_density_guess(problem, guess))
+
+    mass = midpoint(result.density, spacing=instance.grid.spacing)
+    torch.testing.assert_close(
+        mass,
+        torch.ones_like(mass),
+        rtol=0.0,
+        atol=rounding_tolerance(torch.float64),
+    )
+    assert bool((result.density >= 0).all())
+    start = result.density[..., 0, :]
+    assert torch.equal(start, problem.initial_density.expand_as(start))
 
 
 @with_every_solver

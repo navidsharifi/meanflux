@@ -140,6 +140,39 @@ $$
 stays within the budget. The test suite pins this bound on the CPU of
 every CI runner.
 
+## Starting from a guess
+
+Both problems take an optional `density_guess`, a guess of the density of
+the equilibrium. It is an input of the problem, like the initial density,
+so a solver keeps no state between two calls. A solve from the density of
+a nearby game is a warm start.
+
+| Solver | What it reads from the guess |
+| --- | --- |
+| `FixedPointSolver` | its first iterate, from $t_1$ on |
+| `NewtonSolver` | the density of the HJB sweep that gives its first value function |
+| `ErgodicSolver` | the density of the HJB equation of its start, in place of the uniform density |
+
+```python
+result = solver.solve(problem)
+nearby = FiniteHorizonProblem(..., demand=other_demand, density_guess=result.density)
+warm = solver.solve(nearby)
+```
+
+A guess of a finite-horizon game has shape `(*batch, V, Nt + 1, Nx)`. Its
+first time point is not read, since the density at $t_0$ is the initial
+density. A stationary guess has shape `(*batch, V, Nx)` or `(Nx,)`. From
+the density of its own equilibrium a finite-horizon solve stops at its
+first residual, without an iteration, and `ErgodicSolver` after one
+iteration at most. `NewtonSolver` and `ErgodicSolver` do not read the guess
+of a game without a coupling cost, which their start already solves.
+
+A game with a coupling that is not monotone can have several equilibria,
+and the guess then decides which one a solve returns. The test suite
+checks this on a stationary game with three equilibria in closed form.
+From a guess next to each of them `ErgodicSolver` returns that one, at
+first order in $h$, and from the uniform density it returns the middle one.
+
 ## Fixed-point iteration
 
 ::: meanflux.solvers.fixed_point
@@ -232,7 +265,7 @@ shows.
 
 | Stage | Equations | Linear system |
 | --- | --- | --- |
-| Start | HJB equation with the coupling cost at the uniform density, by Newton's method (Howard's policy iteration) | bordered tridiagonal |
+| Start | HJB equation with the coupling cost at the `density_guess` of the problem, the uniform density without one, by Newton's method (Howard's policy iteration) | bordered tridiagonal |
 | Newton | HJB equation with the coupling cost at the stationary density $m(u)$ of the policy, by damped Newton iterations until the residual is below `tol` | dense |
 | Policy iteration | HJB equation linearised at the iterate, with the coupling cost frozen at the stationary density of its policy, full steps from the same start, only for the scenarios that Newton's method leaves unsolved | bordered tridiagonal |
 

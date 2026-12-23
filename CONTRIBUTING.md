@@ -86,7 +86,7 @@ checked by the linter or by `tests/test_architecture.py`.
 - The `forward` of a module writes no buffer, parameter or attribute,
   neither its own nor those of a module or tensor it is given, so a solve
   leaves its problem as it was. A warm start is passed in with the
-  problem.
+  problem, as its `density_guess`.
 - A new module class gets an entry in `module_db` of
   `tests/test_modules.py`, with inputs where every coefficient is an
   `nn.Parameter`. The shared tests then check that `forward` runs after

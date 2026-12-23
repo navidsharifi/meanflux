@@ -653,6 +653,221 @@ def test_the_mass_tolerance_follows_the_precision_of_the_density(
         build(rejected)
 
 
+# The guess of the density.
+
+
+def guess(*batch: int, nodes: int = 1) -> torch.Tensor:
+    """Return a trajectory of densities of mass one, `(*batch, nodes, Nt + 1, Nx)`."""
+    points = GRID.points(dtype=torch.float64)
+    trajectory = torch.stack(
+        [
+            gaussian_density(
+                points, GRID.spacing, mean=3.0 + 0.2 * index, deviation=2.0
+            )
+            for index in range(TIME_GRID.size)
+        ]
+    )
+    return trajectory.expand(*batch, nodes, -1, -1).clone()
+
+
+def test_density_guess_defaults_to_none_and_is_no_tensor_of_the_problem() -> None:
+    built = problem()
+
+    assert built.density_guess is None
+    assert "density_guess" not in built.state_dict()
+    assert "density_guess" not in dict(built.named_buffers())
+
+
+class GuessReader(nn.Module):
+    """Module that returns the guess of the problem it holds."""
+
+    def __init__(self, held: nn.Module) -> None:
+        super().__init__()
+        self.held = held
+
+    def forward(self) -> object:
+        return self.held.density_guess
+
+
+def test_functional_call_swaps_a_guess_into_a_problem_built_without_one() -> None:
+    built = problem()
+    trajectory = guess()
+
+    # The guess is registered as a buffer also when it is `None`, so that
+    # `torch.func.functional_call` can replace it for the duration of a call.
+    seen = torch.func.functional_call(
+        GuessReader(built), {"held.density_guess": trajectory}, ()
+    )
+
+    assert seen is trajectory
+    assert built.density_guess is None
+
+
+def test_functional_call_swaps_another_guess_into_a_problem_with_one() -> None:
+    first, second = guess(), guess().flip(-1)
+    built = problem(density_guess=first)
+
+    seen = torch.func.functional_call(
+        GuessReader(built), {"held.density_guess": second}, ()
+    )
+
+    assert seen is second
+    assert built.density_guess is first
+
+
+def test_density_guess_is_registered_as_given() -> None:
+    trajectory = guess()
+    parameter = nn.Parameter(guess())
+
+    assert problem(density_guess=trajectory).density_guess is trajectory
+    assert "density_guess" in dict(problem(density_guess=trajectory).named_buffers())
+    assert dict(problem(density_guess=parameter).named_parameters()) == {
+        "density_guess": parameter
+    }
+
+
+def test_state_dict_round_trips_the_density_guess() -> None:
+    source = problem(density_guess=guess())
+    target = problem(density_guess=torch.zeros_like(guess()))
+
+    target.load_state_dict(source.state_dict())
+
+    assert target.density_guess is not None
+    assert torch.equal(target.density_guess, guess())
+
+
+def test_to_moves_the_density_guess_with_the_problem() -> None:
+    built = problem(density_guess=guess()).to(torch.float32)
+
+    assert built.density_guess is not None
+    assert built.density_guess.dtype == torch.float32
+
+
+def test_batch_shape_includes_the_density_guess() -> None:
+    assert problem(density_guess=guess()).batch_shape == ()
+    assert problem(density_guess=guess(4)).batch_shape == (4,)
+    assert problem(
+        volatility=torch.full((3, 1, 1), 0.5, dtype=torch.float64),
+        density_guess=guess(4),
+    ).batch_shape == (3, 4)
+
+
+def test_scenario_tensors_include_a_batched_density_guess_as_a_view() -> None:
+    trajectory = guess(4)
+    built = problem(density_guess=trajectory)
+
+    tensors = built._scenario_tensors()
+
+    assert sorted(tensors) == ["density_guess"]
+    assert tensors["density_guess"].data_ptr() == trajectory.data_ptr()
+    assert tensors["density_guess"].shape == (4, 1, TIME_GRID.size, GRID.size)
+    # A guess shared by every scenario broadcasts against any selection.
+    assert (
+        "density_guess"
+        not in problem(
+            volatility=torch.full((2, 1), 0.5, dtype=torch.float64),
+            density_guess=guess(),
+        )._scenario_tensors()
+    )
+
+
+def test_node_tensors_select_the_nodes_of_the_density_guess() -> None:
+    trajectory = guess(2, nodes=3) * torch.tensor([1.0, 2.0, 3.0]).double().reshape(
+        3, 1, 1
+    )
+    built = FiniteHorizonProblem(
+        hamiltonian=hamiltonian(),
+        grid=GRID,
+        time_grid=TIME_GRID,
+        demand=2.0,
+        volatility=0.5,
+        initial_density=density(),
+        network=SupplyNetwork([None, 0, 0]),
+        density_guess=trajectory,
+    )
+
+    tensors = built._node_tensors(torch.tensor([2, 0]))
+
+    assert sorted(tensors) == ["density_guess"]
+    assert torch.equal(tensors["density_guess"], trajectory[:, [2, 0]])
+
+
+def test_independent_nodes_keep_the_density_guess() -> None:
+    trajectory = guess(nodes=3)
+    built = problem(network=SupplyNetwork([None, 0, 0]), density_guess=trajectory)
+
+    assert built._independent_nodes().density_guess is trajectory
+    assert problem()._independent_nodes().density_guess is None
+
+
+def test_rejects_a_density_guess_that_is_not_a_tensor() -> None:
+    with pytest.raises(TypeError, match="density_guess to be a Tensor or None"):
+        problem(density_guess=[0.5])
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (GRID.size,),
+        (TIME_GRID.size, GRID.size),
+        (1, TIME_GRID.steps, GRID.size),
+        (1, TIME_GRID.size, GRID.size + 1),
+        (2, TIME_GRID.size, GRID.size),
+    ],
+    ids=["one-density", "no-node-dimension", "one-point-short", "grid", "nodes"],
+)
+def test_rejects_a_density_guess_that_is_not_a_trajectory_of_the_nodes(
+    shape: tuple[int, ...],
+) -> None:
+    expected = rf"density_guess of shape \(\*batch, 1, {TIME_GRID.size}, {GRID.size}\)"
+
+    with pytest.raises(ValueError, match=expected):
+        problem(density_guess=torch.zeros(shape, dtype=torch.float64))
+
+
+def test_rejects_a_density_guess_of_another_dtype_or_batch_shape() -> None:
+    with pytest.raises(TypeError, match="one dtype"):
+        problem(density_guess=guess().float())
+    with pytest.raises(ValueError, match="Batch shapes do not broadcast"):
+        problem(
+            volatility=torch.full((3, 1), 0.5, dtype=torch.float64),
+            density_guess=guess(4),
+        )
+
+
+def test_checks_no_value_of_the_density_guess_without_validate(
+    host_sync_counter: HostSyncCounter,
+) -> None:
+    with host_sync_counter() as syncs:
+        problem(density_guess=-guess())
+
+    assert syncs == []
+
+
+def test_validation_reads_the_device_twice_for_the_density_guess(
+    host_sync_counter: HostSyncCounter,
+) -> None:
+    with host_sync_counter() as syncs:
+        problem(density_guess=guess(), validate=True)
+
+    # The seven reads without a guess, then its range and its mass.
+    assert syncs == ["__bool__"] * 9
+
+
+def test_validation_rejects_a_density_guess_that_is_no_density() -> None:
+    negative, heavy, undefined = guess(), guess(), guess()
+    negative[0, 3, 7] = -1e-3
+    heavy[0, 5] *= 1.01
+    undefined[0, 2, 0] = math.nan
+
+    with pytest.raises(ValueError, match="density_guess to be finite and nonnegative"):
+        problem(density_guess=negative, validate=True)
+    with pytest.raises(ValueError, match="density_guess of mass 1"):
+        problem(density_guess=heavy, validate=True)
+    with pytest.raises(ValueError, match="density_guess to be finite and nonnegative"):
+        problem(density_guess=undefined, validate=True)
+
+
 def test_result_is_a_frozen_record() -> None:
     trajectory = torch.zeros(1, TIME_GRID.size, GRID.size)
     status = ConvergenceStatus.start(torch.tensor(0.0), tol=1e-8)

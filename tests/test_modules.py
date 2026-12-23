@@ -27,8 +27,8 @@ check which can never fail is caught.
 
 import importlib
 import inspect
-import itertools
 import pkgutil
+import types
 import typing
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
@@ -211,6 +211,7 @@ def module_inputs_ergodic_problem(device: torch.device) -> list[ModuleInput]:
                 volatility=parameter(0.5, device),
                 coupling_cost=LocalCouplingCost(parameter(1.0, device)),
                 fill_factor=parameter(0.8, device),
+                density_guess=density_guess(1, device=device),
             ),
             desc="every-coefficient-a-parameter",
         ),
@@ -238,8 +239,32 @@ def module_inputs_ergodic_problem(device: torch.device) -> list[ModuleInput]:
                 fill_factor=nodes(0.9, device),
                 network=SupplyNetwork([None, 0, 0], device=device),
                 population_weight=nodes(0.5, device),
+                density_guess=density_guess(3, device=device),
             ),
             desc="network-parameters",
+        ),
+        ModuleInput(
+            lambda: ErgodicProblem(
+                hamiltonian=OrderRateHamiltonian(1.0, 0.1, 1.0, device=device),
+                grid=grid,
+                demand=2.0,
+                volatility=0.5,
+                coupling_cost=LocalCouplingCost(1.0, device=device),
+                density_guess=density_guess(1, device=device).detach(),
+            ),
+            desc="guess",
+        ),
+        ModuleInput(
+            lambda: ErgodicProblem(
+                hamiltonian=OrderRateHamiltonian(1.0, 0.1, 1.0, device=device),
+                grid=grid,
+                demand=torch.full((3,), 0.5, device=device),
+                volatility=0.5,
+                coupling_cost=LocalCouplingCost(1.0, device=device),
+                network=SupplyNetwork([None, 0, 0], device=device),
+                density_guess=density_guess(3, device=device).detach(),
+            ),
+            desc="network-guess",
         ),
     ]
 
@@ -256,6 +281,11 @@ def module_inputs_ergodic_solver(device: torch.device) -> list[ModuleInput]:
             lambda: ErgodicSolver(max_iter=2),
             forward_input=(problems[1].constructor(),),
             desc="every-coefficient-a-parameter",
+        ),
+        ModuleInput(
+            lambda: ErgodicSolver(max_iter=2),
+            forward_input=(problems[4].constructor(),),
+            desc="guess",
         ),
     ]
 
@@ -322,6 +352,7 @@ def module_inputs_finite_horizon_problem(device: torch.device) -> list[ModuleInp
                 coupling_cost=MeanTargetCouplingCost(
                     parameter(1.0, device), parameter(0.5, device)
                 ),
+                density_guess=density_guess(1, 5, device=device),
             ),
             desc="every-coefficient-a-parameter",
         ),
@@ -365,8 +396,33 @@ def module_inputs_finite_horizon_problem(device: torch.device) -> list[ModuleInp
                 fill_factor=nn.Parameter(torch.full((3, 1), 0.9, device=device)),
                 network=SupplyNetwork([None, 0, 0], device=device),
                 population_weight=nodes(0.5, device),
+                density_guess=density_guess(3, 5, device=device),
             ),
             desc="network-parameters",
+        ),
+        ModuleInput(
+            lambda: build(
+                LinearQuadraticHamiltonian(1.0, 0.5, 0.0, device=device),
+                demand=2.0,
+                volatility=0.5,
+                coupling_cost=MeanTargetCouplingCost(1.0, 0.5, device=device),
+                density_guess=density_guess(1, 5, device=device).detach(),
+            ),
+            desc="guess",
+        ),
+        ModuleInput(
+            lambda: FiniteHorizonProblem(
+                hamiltonian=LinearQuadraticHamiltonian(1.0, 0.5, 0.0, device=device),
+                grid=grid,
+                time_grid=TimeGrid(horizon=1.0, steps=4),
+                demand=2.0,
+                volatility=0.5,
+                initial_density=density.expand(3, -1).clone(),
+                coupling_cost=MeanTargetCouplingCost(1.0, 0.5, device=device),
+                network=SupplyNetwork([None, 0, 0], device=device),
+                density_guess=density_guess(3, 5, device=device).detach(),
+            ),
+            desc="network-guess",
         ),
     ]
 
@@ -384,6 +440,16 @@ def nodes(value: float, device: torch.device) -> nn.Parameter:
 def path(value: float, device: torch.device) -> nn.Parameter:
     """Return a constant path of one node as a parameter of shape `(1, 1)`."""
     return nn.Parameter(torch.full((1, 1), value, device=device))
+
+
+def density_guess(*shape: int, device: torch.device) -> nn.Parameter:
+    """Return a guess of the density as a parameter of shape `(*shape, 9)`.
+
+    It has mass one on the grid of 9 points of the problems here, and it is
+    not uniform, so it differs from the start of a solver without a guess.
+    """
+    density = torch.linspace(0.05, 0.45, 9, device=device)
+    return nn.Parameter(density.expand(*shape, 9).clone())
 
 
 def module_inputs_fixed_point_solver(device: torch.device) -> list[ModuleInput]:
@@ -414,6 +480,11 @@ def module_inputs_fixed_point_solver(device: torch.device) -> list[ModuleInput]:
             lambda: FixedPointSolver(max_iter=2),
             forward_input=(problems[4].constructor(),),
             desc="order-rate-parameters",
+        ),
+        ModuleInput(
+            lambda: FixedPointSolver(max_iter=2),
+            forward_input=(problems[7].constructor(),),
+            desc="guess",
         ),
     ]
 
@@ -446,6 +517,11 @@ def module_inputs_newton_solver(device: torch.device) -> list[ModuleInput]:
             lambda: NewtonSolver(max_iter=2),
             forward_input=(problems[4].constructor(),),
             desc="order-rate-parameters",
+        ),
+        ModuleInput(
+            lambda: NewtonSolver(max_iter=2),
+            forward_input=(problems[7].constructor(),),
+            desc="guess",
         ),
     ]
 
@@ -480,6 +556,16 @@ def module_inputs_gauss_seidel_solver(device: torch.device) -> list[ModuleInput]
             lambda: GaussSeidelSolver(NewtonSolver(max_iter=2), max_iter=2),
             forward_input=(problems[6].constructor(),),
             desc="newton-every-coefficient-a-parameter",
+        ),
+        ModuleInput(
+            lambda: GaussSeidelSolver(FixedPointSolver(max_iter=2), max_iter=2),
+            forward_input=(problems[8].constructor(),),
+            desc="guess",
+        ),
+        ModuleInput(
+            lambda: GaussSeidelSolver(ErgodicSolver(max_iter=2), max_iter=2),
+            forward_input=(ergodic_problems[5].constructor(),),
+            desc="ergodic-guess",
         ),
     ]
 
@@ -644,11 +730,30 @@ def shared_storages(module: nn.Module) -> list[tuple[str, str]]:
     return pairs
 
 
+def _is_tensor_hint(hint: object) -> bool:
+    """Return whether a hint is a tensor class or an optional one.
+
+    An optional tensor, `torch.Tensor | None`, is the hint of a buffer that
+    may be registered as `None`, as `running_mean` of the batch
+    normalisation of PyTorch.
+    """
+    members: tuple[object, ...] = (hint,)
+    if typing.get_origin(hint) in (types.UnionType, typing.Union):
+        members = typing.get_args(hint)
+    tensors = [member for member in members if member is not type(None)]
+    return (
+        len(tensors) == 1
+        and inspect.isclass(tensors[0])
+        and issubclass(tensors[0], torch.Tensor)
+    )
+
+
 def unannotated_tensors(module: nn.Module) -> list[str]:
     """Return the parameters and buffers without a tensor annotation on their class.
 
-    A submodule from PyTorch, such as `nn.Linear`, follows the conventions
-    of PyTorch and is skipped.
+    A buffer registered as `None` needs an optional tensor annotation. A
+    submodule from PyTorch, such as `nn.Linear`, follows the conventions of
+    PyTorch and is skipped.
     """
     missing: list[str] = []
     for prefix, submodule in module.named_modules():
@@ -656,9 +761,11 @@ def unannotated_tensors(module: nn.Module) -> list[str]:
         if cls.__module__.startswith("torch."):
             continue
         hints = typing.get_type_hints(cls)
-        for name in itertools.chain(submodule._parameters, submodule._buffers):
+        tensors = submodule._parameters | submodule._buffers
+        for name, tensor in tensors.items():
             hint = hints.get(name)
-            if not (inspect.isclass(hint) and issubclass(hint, torch.Tensor)):
+            optional = hint is not None and type(None) in typing.get_args(hint)
+            if not _is_tensor_hint(hint) or (tensor is None and not optional):
                 missing.append(f"{prefix}.{name}" if prefix else name)
     return missing
 
@@ -834,11 +941,15 @@ class _Affine(nn.Module):
     offset: torch.Tensor
     empty: torch.Tensor
     also_empty: torch.Tensor
+    absent: torch.Tensor | None
+    present: torch.Tensor | None
 
     def __init__(self) -> None:
         super().__init__()
         self.weight = nn.Parameter(torch.ones(3))
         self.register_buffer("offset", torch.zeros(3))
+        self.register_buffer("absent", None)
+        self.register_buffer("present", torch.ones(1))
         self.register_buffer("empty", torch.zeros(0))
         self.register_buffer("also_empty", torch.zeros(2, 0), persistent=False)
 
@@ -881,10 +992,14 @@ class _Unannotated(nn.Module):
     """Breaks the annotation rule."""
 
     weight: int
+    count: int | None
+    absent: torch.Tensor
 
     def __init__(self) -> None:
         super().__init__()
         self.register_buffer("scale", torch.ones(1))
+        self.register_buffer("count", None)
+        self.register_buffer("absent", None)
         self.weight = nn.Parameter(torch.ones(1))  # type: ignore[assignment]
 
 
@@ -975,7 +1090,13 @@ def test_annotation_check_accepts_annotated_tensors_and_skips_torch_modules() ->
 
 
 def test_annotation_check_finds_tensors_without_a_tensor_annotation() -> None:
-    assert sorted(unannotated_tensors(_Unannotated())) == ["scale", "weight"]
+    # `absent` is registered as `None` under a hint that is not optional.
+    assert sorted(unannotated_tensors(_Unannotated())) == [
+        "absent",
+        "count",
+        "scale",
+        "weight",
+    ]
 
 
 def test_state_check_accepts_a_forward_that_only_reads() -> None:

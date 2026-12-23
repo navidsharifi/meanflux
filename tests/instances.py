@@ -18,7 +18,7 @@ than only when a random draw finds it. A new regime that breaks a solver is adde
 import itertools
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 import torch
 
@@ -56,6 +56,111 @@ ERGODIC_MEAN_TARGET_GAME: dict[str, Any] = {
 }
 """The same game without its initial law, in the keywords of
 `ergodic_linear_quadratic_equilibrium`."""
+
+SATURATING_TARGET_GAME: dict[str, Any] = {
+    "ordering_cost": 1.0,
+    "deviation_cost": 0.5,
+    "coupling_deviation_cost": 2.0,
+    "amplitude": 2.0,
+    "steepness": 1.5,
+    "demand": 0.3,
+    "volatility": 0.8,
+}
+"""A game with three equilibria, in the keywords of `saturating_target_equilibria`.
+
+The target of the Hamiltonian is left out, since it is the parameter that
+the tests move. The game has three equilibria for the targets between the
+folds at about -2.76 and 2.76 (`tests.oracles.saturating_target_folds`).
+"""
+
+
+class SaturatingTargetCouplingCost(CouplingCost):
+    r"""Coupling cost $\tfrac{\kappa}{2} (x - a \tanh(\gamma \bar m))^2$.
+
+    The mean-target cost of `meanflux.MeanTargetCouplingCost` with a target
+    that saturates in the mean $\bar m$ of the density. With the
+    `meanflux.LinearQuadraticHamiltonian` the ergodic game has up to three
+    equilibria in closed form (`tests.oracles.saturating_target_equilibria`),
+    which makes it the test case of solves from a guess. The cell average
+    adds $h^2 / 12$ to the squared deviation, as in the mean-target cost.
+
+    Args:
+        deviation_cost: Cost $\kappa \ge 0$ of the squared deviation.
+        amplitude: Largest target $a$.
+        steepness: Slope $\gamma$ of the target at the mean zero, per unit
+            of $a$.
+        device: Device of the coefficients given as Python numbers.
+        dtype: Dtype of the coefficients given as Python numbers.
+    """
+
+    deviation_cost: torch.Tensor
+    amplitude: torch.Tensor
+    steepness: torch.Tensor
+
+    def __init__(
+        self,
+        deviation_cost: torch.Tensor | float,
+        amplitude: torch.Tensor | float,
+        steepness: torch.Tensor | float,
+        *,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> None:
+        """Register the coefficients."""
+        super().__init__()
+        for name, value in (
+            ("deviation_cost", deviation_cost),
+            ("amplitude", amplitude),
+            ("steepness", steepness),
+        ):
+            self._register_coefficient(name, value, device=device, dtype=dtype)
+
+    def _cell_cost(
+        self, points: torch.Tensor, density: torch.Tensor, spacing: float
+    ) -> torch.Tensor:
+        mean = midpoint(points * density, spacing=spacing).unsqueeze(-1)
+        target = self._node("amplitude") * torch.tanh(self._node("steepness") * mean)
+        deviation = points - target
+        spread = spacing * spacing / 12.0
+        return 0.5 * self._node("deviation_cost") * (deviation * deviation + spread)
+
+
+def saturating_target_problem(
+    target: torch.Tensor | float,
+    *,
+    size: int,
+    density_guess: torch.Tensor | None = None,
+    dtype: torch.dtype = torch.float64,
+    device: torch.device | str = "cpu",
+) -> ErgodicProblem:
+    """Return the ergodic problem of `SATURATING_TARGET_GAME` on $[-8, 8]$.
+
+    Args:
+        target: Target of the Hamiltonian, a number or shape `(*batch, 1)`.
+        size: Number of grid points.
+        density_guess: Guess of the stationary density that the solve
+            starts from.
+        dtype: Dtype of the problem.
+        device: Device of the problem.
+    """
+    game = SATURATING_TARGET_GAME
+    options: dict[str, Any] = {"dtype": dtype, "device": device}
+    return ErgodicProblem(
+        hamiltonian=LinearQuadraticHamiltonian(
+            game["ordering_cost"], game["deviation_cost"], target, **options
+        ),
+        grid=Grid(lower=-8.0, upper=8.0, size=size),
+        demand=game["demand"],
+        volatility=game["volatility"],
+        coupling_cost=SaturatingTargetCouplingCost(
+            game["coupling_deviation_cost"],
+            game["amplitude"],
+            game["steepness"],
+            **options,
+        ),
+        density_guess=density_guess,
+    )
+
 
 NEWSVENDOR_NODES: dict[str, tuple[float, ...]] = {
     "ordering_cost": (1.0, 1.0, 0.5, 2.0),
@@ -231,6 +336,37 @@ class Instance:
             volatility=self.volatility,
             coupling_cost=_coupling_cost(self.coupling, **options),
         )
+
+
+_ProblemT = TypeVar("_ProblemT", FiniteHorizonProblem, ErgodicProblem)
+
+
+def with_density_guess(problem: _ProblemT, density_guess: torch.Tensor) -> _ProblemT:
+    """Return `problem` with `density_guess` as the density its solve starts from.
+
+    The new problem shares every module and tensor of `problem`, so a test
+    compares a solve from a guess with the solve of the same data.
+    """
+    arguments: dict[str, Any] = {
+        "hamiltonian": problem.hamiltonian,
+        "grid": problem.grid,
+        "demand": problem.demand,
+        "volatility": problem.volatility,
+        "coupling_cost": problem.coupling_cost,
+        "fill_factor": problem.fill_factor,
+        "network": problem.network,
+        "population_weight": problem.population_weight,
+        "rationing": problem.rationing,
+        "density_guess": density_guess,
+    }
+    if isinstance(problem, FiniteHorizonProblem):
+        return FiniteHorizonProblem(
+            time_grid=problem.time_grid,
+            initial_density=problem.initial_density,
+            terminal_cost=problem.terminal_cost,
+            **arguments,
+        )
+    return ErgodicProblem(**arguments)
 
 
 def batch_key(instance: Instance) -> tuple[object, ...]:

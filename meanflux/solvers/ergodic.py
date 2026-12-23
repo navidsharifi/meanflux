@@ -51,14 +51,18 @@ raises $\phi$. At a kink of the Hamiltonian the Newton direction need not
 be a direction of descent, and a step that never moves would stall there.
 
 Newton's method on the coupled equations needs a start close to the
-solution. From a uniform density $m_0$ the solver first solves the HJB
-equation with the coupling cost frozen at $m_0$, again by Newton's method
-on $(u, \lambda)$, which is Howard's policy iteration (Bokanowski, Maroso
+solution. From a density $m_0$ the solver first solves the HJB equation
+with the coupling cost frozen at $m_0$, again by Newton's method on
+$(u, \lambda)$, which is Howard's policy iteration (Bokanowski, Maroso
 and Zidani, 2009), and starts the coupled iteration from its solution. A
-game without a coupling cost is then already solved. The solver stops on
-the largest absolute value of the equations of each stage and freezes
-converged games with `meanflux.core.ConvergenceStatus`, so a batched
-solve returns what each scenario returns alone.
+game without a coupling cost is then already solved. The density $m_0$ is
+the `density_guess` of the problem, and the uniform density without one.
+From the stationary density of a nearby game the coupled iteration starts
+next to its solution. When a game has several equilibria, a guess close
+enough to one of them leads to that one. The solver stops on the largest
+absolute value of the equations of each stage and freezes converged games
+with `meanflux.core.ConvergenceStatus`, so a batched solve returns what
+each scenario returns alone.
 
 The nodes of a problem are independent games, like its scenarios. Each
 node of each scenario has its own step length, convergence flag and stage,
@@ -318,9 +322,9 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
                 "a network. Solve it with GaussSeidelSolver(ErgodicSolver())."
             )
         system = _System.of(problem)
-        uniform = system.uniform_density()
+        held = system.start_density()
         start, _, _ = self._newton(
-            lambda unknowns: system.hjb(unknowns, uniform),
+            lambda unknowns: system.hjb(unknowns, held),
             system.hjb_direction,
             system.zero_value(),
         )
@@ -479,13 +483,18 @@ class _System:
             (*problem.batch_shape, problem.num_nodes, problem.grid.size + 1)
         )
 
-    def uniform_density(self) -> torch.Tensor:
-        """Return the uniform density of mass one."""
+    def start_density(self) -> torch.Tensor:
+        """Return the density that the solve starts from.
+
+        The guess of the problem, and without one the uniform density of
+        mass one.
+        """
         problem, grid = self.problem, self.problem.grid
-        return self.demand.new_full(
-            (*problem.batch_shape, problem.num_nodes, grid.size),
-            1.0 / (grid.size * grid.spacing),
-        )
+        shape = (*problem.batch_shape, problem.num_nodes, grid.size)
+        guess = problem.density_guess
+        if guess is None:
+            return self.demand.new_full(shape, 1.0 / (grid.size * grid.spacing))
+        return guess.to(self.demand.dtype).expand(shape)
 
     def hjb(self, unknowns: torch.Tensor, density: torch.Tensor) -> torch.Tensor:
         r"""Return the HJB equations and $h \sum_i u_i$ at $(u, \lambda)$ for $m$."""

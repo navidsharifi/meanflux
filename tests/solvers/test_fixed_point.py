@@ -5,6 +5,7 @@ linear-quadratic game in `tests/oracles.py`. Most tests use a coarse grid
 and few time steps, since every iteration is a sweep of the time grid.
 """
 
+import functools
 import math
 from dataclasses import replace
 from typing import Any
@@ -39,6 +40,7 @@ from tests.instances import (
     UPPER_END,
     Instance,
     batched_problem,
+    with_density_guess,
 )
 from tests.oracles import linear_quadratic_equilibrium
 from tests.strategies import EXAMPLES, instances, replay
@@ -868,6 +870,278 @@ def test_gradient_reaches_a_coefficient_given_as_a_parameter() -> None:
     assert bool(demand.grad.isfinite().all())
 
 
+# Starts from a guess of the density.
+
+GUESS_SOLVERS = {
+    "plain": FixedPointSolver(tol=1e-10),
+    "damped": FixedPointSolver(relaxation=0.5, tol=1e-10),
+    "aitken": FixedPointSolver(acceleration="aitken", tol=1e-10),
+}
+with_every_guess_solver = pytest.mark.parametrize(
+    "solver", GUESS_SOLVERS.values(), ids=GUESS_SOLVERS.keys()
+)
+
+
+def nearby_density(**changes: Any) -> torch.Tensor:
+    """Return the equilibrium density of the game with another demand."""
+    return (
+        FixedPointSolver(tol=1e-10).solve(game_problem(demand=0.6, **changes)).density
+    )
+
+
+@with_every_guess_solver
+def test_a_solve_from_its_own_density_takes_no_iteration(
+    solver: FixedPointSolver,
+) -> None:
+    problem = game_problem()
+    cold = solver.solve(problem)
+
+    warm = solver.solve(with_density_guess(problem, cold.density))
+
+    assert int(cold.status.num_iterations) > 3
+    assert int(warm.status.num_iterations) == 0
+    assert bool(warm.status.converged)
+    # The value of the start is the HJB solution for the guess, the last
+    # computation of the solve that returned it.
+    for name in ("value", "density", "order_rate"):
+        assert torch.equal(getattr(warm, name), getattr(cold, name)), name
+
+
+@with_every_guess_solver
+def test_a_guess_next_to_the_equilibrium_saves_iterations_and_keeps_the_solution(
+    solver: FixedPointSolver,
+) -> None:
+    problem = game_problem()
+    cold = solver.solve(problem)
+
+    warm = solver.solve(with_density_guess(problem, nearby_density()))
+
+    assert bool(warm.status.converged)
+    assert int(warm.status.num_iterations) < int(cold.status.num_iterations)
+    # Both pairs solve the discrete system to 1e-10 per unit of time.
+    for name in ("value", "density", "order_rate"):
+        torch.testing.assert_close(
+            getattr(warm, name), getattr(cold, name), rtol=0.0, atol=1e-9
+        )
+
+
+def test_the_first_time_point_of_a_guess_is_not_read() -> None:
+    problem = game_problem()
+    guess = nearby_density()
+    unread = guess.clone()
+    unread[..., 0, :] = math.nan
+    solver = FixedPointSolver(relaxation=0.5, max_iter=3, tol=1e-300)
+
+    expected = solver.solve(with_density_guess(problem, guess))
+    result = solver.solve(with_density_guess(problem, unread))
+
+    for name in ("value", "density", "order_rate"):
+        assert torch.equal(getattr(result, name), getattr(expected, name)), name
+
+
+@with_every_guess_solver
+def test_every_iterate_from_a_guess_starts_at_the_initial_density(
+    solver: FixedPointSolver,
+) -> None:
+    problem = game_problem()
+    # A trajectory of densities that is not a solution: the equilibrium
+    # backward in time, which starts away from the initial density.
+    guess = nearby_density().flip(-2)
+    one_iteration = replace_options(solver, max_iter=1, tol=1e-300)
+
+    result = one_iteration.solve(with_density_guess(problem, guess))
+
+    assert torch.equal(result.density[0, 0], problem.initial_density)
+    mass = midpoint(result.density, spacing=GRID.spacing)
+    torch.testing.assert_close(
+        mass, torch.ones_like(mass), rtol=0.0, atol=rounding_tolerance(torch.float64)
+    )
+    assert bool((result.density >= 0).all())
+
+
+def replace_options(solver: FixedPointSolver, **options: Any) -> FixedPointSolver:
+    """Return a solver with the options of `solver`, some replaced."""
+    names = ("relaxation", "acceleration", "max_iter", "tol", "newton_iterations")
+    return FixedPointSolver(
+        **{**{name: getattr(solver, name) for name in names}, **options}
+    )
+
+
+@functools.cache
+def guessed_batch() -> tuple[FiniteHorizonProblem, torch.Tensor]:
+    """Return the game for three mean weights and a guess for each of them.
+
+    A problem and a tensor are not written by a solve, so the tests that
+    read the same pair share it.
+    """
+    weights = torch.tensor([[-1.0], [0.0], [1.0]], dtype=torch.float64)
+    # The guess of each scenario is the equilibrium of another one.
+    guess = nearby_density(mean_weight=weights).flip(0)
+    return game_problem(mean_weight=weights), guess
+
+
+def test_batched_guesses_equal_looped_solves() -> None:
+    problem, guess = guessed_batch()
+    solver = FixedPointSolver(tol=1e-10)
+
+    batched = solver.solve(with_density_guess(problem, guess))
+
+    for scenario, weight in enumerate((-1.0, 0.0, 1.0)):
+        single = solver.solve(
+            with_density_guess(game_problem(mean_weight=weight), guess[scenario])
+        )
+        for name in ("value", "density", "order_rate"):
+            torch.testing.assert_close(
+                getattr(batched, name)[scenario],
+                getattr(single, name),
+                rtol=0.0,
+                atol=rounding_tolerance(torch.float64),
+            )
+        assert batched.status.num_iterations[scenario] == single.status.num_iterations
+
+
+def test_a_guess_shared_by_every_scenario_broadcasts() -> None:
+    problem, guess = guessed_batch()
+    solver = FixedPointSolver(max_iter=2, tol=1e-300)
+
+    shared = solver.solve(with_density_guess(problem, guess[1]))
+    repeated = solver.solve(
+        with_density_guess(problem, guess[1].expand(3, -1, -1, -1).clone())
+    )
+
+    for name in ("value", "density", "order_rate"):
+        assert torch.equal(getattr(shared, name), getattr(repeated, name)), name
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2])
+def test_a_chunked_solve_takes_the_guess_of_each_chunk(chunk_size: int) -> None:
+    problem, guess = guessed_batch()
+    guessed = with_density_guess(problem, guess)
+
+    whole = FixedPointSolver(tol=1e-10).solve(guessed)
+    chunked = FixedPointSolver(tol=1e-10, chunk_size=chunk_size).solve(guessed)
+
+    for name in ("value", "density", "order_rate"):
+        expected = getattr(whole, name)
+        torch.testing.assert_close(
+            getattr(chunked, name),
+            expected,
+            rtol=0.0,
+            atol=rounding_tolerance(torch.float64)
+            * (1.0 + float(expected.abs().max())),
+        )
+    assert torch.equal(chunked.status.num_iterations, whole.status.num_iterations)
+
+
+def test_vmap_over_the_guess_equals_the_batched_solve() -> None:
+    problem, guess = guessed_batch()
+    weights = torch.tensor([[-1.0], [0.0], [1.0]], dtype=torch.float64)
+
+    def solve(weight: torch.Tensor, density: torch.Tensor) -> torch.Tensor:
+        guessed = with_density_guess(game_problem(mean_weight=weight), density)
+        result: torch.Tensor = FixedPointSolver(**UNROLLED).solve(guessed).density
+        return result
+
+    mapped = torch.func.vmap(solve)(weights, guess)
+    expected = (
+        FixedPointSolver(**UNROLLED).solve(with_density_guess(problem, guess)).density
+    )
+
+    torch.testing.assert_close(
+        mapped, expected, rtol=0.0, atol=rounding_tolerance(torch.float64)
+    )
+
+
+def test_a_solve_from_a_guess_preserves_device_and_dtype(
+    device: torch.device, dtype: torch.dtype
+) -> None:
+    problem = game_problem(dtype=dtype, device=device.type)
+    tol = 1e-10 if dtype == torch.float64 else 1e-3
+    solver = FixedPointSolver(tol=tol)
+    cold = solver.solve(problem)
+
+    warm = solver.solve(with_density_guess(problem, cold.density))
+
+    assert bool(warm.status.converged)
+    assert int(warm.status.num_iterations) == 0
+    for tensor in (warm.value, warm.density, warm.order_rate):
+        assert tensor.device.type == device.type
+        assert tensor.dtype == dtype
+
+
+def test_half_precision_guess_is_read_in_float32(half_dtype: torch.dtype) -> None:
+    problem = game_problem().to(half_dtype)
+    guess = FixedPointSolver(tol=1e-2).solve(problem).density
+
+    result = FixedPointSolver(max_iter=1, tol=1e-300).solve(
+        with_density_guess(problem, guess)
+    )
+
+    assert result.density.dtype == half_dtype
+    assert bool(result.density.isfinite().all())
+
+
+def test_gradients_with_respect_to_the_guess_are_correct() -> None:
+    grid = Grid(lower=-2.5, upper=2.5, size=6)
+    time_grid = TimeGrid(horizon=0.5, steps=2)
+    points = grid.points(dtype=torch.float64)
+    density = torch.exp(-0.5 * (points - 0.4) ** 2)
+    density = density / midpoint(density, spacing=grid.spacing)
+    # Three densities that differ from each other and from the initial one.
+    trajectory = torch.stack(
+        [torch.roll(density, shift) for shift in (0, 1, -1)]
+    ).unsqueeze(0)
+    inputs = (
+        trajectory.clone().requires_grad_(),
+        torch.tensor([[0.5]], dtype=torch.float64, requires_grad=True),
+    )
+
+    def solve(guess: torch.Tensor, demand: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        problem = FiniteHorizonProblem(
+            hamiltonian=LinearQuadraticHamiltonian(1.0, 1.0, 2.0, dtype=torch.float64),
+            grid=grid,
+            time_grid=time_grid,
+            demand=demand,
+            volatility=0.6,
+            initial_density=density,
+            coupling_cost=MeanTargetCouplingCost(2.0, 0.5, dtype=torch.float64),
+            density_guess=guess,
+        )
+        # One damped iteration, so that the result is a mix of the guess and
+        # of the density that the guess leads to.
+        result = FixedPointSolver(
+            relaxation=0.5, max_iter=1, tol=1e-300, newton_iterations=2
+        ).solve(problem)
+        return result.value, result.density, result.order_rate
+
+    assert gradcheck(solve, inputs)
+    assert gradgradcheck(solve, inputs)
+    # The first time point of the guess is not read, so its gradient is zero.
+    value, _, _ = solve(*inputs)
+    (gradient,) = torch.autograd.grad(value.sum(), inputs[0])
+    assert bool((gradient[..., 0, :] == 0).all())
+    assert bool((gradient[..., 1:, :] != 0).any())
+
+
+def test_a_guess_adds_no_host_sync(host_sync_counter: HostSyncCounter) -> None:
+    problem = game_problem()
+    guess = nearby_density()
+
+    with host_sync_counter() as cold:
+        FixedPointSolver(max_iter=3, tol=1e-300).solve(problem)
+    with host_sync_counter() as warm:
+        FixedPointSolver(max_iter=3, tol=1e-300).solve(
+            with_density_guess(problem, guess)
+        )
+    with host_sync_counter() as never:
+        FixedPointSolver(max_iter=2, check_interval=5).solve(
+            with_density_guess(problem, guess)
+        )
+
+    assert warm == cold == ["__bool__"] * 3
+    assert never == []
+
+
 # Budgets.
 
 
@@ -996,6 +1270,23 @@ def test_a_graph_solve_equals_the_eager_solve_bit_for_bit(
         expected = FixedPointSolver(**options).solve(problem)
         found = FixedPointSolver(**options, cuda_graph=True).solve(problem)
 
+    assert_equal_results(found, expected)
+
+
+@pytest.mark.gpu
+def test_a_graph_solve_from_a_guess_equals_the_eager_solve_bit_for_bit() -> None:
+    problem = scenarios_problem("cuda")
+    # The guess of each scenario is the equilibrium of another one, so the
+    # solves need several blocks, and the second one is captured.
+    guess = FixedPointSolver(tol=1e-10).solve(problem).density.flip(0)
+    guessed = with_density_guess(problem, guess)
+    options: dict[str, Any] = {"tol": 1e-10, "check_interval": 1}
+
+    with as_if_captured():
+        expected = FixedPointSolver(**options).solve(guessed)
+        found = FixedPointSolver(**options, cuda_graph=True).solve(guessed)
+
+    assert int(expected.status.num_iterations.max()) > 2
     assert_equal_results(found, expected)
 
 
@@ -1156,6 +1447,24 @@ def test_peak_memory_of_a_solve_stays_within_twelve_and_a_half_trajectories(
     trajectory = 8 * scenarios * (steps + 1) * problem.grid.size
     assert memory.max_memory_allocated <= 12.5 * trajectory
     assert memory.memory_allocated == 0
+
+
+def test_a_guess_does_not_raise_the_peak_memory_of_a_solve() -> None:
+    problem = memory_problem(8, 20)
+    guess = FixedPointSolver(**ONE_ITERATION).solve(problem).density
+
+    with MemoryRecorder() as cold:
+        FixedPointSolver(**ONE_ITERATION).solve(problem)
+    with MemoryRecorder() as warm:
+        FixedPointSolver(**ONE_ITERATION).solve(with_density_guess(problem, guess))
+
+    # The start is the guess after the initial density, a copy of one
+    # trajectory in place of a view. It is the density of the state, which
+    # the first iteration holds as every later one holds its own.
+    trajectory = 8 * 8 * 21 * problem.grid.size
+    assert warm.max_memory_allocated <= cold.max_memory_allocated + trajectory
+    assert warm.max_memory_allocated <= 12.5 * trajectory
+    assert warm.memory_allocated == 0
 
 
 @pytest.mark.parametrize(

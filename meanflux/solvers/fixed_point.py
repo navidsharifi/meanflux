@@ -143,7 +143,8 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
     convergence flags on the host after every iteration, one
     synchronisation each.
 
-    The first iterate takes the initial density at every time point. A
+    The first iterate is the `density_guess` of the problem from $t_1$
+    on, and without one the initial density at every time point. A
     scenario that has not converged after `max_iter` iterations is returned
     as it is, with `status.converged` false.
 
@@ -331,7 +332,7 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
         every later full block is a replay of that graph.
         """
         scheme = _Scheme.of(problem, newton_iterations=self.newton_iterations)
-        density = scheme.initial.unsqueeze(-2).expand(scheme.trajectory_shape)
+        density = scheme.start_density()
         value = scheme.hjb_sweep(scheme.cost(density))
         status = ConvergenceStatus.start(scheme.residual(value, density), tol=self.tol)
         iteration, state = self._iteration(scheme, value, density)

@@ -8,17 +8,28 @@ and the population weight, checks the dtype, the device, the node
 dimension and the batch shape of every tensor, and flattens the batch for
 solves in chunks. A subclass states its number of nodes without a network
 through `_num_independent_nodes`, adds its own functions on the grid
-through `_on_grid`, names its paths in time through `_paths` and adds its
-own value checks through `_check_values`. `_node_tensors` selects nodes,
-as `_scenario_tensors` selects scenarios, for solves of part of a network.
+through `_on_grid`, names its paths in time through `_paths` and its
+trajectories through `_trajectories`, and adds its own value checks through
+`_check_values`. `_node_tensors` selects nodes, as `_scenario_tensors`
+selects scenarios, for solves of part of a network.
 
-Three kinds of tensors carry the node dimension $V$. A coefficient per node
+Four kinds of tensors carry the node dimension $V$. A coefficient per node
 has shape `(*batch, V)`, a path in time `(*batch, V, T)` with `T` one of
-`_path_lengths`, and a function on the grid `(*batch, V, Nx)` or `(Nx,)`.
-Each may also be a scalar, which broadcasts over every node.
+`_path_lengths`, a function on the grid `(*batch, V, Nx)` or `(Nx,)`, and a
+trajectory `(*batch, V, T, Nx)` with `T` the number of time points. A
+coefficient and a path may also be a scalar, which broadcasts over every
+node.
+
+Every problem takes an optional `density_guess`, a guess of the density of
+its equilibrium, which a subclass registers with `_register_density_guess`.
+It is a function on the grid, and a trajectory in a problem with a time
+dimension, which lists it in `_trajectories`. A solver starts from it, so
+a solve from the density of a nearby problem is a warm start, and the
+guess stays an input of the problem (lesson L37 of Optora).
 """
 
 import itertools
+import math
 from collections.abc import Mapping
 
 import torch
@@ -33,6 +44,7 @@ from meanflux.core.coupling_cost_base import CouplingCost
 from meanflux.core.grid import Grid
 from meanflux.core.hamiltonian_base import Hamiltonian
 from meanflux.core.network import SupplyNetwork
+from meanflux.core.precision import working_dtype
 
 
 class _NodeProblem(nn.Module):
@@ -46,6 +58,7 @@ class _NodeProblem(nn.Module):
     volatility: torch.Tensor
     fill_factor: torch.Tensor
     population_weight: torch.Tensor
+    density_guess: torch.Tensor | None
     coupling_cost: CouplingCost | None
     network: SupplyNetwork | None
 
@@ -135,6 +148,9 @@ class _NodeProblem(nn.Module):
             **{name: tensor.shape[:-1] for name, tensor in self._per_node().items()},
             **{name: tensor.shape[:-2] for name, tensor in self._paths().items()},
             **{name: tensor.shape[:-2] for name, tensor in self._on_grid().items()},
+            **{
+                name: tensor.shape[:-3] for name, tensor in self._trajectories().items()
+            },
         }
 
     def _scenario_tensors(self) -> dict[str, torch.Tensor]:
@@ -150,7 +166,7 @@ class _NodeProblem(nn.Module):
         most one function on the grid per scenario.
         """
         batch_shape = self.batch_shape
-        tensors = self._per_node() | self._paths() | self._on_grid()
+        tensors = self._tensors()
         flattened = {}
         for name, shape in self._batch_shapes().items():
             if not shape:
@@ -166,12 +182,13 @@ class _NodeProblem(nn.Module):
     def _node_tensors(self, index: torch.Tensor) -> dict[str, torch.Tensor]:
         """Return every tensor with a node dimension at the nodes of `index`.
 
-        The node dimension is the last of a coefficient per node and the
-        second to last of a path or a function on the grid. Scalars and
-        functions on the grid without a node dimension broadcast over any
-        selection and are left out. The keys are those of `named_parameters`
-        and `named_buffers`, the form that `torch.func.functional_call`
-        takes. Each selection is a copy of the selected nodes only.
+        The node dimension is the last of a coefficient per node, the second
+        to last of a path or a function on the grid, and the third to last
+        of a trajectory. Scalars and functions on the grid without a node
+        dimension broadcast over any selection and are left out. The keys
+        are those of `named_parameters` and `named_buffers`, the form that
+        `torch.func.functional_call` takes. Each selection is a copy of the
+        selected nodes only.
 
         Args:
             index: Labels of the selected nodes, an int64 tensor of shape
@@ -188,6 +205,8 @@ class _NodeProblem(nn.Module):
         for name, tensor in (self._paths() | self._on_grid()).items():
             if tensor.dim() > 1:
                 selected[name] = tensor.index_select(-2, index)
+        for name, tensor in self._trajectories().items():
+            selected[name] = tensor.index_select(-3, index)
         return selected
 
     def extra_repr(self) -> str:
@@ -237,8 +256,47 @@ class _NodeProblem(nn.Module):
         return (1,)
 
     def _on_grid(self) -> dict[str, torch.Tensor]:
-        """Return the functions on the grid, none in the base."""
+        """Return the functions on the grid, in the base the guess of the density.
+
+        A problem with a time dimension overrides it and lists its guess
+        among the trajectories.
+        """
+        return self._guess()
+
+    def _trajectories(self) -> dict[str, torch.Tensor]:
+        """Return the trajectories, none in the base."""
         return {}
+
+    def _num_time_points(self) -> int:
+        """Return the size of the time dimension of a trajectory."""
+        return 1
+
+    def _tensors(self) -> dict[str, torch.Tensor]:
+        """Return every tensor of the problem and its submodules but the network."""
+        return self._per_node() | self._paths() | self._on_grid() | self._trajectories()
+
+    def _register_density_guess(self, density_guess: torch.Tensor | None) -> None:
+        """Register the guess of the density, as a parameter or a buffer.
+
+        Raises:
+            TypeError: If `density_guess` is neither a tensor nor `None`.
+        """
+        if density_guess is None:
+            self.register_buffer("density_guess", None)
+            return
+        if not isinstance(density_guess, torch.Tensor):
+            raise TypeError(
+                "Expected density_guess to be a Tensor or None, "
+                f"got {type(density_guess).__name__}."
+            )
+        register_coefficient(
+            self, "density_guess", density_guess, device=None, dtype=None
+        )
+
+    def _guess(self) -> dict[str, torch.Tensor]:
+        """Return the guess of the density by its name, empty without one."""
+        guess = self.density_guess
+        return {} if guess is None else {"density_guess": guess}
 
     def _check(self, validate: bool) -> None:
         """Check dtypes, devices and shapes, and the values if `validate`.
@@ -251,7 +309,8 @@ class _NodeProblem(nn.Module):
                 not broadcast, or, with `validate`, a value is out of range.
         """
         per_node, paths, on_grid = self._per_node(), self._paths(), self._on_grid()
-        check_dtype_and_device(per_node | paths | on_grid)
+        trajectories = self._trajectories()
+        check_dtype_and_device(per_node | paths | on_grid | trajectories)
         nodes = self.num_nodes
         for name, tensor in per_node.items():
             if tensor.dim() > 0 and tensor.shape[-1] != nodes:
@@ -283,12 +342,20 @@ class _NodeProblem(nn.Module):
                     f"Expected {name} of shape (*batch, {nodes}, {size}) or "
                     f"({size},), got {tuple(shape)}."
                 )
+        points = self._num_time_points()
+        for name, tensor in trajectories.items():
+            if tensor.dim() < 3 or tensor.shape[-3:] != (nodes, points, size):
+                raise ValueError(
+                    f"Expected {name} of shape (*batch, {nodes}, {points}, "
+                    f"{size}), got {tuple(tensor.shape)}."
+                )
         try:
             torch.broadcast_shapes(*self._batch_shapes().values())
         except RuntimeError as error:
             raise ValueError(f"Batch shapes do not broadcast: {error}") from error
         if validate:
-            self._check_values(per_node | paths | on_grid)
+            self._check_values(per_node | paths | on_grid | trajectories)
+            self._check_densities(self._guess())
 
     def _check_values(self, tensors: Mapping[str, torch.Tensor]) -> None:
         """Check the values of the tensors, which reads them on the host.
@@ -304,3 +371,25 @@ class _NodeProblem(nn.Module):
             nonnegative=("demand", "volatility"),
             unit_interval=("fill_factor",),
         )
+
+    def _check_densities(self, densities: Mapping[str, torch.Tensor]) -> None:
+        r"""Check that densities are nonnegative and of mass one.
+
+        The mass is $h \sum_i m_i$, the midpoint rule of
+        `meanflux.numerics.midpoint`, which `core` does not import, and it
+        must be one within the square root of the machine epsilon of the
+        dtype, at every time point of a trajectory.
+
+        Raises:
+            ValueError: If a density has a negative or non-finite value, or
+                a mass other than one.
+        """
+        check_values(densities, nonnegative=tuple(densities))
+        for name, density in densities.items():
+            mass = density.to(working_dtype(density)).sum(dim=-1) * self.grid.spacing
+            tol = math.sqrt(torch.finfo(density.dtype).eps)
+            if not bool(((mass - 1.0).abs() <= tol).all()):
+                raise ValueError(
+                    f"Expected {name} of mass 1 within {tol:.1e}, "
+                    "as the midpoint rule integrates it."
+                )

@@ -613,6 +613,156 @@ def ergodic_linear_quadratic_equilibrium(
     )
 
 
+def saturating_target_equilibria(
+    *,
+    ordering_cost: float,
+    deviation_cost: float,
+    target: float,
+    coupling_deviation_cost: float,
+    amplitude: float,
+    steepness: float,
+    demand: float,
+    volatility: float,
+) -> list[ErgodicLinearQuadraticEquilibrium]:
+    r"""Return every equilibrium of the ergodic game with a saturating mean target.
+
+    The game of `ergodic_linear_quadratic_equilibrium` with the coupling
+    cost $\tfrac{\kappa}{2} (x - \tau(\bar m))^2$, where the target
+    $\tau(\bar m) = a \tanh(\gamma \bar m)$ saturates in the mean
+    $\bar m$ of the stationary density. For a fixed target the running cost
+    is $\tfrac{c_h + \kappa}{2} (x - z)^2$ up to a constant, with
+    $z = (c_h \bar x + \kappa \tau) / (c_h + \kappa)$, so the control
+    problem is that of the linear target and its stationary law is normal
+    with mean $z$ and variance $\nu c / P$, $P = \sqrt{c (c_h + \kappa)}$.
+    The mean of an equilibrium is therefore a root of
+
+    $$
+    (c_h + \kappa) \, \mu = c_h \bar x + \kappa \, a \tanh(\gamma \mu) ,
+    $$
+
+    the equation of the magnetisation of the Curie-Weiss model (Friedli and
+    Velenik, 2017, Chapter 2). It has one root when
+    $\kappa a \gamma \le c_h + \kappa$. Otherwise it has three for the
+    targets $\bar x$ between the two folds of
+    `saturating_target_folds`, where two roots merge, and one outside. The
+    coupling reads the density through its mean only, so every root gives
+    an equilibrium, with the ergodic constant
+    $\nu P + \tfrac{c D^2}{2} + \tfrac{c_h}{2} (\mu - \bar x)^2
+    + \tfrac{\kappa}{2} (\mu - \tau(\mu))^2$. Non-uniqueness through a
+    nonlinear dependence on the mean is the mechanism of the examples of
+    Bardi and Fischer (2019).
+
+    The roots are bracketed by the sign changes of the equation on 4,000
+    cells of the interval that holds them and refined by Brent's method.
+    Two roots within one cell show no sign change and are missed, so a
+    target has to keep a distance of about $10^{-5}$ from a fold.
+
+    References:
+        S. Friedli and Y. Velenik (2017). *Statistical Mechanics of Lattice
+        Systems: A Concrete Mathematical Introduction*. Cambridge
+        University Press.
+
+        M. Bardi and M. Fischer (2019). On non-uniqueness and uniqueness of
+        solutions in finite-horizon mean field games. *ESAIM: Control,
+        Optimisation and Calculus of Variations*, 25, 44.
+
+    Args:
+        ordering_cost: Cost $c > 0$ of ordering.
+        deviation_cost: Cost $c_h > 0$ of the Hamiltonian's deviation.
+        target: Target $\bar x$ of the Hamiltonian.
+        coupling_deviation_cost: Cost $\kappa \ge 0$ of the coupling.
+        amplitude: Largest target $a > 0$ of the coupling.
+        steepness: Slope $\gamma > 0$ of the target at the mean zero, per
+            unit of $a$.
+        demand: Demand rate $D$.
+        volatility: Volatility $\sigma$.
+
+    Returns:
+        The equilibria, one or three, in the order of their means.
+    """
+    from scipy import optimize
+
+    c, h, kappa = ordering_cost, deviation_cost, coupling_deviation_cost
+    diffusion = 0.5 * volatility * volatility
+    curvature = math.sqrt(c * (h + kappa))
+
+    def coupling_target(mean: float) -> float:
+        return amplitude * math.tanh(steepness * mean)
+
+    def equation(mean: float) -> float:
+        return (h * target + kappa * coupling_target(mean)) / (h + kappa) - mean
+
+    # Every root lies between the means of the two saturated targets.
+    centre, radius = h * target / (h + kappa), kappa * amplitude / (h + kappa)
+    cells = 4000
+    nodes = [
+        centre + radius * (2.0 * index / cells - 1.0) for index in range(cells + 1)
+    ]
+    values = [equation(node) for node in nodes]
+    means = [
+        float(optimize.brentq(equation, left, right, xtol=1e-15, rtol=1e-15))
+        for left, right, before, after in zip(
+            nodes[:-1], nodes[1:], values[:-1], values[1:], strict=True
+        )
+        if before == 0.0 or before * after < 0.0
+    ]
+    return [
+        ErgodicLinearQuadraticEquilibrium(
+            curvature=curvature,
+            slope=-c * demand - curvature * mean,
+            mean=mean,
+            variance=diffusion * c / curvature,
+            ergodic_constant=diffusion * curvature
+            + 0.5 * c * demand * demand
+            + 0.5 * h * (mean - target) ** 2
+            + 0.5 * kappa * (mean - coupling_target(mean)) ** 2,
+            ordering_cost=c,
+        )
+        for mean in means
+    ]
+
+
+def saturating_target_folds(
+    *,
+    deviation_cost: float,
+    coupling_deviation_cost: float,
+    amplitude: float,
+    steepness: float,
+) -> tuple[float, float]:
+    r"""Return the two targets at which equilibria of the saturating game merge.
+
+    At a fold the equation of `saturating_target_equilibria` and its
+    derivative in $\mu$ vanish together, which gives
+    $\tanh^2(\gamma \mu) = 1 - (c_h + \kappa) / (\kappa a \gamma)$ and
+
+    $$
+    \bar x = \pm \frac{\kappa a \, t - (c_h + \kappa) \operatorname{artanh}(t)
+        / \gamma}{c_h} ,
+    \qquad t = \sqrt{1 - \frac{c_h + \kappa}{\kappa a \gamma}} .
+    $$
+
+    The game has three equilibria for the targets strictly between the
+    two, and one outside.
+
+    Args:
+        deviation_cost: Cost $c_h > 0$ of the Hamiltonian's deviation.
+        coupling_deviation_cost: Cost $\kappa > 0$ of the coupling.
+        amplitude: Largest target $a > 0$ of the coupling.
+        steepness: Slope $\gamma > 0$ of the target, with
+            $\kappa a \gamma > c_h + \kappa$.
+
+    Returns:
+        The lower and the upper fold, symmetric about zero.
+    """
+    h, kappa = deviation_cost, coupling_deviation_cost
+    saturation = math.sqrt(1.0 - (h + kappa) / (kappa * amplitude * steepness))
+    fold = (
+        kappa * amplitude * saturation
+        - (h + kappa) * math.atanh(saturation) / steepness
+    ) / h
+    return -fold, fold
+
+
 def tridiagonal_system(
     *batch: int,
     size: int,

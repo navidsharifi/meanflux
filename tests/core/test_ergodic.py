@@ -499,6 +499,156 @@ def test_validation_accepts_the_extremes_of_every_range() -> None:
     problem(validate=True, fill_factor=1.0, population_weight=1e-12)
 
 
+# The guess of the density.
+
+
+def guess(*batch: int, nodes: int = 1) -> torch.Tensor:
+    """Return densities of mass one on `GRID`, shape `(*batch, nodes, Nx)`."""
+    points = GRID.points(dtype=torch.float64)
+    density = torch.exp(-0.5 * ((points - 4.0) / 2.0) ** 2)
+    density = density / (GRID.spacing * density.sum())
+    return density.expand(*batch, nodes, -1).clone()
+
+
+def test_density_guess_defaults_to_none_and_is_no_tensor_of_the_problem() -> None:
+    built = problem()
+
+    assert built.density_guess is None
+    assert "density_guess" not in built.state_dict()
+    assert "density_guess" not in dict(built.named_buffers())
+
+
+class GuessReader(nn.Module):
+    """Module that returns the guess of the problem it holds."""
+
+    def __init__(self, held: nn.Module) -> None:
+        super().__init__()
+        self.held = held
+
+    def forward(self) -> object:
+        return self.held.density_guess
+
+
+def test_functional_call_swaps_a_guess_into_a_problem_built_without_one() -> None:
+    built = problem()
+    density = guess()
+
+    # The guess is registered as a buffer also when it is `None`, so that
+    # `torch.func.functional_call` can replace it for the duration of a call.
+    seen = torch.func.functional_call(
+        GuessReader(built), {"held.density_guess": density}, ()
+    )
+
+    assert seen is density
+    assert built.density_guess is None
+
+
+def test_functional_call_swaps_another_guess_into_a_problem_with_one() -> None:
+    first, second = guess(), guess().flip(-1)
+    built = problem(density_guess=first)
+
+    seen = torch.func.functional_call(
+        GuessReader(built), {"held.density_guess": second}, ()
+    )
+
+    assert seen is second
+    assert built.density_guess is first
+
+
+def test_density_guess_is_registered_as_given() -> None:
+    density = guess()
+    parameter = nn.Parameter(guess())
+
+    assert problem(density_guess=density).density_guess is density
+    assert "density_guess" in problem(density_guess=density).state_dict()
+    assert dict(problem(density_guess=parameter).named_parameters()) == {
+        "density_guess": parameter
+    }
+
+
+def test_to_moves_the_density_guess_with_the_problem() -> None:
+    built = problem(density_guess=guess()).to(torch.float32)
+
+    assert built.density_guess is not None
+    assert built.density_guess.dtype == torch.float32
+
+
+def test_density_guess_may_be_shared_by_every_node_and_scenario() -> None:
+    built = three_nodes(density_guess=guess()[0])
+
+    # A function on the grid alone broadcasts against any selection.
+    assert built.batch_shape == (2,)
+    assert "density_guess" not in built._node_tensors(torch.tensor([2, 0]))
+    assert "density_guess" not in built._scenario_tensors()
+
+
+def test_batch_shape_and_scenario_tensors_include_the_density_guess() -> None:
+    density = guess(4)
+    built = problem(density_guess=density)
+
+    assert built.batch_shape == (4,)
+    assert built._scenario_tensors()["density_guess"].data_ptr() == density.data_ptr()
+
+
+def test_node_tensors_select_the_nodes_of_the_density_guess() -> None:
+    density = guess(nodes=3) * torch.tensor([1.0, 2.0, 3.0]).double().unsqueeze(-1)
+    built = three_nodes(density_guess=density)
+
+    tensors = built._node_tensors(torch.tensor([2, 0]))
+
+    assert torch.equal(tensors["density_guess"], density[[2, 0]])
+    assert built._independent_nodes().density_guess is density
+
+
+def test_rejects_a_density_guess_that_is_not_a_tensor() -> None:
+    with pytest.raises(TypeError, match="density_guess to be a Tensor or None"):
+        problem(density_guess=0.5)
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [(), (GRID.size + 1,), (2, GRID.size)],
+    ids=["scalar", "grid", "nodes"],
+)
+def test_rejects_a_density_guess_that_does_not_live_on_the_grid(
+    shape: tuple[int, ...],
+) -> None:
+    with pytest.raises(ValueError, match="density_guess of shape"):
+        problem(density_guess=torch.zeros(shape, dtype=torch.float64))
+
+
+def test_rejects_a_density_guess_of_another_dtype() -> None:
+    with pytest.raises(TypeError, match="one dtype"):
+        problem(density_guess=guess().float())
+
+
+def test_validation_checks_the_density_guess_with_two_reads(
+    host_sync_counter: HostSyncCounter,
+) -> None:
+    with host_sync_counter() as cold:
+        problem(validate=True)
+    with host_sync_counter() as warm:
+        problem(density_guess=guess(), validate=True)
+    with host_sync_counter() as unchecked:
+        problem(density_guess=-guess())
+
+    assert warm == [*cold, "__bool__", "__bool__"]
+    assert unchecked == []
+
+
+def test_validation_rejects_a_density_guess_that_is_no_density() -> None:
+    negative, undefined = guess(), guess()
+    negative[0, 7] = -1e-3
+    undefined[0, 0] = math.nan
+
+    with pytest.raises(ValueError, match="density_guess to be finite and nonnegative"):
+        problem(density_guess=negative, validate=True)
+    with pytest.raises(ValueError, match="density_guess of mass 1"):
+        problem(density_guess=1.01 * guess(), validate=True)
+    with pytest.raises(ValueError, match="density_guess to be finite and nonnegative"):
+        problem(density_guess=undefined, validate=True)
+
+
 def test_result_is_a_frozen_record() -> None:
     function = torch.zeros(1, GRID.size)
     status = ConvergenceStatus.start(torch.tensor(0.0), tol=1e-8)
