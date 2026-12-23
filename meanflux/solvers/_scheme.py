@@ -8,7 +8,7 @@ problem in its working dtype and the operations on whole trajectories that
 both `meanflux.FixedPointSolver` and `meanflux.NewtonSolver` need: the
 backward sweep of the HJB equation, the forward sweep of the Fokker-Planck
 equation, the cost that the HJB equation reads, the residual of the
-discrete system and the order rate.
+discrete system, the order rate and the density that a solve starts from.
 
 References:
     Y. Achdou and I. Capuzzo-Dolcetta (2010). Mean field games: numerical
@@ -72,6 +72,24 @@ class _Scheme:
         """Shape `(*batch, V, Nt + 1, Nx)` of a trajectory."""
         *batch, nodes, size = self.initial.shape
         return (*batch, nodes, self.problem.time_grid.size, size)
+
+    def start_density(self) -> torch.Tensor:
+        """Return the density that a solve starts from, a trajectory.
+
+        Without a guess it is the initial density held at every time point,
+        a view. With `problem.density_guess` it is the guess from $t_1$ on,
+        after the initial density at $t_0$, a copy of one trajectory. The
+        FP equations of the residual start from the density at $t_0$, so a
+        start that differed from the initial density there would go
+        unnoticed.
+        """
+        guess = self.problem.density_guess
+        held = self.initial.unsqueeze(-2)
+        if guess is None:
+            return held.expand(self.trajectory_shape)
+        *batch, nodes, points, size = self.trajectory_shape
+        later = guess[..., 1:, :].to(self.initial.dtype)
+        return torch.cat([held, later.expand(*batch, nodes, points - 1, size)], dim=-2)
 
     def stacked(self, count: int) -> "_Scheme":
         """Return the scheme of `count` copies of every scenario.

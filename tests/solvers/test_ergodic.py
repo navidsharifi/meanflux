@@ -14,6 +14,7 @@ the newsvendor model.
 """
 
 import itertools
+import math
 from dataclasses import replace
 from typing import Any
 
@@ -49,13 +50,19 @@ from tests.instances import (
     HERDING_WITHOUT_DEMAND,
     INSTANCES,
     MEAN_TARGET,
+    SATURATING_TARGET_GAME,
     UPPER_END,
     Instance,
     newsvendor_problem,
+    saturating_target_problem,
+    with_density_guess,
 )
 from tests.oracles import (
+    ErgodicLinearQuadraticEquilibrium,
     ergodic_linear_quadratic_equilibrium,
+    gaussian_density,
     newsvendor_stockout_probability,
+    saturating_target_equilibria,
 )
 from tests.strategies import EXAMPLES, instances
 from tests.tolerances import rounding_tolerance
@@ -1118,6 +1125,239 @@ def test_gradient_through_policy_iteration_matches_finite_differences() -> None:
     torch.testing.assert_close(cost.grad, difference, rtol=1e-6, atol=0.0)
 
 
+# Starts from a guess of the density.
+
+# Target of the Hamiltonian in the game with a saturating mean target, at
+# which it has three equilibria, with means near -1.46, -0.07 and 1.68.
+SATURATING_TARGET = 0.5
+
+
+def saturating_equilibria() -> list[ErgodicLinearQuadraticEquilibrium]:
+    """Return the three equilibria of the saturating game in closed form."""
+    return saturating_target_equilibria(
+        target=SATURATING_TARGET, **SATURATING_TARGET_GAME
+    )
+
+
+def guess_around(mean: float, size: int, deviation: float = 0.5) -> torch.Tensor:
+    """Return a normal density of mass one on the grid of the saturating game."""
+    grid = saturating_target_problem(0.0, size=size).grid
+    points = grid.points(dtype=torch.float64)
+    return gaussian_density(
+        points, grid.spacing, mean=mean, deviation=deviation
+    ).unsqueeze(0)
+
+
+def saturating_errors(size: int) -> list[dict[str, float]]:
+    """Solve the saturating game from a guess at each equilibrium, return the errors."""
+    equilibria = saturating_equilibria()
+    guess = torch.stack([guess_around(item.mean, size) for item in equilibria])
+    problem = saturating_target_problem(
+        SATURATING_TARGET, size=size, density_guess=guess
+    )
+
+    result = ErgodicSolver(tol=1e-11).solve(problem)
+
+    assert bool(result.status.converged.all())
+    points = problem.grid.points(dtype=torch.float64)
+    return [
+        item.errors(
+            result.value[index, 0],
+            result.density[index, 0],
+            result.order_rate[index, 0],
+            result.ergodic_constant[index, 0],
+            points=points,
+            spacing=problem.grid.spacing,
+        )
+        for index, item in enumerate(equilibria)
+    ]
+
+
+def test_a_guess_selects_the_equilibrium_next_to_it_at_first_order() -> None:
+    coarse, fine = saturating_errors(161), saturating_errors(321)
+
+    # One batch holds a guess at each of the three equilibria, the middle
+    # one included, and every scenario converges to its own.
+    assert len(fine) == 3
+    for before, after in zip(coarse, fine, strict=True):
+        assert after["mean"] < 1e-5
+        assert after["density"] < 0.02
+        for name in ("value", "order_rate", "ergodic_constant", "variance", "density"):
+            assert 1.7 < before[name] / after[name] < 2.3
+
+
+def test_without_a_guess_the_saturating_game_is_solved_at_one_equilibrium() -> None:
+    lower, middle, upper = saturating_equilibria()
+    problem = saturating_target_problem(SATURATING_TARGET, size=161)
+    points = problem.grid.points(dtype=torch.float64)
+
+    result = ErgodicSolver(tol=1e-11).solve(problem)
+
+    # From the uniform density the solver reaches the middle equilibrium.
+    mean = float(midpoint(points * result.density, spacing=problem.grid.spacing))
+    assert bool(result.status.converged)
+    assert mean == pytest.approx(middle.mean, abs=1e-4)
+    assert abs(mean - lower.mean) > 1.0
+    assert abs(mean - upper.mean) > 1.0
+
+
+@pytest.mark.parametrize("deviation", [0.3, 1.0])
+def test_the_equilibrium_reached_does_not_depend_on_the_shape_of_the_guess(
+    deviation: float,
+) -> None:
+    upper = saturating_equilibria()[2]
+    problem = saturating_target_problem(SATURATING_TARGET, size=161)
+    points = problem.grid.points(dtype=torch.float64)
+
+    # A guess with the mean of the upper equilibrium shifted by 0.3 and
+    # another spread. The coupling reads the guess through its mean.
+    guess = guess_around(upper.mean + 0.3, 161, deviation)
+    result = ErgodicSolver(tol=1e-11).solve(with_density_guess(problem, guess))
+
+    mean = float(midpoint(points * result.density, spacing=problem.grid.spacing))
+    assert bool(result.status.converged)
+    assert mean == pytest.approx(upper.mean, abs=1e-4)
+
+
+def test_a_solve_from_its_own_density_starts_at_the_equilibrium() -> None:
+    problem = congestion_problem()
+    cold = ErgodicSolver(tol=1e-11).solve(problem)
+
+    warm = ErgodicSolver(tol=1e-11).solve(with_density_guess(problem, cold.density))
+
+    # The HJB equation at the density of the equilibrium has its value as
+    # solution, so the coupled equations hold at the start, up to the
+    # tolerance of the HJB stage: at most one coupled iteration is left.
+    assert int(cold.status.num_iterations) > 2
+    assert int(warm.status.num_iterations) <= 1
+    assert bool(warm.status.converged)
+    for name in ("value", "density", "order_rate", "ergodic_constant"):
+        torch.testing.assert_close(
+            getattr(warm, name), getattr(cold, name), rtol=0.0, atol=1e-9
+        )
+
+
+def test_a_game_without_coupling_does_not_read_the_guess(
+    host_sync_counter: HostSyncCounter,
+) -> None:
+    problem = uncoupled_problem()
+    with host_sync_counter() as cold_syncs:
+        cold = ErgodicSolver(tol=1e-11).solve(problem)
+    guess = torch.full_like(cold.density, math.nan)
+
+    with host_sync_counter() as warm_syncs:
+        warm = ErgodicSolver(tol=1e-11).solve(with_density_guess(problem, guess))
+
+    for name in ("value", "density", "order_rate", "ergodic_constant"):
+        assert torch.equal(getattr(warm, name), getattr(cold, name)), name
+    assert warm_syncs == cold_syncs
+
+
+def test_batched_guesses_equal_looped_solves() -> None:
+    costs = torch.tensor([[0.5], [2.0], [4.0]], dtype=torch.float64)
+    problem = congestion_problem(costs)
+    # The guess of each scenario is the equilibrium of another one.
+    guess = ErgodicSolver(tol=1e-11).solve(problem).density.flip(0)
+
+    batched = ErgodicSolver(tol=1e-11).solve(with_density_guess(problem, guess))
+
+    for scenario, cost in enumerate(costs[:, 0].tolist()):
+        single = ErgodicSolver(tol=1e-11).solve(
+            with_density_guess(congestion_problem(cost), guess[scenario])
+        )
+        for name in ("value", "density", "order_rate", "ergodic_constant"):
+            torch.testing.assert_close(
+                getattr(batched, name)[scenario],
+                getattr(single, name),
+                rtol=0.0,
+                atol=1e-10,
+            )
+    assert bool(batched.status.converged.all())
+
+
+def test_a_guess_shared_by_every_node_and_scenario_broadcasts() -> None:
+    costs = torch.tensor([[0.5], [2.0]], dtype=torch.float64)
+    problem = congestion_problem(costs)
+    guess = ErgodicSolver(tol=1e-11).solve(congestion_problem(1.0)).density
+
+    shared = ErgodicSolver(**UNROLLED).solve(with_density_guess(problem, guess[0]))
+    repeated = ErgodicSolver(**UNROLLED).solve(
+        with_density_guess(problem, guess.expand(2, 1, -1).clone())
+    )
+
+    for name in ("value", "density", "order_rate", "ergodic_constant"):
+        assert torch.equal(getattr(shared, name), getattr(repeated, name)), name
+
+
+def test_vmap_over_the_guess_equals_the_batched_solve() -> None:
+    costs = torch.tensor([[0.5], [2.0], [4.0]], dtype=torch.float64)
+    guess = ErgodicSolver(tol=1e-11).solve(congestion_problem(costs)).density.flip(0)
+
+    def solve(cost: torch.Tensor, density: torch.Tensor) -> torch.Tensor:
+        problem = with_density_guess(congestion_problem(cost), density)
+        result: torch.Tensor = ErgodicSolver(**UNROLLED).solve(problem).density
+        return result
+
+    mapped = torch.func.vmap(solve)(costs, guess)
+    expected = (
+        ErgodicSolver(**UNROLLED)
+        .solve(with_density_guess(congestion_problem(costs), guess))
+        .density
+    )
+
+    torch.testing.assert_close(
+        mapped, expected, rtol=0.0, atol=rounding_tolerance(torch.float64)
+    )
+
+
+def test_a_solve_from_a_guess_preserves_device_and_dtype(
+    device: torch.device, dtype: torch.dtype
+) -> None:
+    problem = congestion_problem(dtype=dtype, device=device.type)
+    tol = 1e-10 if dtype == torch.float64 else 1e-2
+    cold = ErgodicSolver(tol=tol).solve(problem)
+
+    warm = ErgodicSolver(tol=tol).solve(with_density_guess(problem, cold.density))
+
+    assert bool(warm.status.converged)
+    for tensor in (warm.value, warm.density, warm.order_rate, warm.ergodic_constant):
+        assert tensor.device.type == device.type
+        assert tensor.dtype == dtype
+
+
+def test_gradients_with_respect_to_the_guess_are_correct() -> None:
+    grid = Grid(lower=-2.5, upper=2.5, size=6)
+    points = grid.points(dtype=torch.float64)
+    density = torch.exp(-0.5 * (points - 0.4) ** 2)
+    density = (density / midpoint(density, spacing=grid.spacing)).unsqueeze(0)
+    inputs = (
+        density.clone().requires_grad_(),
+        torch.tensor([0.5], dtype=torch.float64, requires_grad=True),
+    )
+
+    def solve(guess: torch.Tensor, demand: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        problem = ErgodicProblem(
+            hamiltonian=LinearQuadraticHamiltonian(1.0, 1.0, 2.0, dtype=torch.float64),
+            grid=grid,
+            demand=demand,
+            volatility=0.6,
+            coupling_cost=MeanTargetCouplingCost(2.0, 0.5, dtype=torch.float64),
+            density_guess=guess,
+        )
+        # One iteration of each stage, so that the result still depends on
+        # the start.
+        result = ErgodicSolver(max_iter=1, tol=1e-300, check_interval=5).solve(problem)
+        return result.value, result.density, result.order_rate, result.ergodic_constant
+
+    assert gradcheck(solve, inputs)
+    assert gradgradcheck(solve, inputs)
+    # The value is normalised to sum to zero, so the dependence on the
+    # guess is read from the ergodic constant.
+    *_, constant = solve(*inputs)
+    (gradient,) = torch.autograd.grad(constant.sum(), inputs[0])
+    assert float(gradient.abs().amax()) > 1e-3
+
+
 # Budgets.
 
 
@@ -1287,6 +1527,23 @@ def test_a_graph_solve_with_policy_iteration_equals_the_eager_solve() -> None:
 
     assert bool(found.status.converged)
     assert int(found.status.num_iterations) == 20 + POLICY_ITERATIONS
+    assert_equal_results(found, expected)
+
+
+@pytest.mark.gpu
+def test_a_graph_solve_from_a_guess_equals_the_eager_solve_bit_for_bit() -> None:
+    problem = scenarios_problem("cuda")
+    # The guess of each scenario is the equilibrium of another one, so the
+    # solves need several blocks, and the second one is captured.
+    guess = ErgodicSolver(tol=1e-10).solve(problem).density.flip(0)
+    guessed = with_density_guess(problem, guess)
+    options: dict[str, Any] = {"tol": 1e-10, "check_interval": 1}
+
+    with as_if_captured():
+        expected = ErgodicSolver(**options).solve(guessed)
+        found = ErgodicSolver(**options, cuda_graph=True).solve(guessed)
+
+    assert int(expected.status.num_iterations.max()) > 2
     assert_equal_results(found, expected)
 
 

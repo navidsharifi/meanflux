@@ -64,7 +64,6 @@ References:
     methods. *SIAM Journal on Numerical Analysis*, 48(3), 1136-1162.
 """
 
-import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -78,7 +77,6 @@ from meanflux.core.coupling_cost_base import CouplingCost
 from meanflux.core.grid import Grid, TimeGrid
 from meanflux.core.hamiltonian_base import Hamiltonian
 from meanflux.core.network import SupplyNetwork
-from meanflux.core.precision import working_dtype
 
 __all__ = ["FiniteHorizonProblem", "FiniteHorizonResult"]
 
@@ -89,13 +87,13 @@ class FiniteHorizonProblem(_NodeProblem):
     The data of the system in the module description. The Hamiltonian, the
     coupling cost and the network are submodules and the grids are plain
     attributes. The demand, the fill factor, the volatility, the population
-    weight, the initial density and the terminal cost are registered as
-    given, as a parameter when they are an `nn.Parameter` and as a buffer
-    otherwise. A coefficient given as a Python number becomes a tensor of
-    the dtype and on the device of `initial_density`. The number of nodes
-    `V` is that of the network, or without one the size of the node
-    dimension of `initial_density`. All tensors
-    of the problem, those of the Hamiltonian included, must share one
+    weight, the initial density, the terminal cost and the guess of the
+    density are registered as given, as a parameter when they are an
+    `nn.Parameter` and as a buffer otherwise. A coefficient given as a
+    Python number becomes a tensor of the dtype and on the device of
+    `initial_density`. The number of nodes `V` is that of the network, or
+    without one the size of the node dimension of `initial_density`. All
+    tensors of the problem, those of the Hamiltonian included, must share one
     floating-point dtype and one device, which are those of a solve. The
     coupling cost is included.
 
@@ -131,12 +129,20 @@ class FiniteHorizonProblem(_NodeProblem):
         rationing: Whether, in a network, the stockouts of a supplier lower
             the fill factor of its customers. Ignored without a network.
             Defaults to `True`.
+        density_guess: Guess of the density of the equilibrium at every
+            time point, shape `(*batch, V, Nt + 1, Nx)`, which a solver
+            starts from. Its first time point is not read, since the
+            density at $t_0$ is `initial_density`. The `density` of a
+            `FiniteHorizonResult` of a nearby problem is a warm start.
+            Defaults to `None`, and a solver then starts from the initial
+            density held at every time point.
         validate: Check that the demand, the volatility and the population
             weight are finite and nonnegative (the weight positive), that
             the fill factor lies in $[0, 1]$, that the initial density is
             finite, nonnegative and of mass one within the square root of
-            the machine epsilon of its dtype, and that the terminal cost is
-            finite.
+            the machine epsilon of its dtype, that the terminal cost is
+            finite, and that the guess of the density is finite,
+            nonnegative and of mass one at every time point.
 
     Raises:
         TypeError: If an argument has the wrong type, or the tensors are
@@ -190,6 +196,7 @@ class FiniteHorizonProblem(_NodeProblem):
         network: SupplyNetwork | None = None,
         population_weight: torch.Tensor | float = 1.0,
         rationing: bool = True,
+        density_guess: torch.Tensor | None = None,
         validate: bool = False,
     ) -> None:
         """Register the data of the problem and check it."""
@@ -236,6 +243,7 @@ class FiniteHorizonProblem(_NodeProblem):
                 device=initial_density.device,
                 dtype=initial_density.dtype,
             )
+        self._register_density_guess(density_guess)
         self._check(validate)
 
     def extra_repr(self) -> str:
@@ -253,7 +261,8 @@ class FiniteHorizonProblem(_NodeProblem):
         view, so that the problem keeps `V` nodes. A solver of the network
         solves each of its levels with it under `torch.func.functional_call`,
         with the tensors of `_node_tensors` and the demand and fill factor
-        of the level.
+        of the level. The guess of the density stays, so the level solves
+        start from it.
         """
         density = self.initial_density
         if density.dim() == 1:
@@ -269,6 +278,7 @@ class FiniteHorizonProblem(_NodeProblem):
             coupling_cost=self.coupling_cost,
             fill_factor=self.fill_factor,
             population_weight=self.population_weight,
+            density_guess=self.density_guess,
         )
 
     def _num_independent_nodes(self) -> int:
@@ -291,6 +301,14 @@ class FiniteHorizonProblem(_NodeProblem):
             "terminal_cost": self.terminal_cost,
         }
 
+    def _trajectories(self) -> dict[str, torch.Tensor]:
+        """Return the guess of the density, the one trajectory of the problem."""
+        return self._guess()
+
+    def _num_time_points(self) -> int:
+        """Return the number of time points `Nt + 1`."""
+        return self.time_grid.size
+
     def _check_values(self, tensors: Mapping[str, torch.Tensor]) -> None:
         """Check the values and the mass of the initial density.
 
@@ -299,19 +317,8 @@ class FiniteHorizonProblem(_NodeProblem):
                 not of mass one.
         """
         super()._check_values(tensors)
-        check_values(
-            tensors, nonnegative=("initial_density",), finite=("terminal_cost",)
-        )
-        density = self.initial_density.to(working_dtype(self.initial_density))
-        # The midpoint rule of `meanflux.numerics.midpoint`, which `core`
-        # does not import.
-        mass = density.sum(dim=-1) * self.grid.spacing
-        tol = math.sqrt(torch.finfo(self.initial_density.dtype).eps)
-        if not bool(((mass - 1.0).abs() <= tol).all()):
-            raise ValueError(
-                f"Expected initial_density of mass 1 within {tol:.1e}, "
-                "as the midpoint rule integrates it."
-            )
+        check_values(tensors, finite=("terminal_cost",))
+        self._check_densities({"initial_density": self.initial_density})
 
 
 @dataclass(frozen=True)

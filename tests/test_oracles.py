@@ -1,24 +1,36 @@
-"""Tests for `simulate_firms` of `tests/oracles.py`, the simulation of N firms.
+"""Tests for two references of `tests/oracles.py`.
 
-Each test gives the firms a feedback under which the law of an inventory
-is known, so the simulation is checked on its own before a solver is
-compared with it. With an order rate that does not depend on the inventory
-a firm follows a Brownian motion with drift, which the Euler-Maruyama
-scheme samples without bias, and with a linear one the mean of the scheme
-follows a linear recursion. Every comparison uses the confidence band of
+The first is `simulate_firms`, the simulation of N firms. Each test gives
+the firms a feedback under which the law of an inventory is known, so the
+simulation is checked on its own before a solver is compared with it. With
+an order rate that does not depend on the inventory a firm follows a
+Brownian motion with drift, which the Euler-Maruyama scheme samples without
+bias, and with a linear one the mean of the scheme follows a linear
+recursion. Every comparison uses the confidence band of
 `tests/tolerances.py` over the replications.
+
+The second is `saturating_target_equilibria`, the equilibria of the ergodic
+game with a saturating mean target. Each one is checked against the
+continuous ergodic equations, and their number against the folds of
+`saturating_target_folds`.
 """
 
 import math
 from typing import Any
 
+import pytest
 import torch
 
+from meanflux import Grid
+from meanflux.numerics import midpoint
+from tests.instances import SATURATING_TARGET_GAME
 from tests.oracles import (
     FirmSimulation,
     exact_partial_moment,
     gaussian_density,
     gaussian_partial_moment,
+    saturating_target_equilibria,
+    saturating_target_folds,
     simulate_firms,
 )
 from tests.tolerances import confidence_band, rounding_tolerance
@@ -356,3 +368,112 @@ def test_simulation_is_reproducible_from_the_seed_of_its_generator() -> None:
     assert not torch.equal(first.expected_backlog, other.expected_backlog)
     # The replications of one run are different systems.
     assert not torch.equal(first.expected_backlog[0], first.expected_backlog[1])
+
+
+# The equilibria of the game with a saturating mean target.
+
+FOLD_KEYS = ("deviation_cost", "coupling_deviation_cost", "amplitude", "steepness")
+
+
+def folds() -> tuple[float, float]:
+    """Return the folds of `SATURATING_TARGET_GAME`."""
+    return saturating_target_folds(
+        **{key: SATURATING_TARGET_GAME[key] for key in FOLD_KEYS}
+    )
+
+
+@pytest.mark.parametrize("target", [-3.0, -1.0, 0.0, 0.5, 2.7, 4.0])
+def test_saturating_equilibria_solve_the_ergodic_equations(target: float) -> None:
+    game = SATURATING_TARGET_GAME
+    c, demand = game["ordering_cost"], game["demand"]
+    diffusion = 0.5 * game["volatility"] ** 2
+    wide = Grid(lower=-14.0, upper=14.0, size=5601)
+    points = wide.points(dtype=torch.float64)
+    x = torch.linspace(-4.0, 4.0, 81, dtype=torch.float64)
+
+    for solution in saturating_target_equilibria(target=target, **game):
+        # The mean of the coupling is the first moment of the density, by
+        # quadrature on a grid that holds all of its mass.
+        mean = midpoint(points * solution.density(points), spacing=wide.spacing)
+        derivative = torch.func.grad(solution.value)
+        gradient = torch.func.vmap(derivative)(x)
+        curvature = torch.func.vmap(torch.func.grad(derivative))(x)
+        density_slope = torch.func.vmap(torch.func.grad(solution.density))(x)
+        coupling_target = game["amplitude"] * torch.tanh(game["steepness"] * mean)
+        cost = (
+            0.5 * game["deviation_cost"] * (x - target) ** 2
+            + 0.5 * game["coupling_deviation_cost"] * (x - coupling_target) ** 2
+        )
+
+        hjb = (
+            solution.ergodic_constant
+            - diffusion * curvature
+            + demand * gradient
+            + gradient * gradient / (2.0 * c)
+            - cost
+        )
+        flux = diffusion * density_slope - (
+            solution.order_rate(x) - demand
+        ) * solution.density(x)
+
+        assert float(hjb.abs().max()) <= 1e-11
+        assert float(flux.abs().max()) <= 1e-14
+        assert float(mean) == pytest.approx(solution.mean, abs=1e-12)
+
+
+def test_saturating_game_has_three_equilibria_between_its_folds_and_one_outside() -> (
+    None
+):
+    lower, upper = folds()
+
+    assert lower == -upper
+    assert upper == pytest.approx(2.759488, abs=1e-6)
+    for target, count in (
+        (1.001 * lower, 1),
+        (0.999 * lower, 3),
+        (0.0, 3),
+        (0.999 * upper, 3),
+        (1.001 * upper, 1),
+    ):
+        equilibria = saturating_target_equilibria(
+            target=target, **SATURATING_TARGET_GAME
+        )
+        means = [solution.mean for solution in equilibria]
+        assert len(means) == count, target
+        assert means == sorted(means)
+
+
+def test_two_saturating_equilibria_merge_at_a_fold() -> None:
+    _, upper = folds()
+
+    near, nearer = (
+        saturating_target_equilibria(target=upper - gap, **SATURATING_TARGET_GAME)
+        for gap in (4e-4, 1e-4)
+    )
+
+    # At a fold two roots meet at a double root, so their distance falls
+    # like the square root of the distance to the fold, here by a half.
+    assert len(near) == len(nearer) == 3
+    ratio = (nearer[1].mean - nearer[0].mean) / (near[1].mean - near[0].mean)
+    assert ratio == pytest.approx(0.5, abs=0.01)
+    assert nearer[2].mean - nearer[1].mean > 2.0
+
+
+def test_the_saturating_game_at_the_target_zero_is_symmetric() -> None:
+    lower, middle, upper = saturating_target_equilibria(
+        target=0.0, **SATURATING_TARGET_GAME
+    )
+
+    assert middle.mean == 0.0
+    assert lower.mean == pytest.approx(-upper.mean, abs=1e-14)
+    assert lower.ergodic_constant == pytest.approx(upper.ergodic_constant, abs=1e-14)
+    # A firm at the middle equilibrium pays less in the long run.
+    assert middle.ergodic_constant < upper.ergodic_constant
+
+
+@pytest.mark.parametrize("target", [-5.0, 0.0, 0.3, 5.0])
+def test_a_weak_saturating_coupling_has_one_equilibrium(target: float) -> None:
+    # kappa a gamma = 2.4 is below c_h + kappa = 2.5.
+    game = {**SATURATING_TARGET_GAME, "steepness": 0.6}
+
+    assert len(saturating_target_equilibria(target=target, **game)) == 1

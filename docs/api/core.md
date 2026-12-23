@@ -78,7 +78,7 @@ function, the density and the order rate at every time point.
 | Coefficient per node (volatility, costs) | `(*batch, V)` or a scalar |
 | Path in time (demand, fill factor) | `(*batch, V, 1)`, `(*batch, V, Nt + 1)` or a scalar |
 | Function on the grid (initial density, terminal cost) | `(*batch, V, Nx)` or `(Nx,)` |
-| Trajectory of the result | `(*batch, V, Nt + 1, Nx)` |
+| Trajectory of the result, and the optional `density_guess` | `(*batch, V, Nt + 1, Nx)` |
 | `relative_boundary_density()` of the result | `(*batch, V, Nt + 1, 2)` |
 
 Both ends of the grid reflect, so a density that reaches an end during the
@@ -90,6 +90,9 @@ the grid. `FixedPointSolver(validate=True)` and `NewtonSolver(validate=True)`
 warn when it exceeds $10^{-3}$ at any time point. The
 [ergodic problem](#ergodic-problem) reports its stationary density in the
 same way.
+
+A solver starts from the `density_guess` of the problem when it has one,
+as [Starting from a guess](solvers.md#starting-from-a-guess) describes.
 
 ::: meanflux.core.finite_horizon
     options:
@@ -111,6 +114,7 @@ their batch rules.
 | --- | --- |
 | Coefficient per node (demand, fill factor, volatility, costs) | `(*batch, V)` or a scalar |
 | Value, stationary density and order rate of the result | `(*batch, V, Nx)` |
+| Optional `density_guess` | `(*batch, V, Nx)` or `(Nx,)` |
 | Ergodic constant of the result | `(*batch, V)` |
 | `relative_boundary_density()` of the result | `(*batch, V, 2)` |
 

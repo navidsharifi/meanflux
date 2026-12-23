@@ -75,16 +75,16 @@ class ErgodicProblem(_NodeProblem):
 
     The data of the system in the module description. The Hamiltonian, the
     coupling cost and the network are submodules and the grid is a plain
-    attribute. The demand, the volatility, the fill factor and the
-    population weight are registered as given, as a parameter when they are
-    an `nn.Parameter` and as a buffer otherwise. A coefficient given as a
-    Python number becomes a tensor of the dtype and on the device of the
-    coefficients of the Hamiltonian. The number of nodes `V` is that of the
-    network, or without one the size of the node dimension of the
-    coefficients, and one when all of them are scalars. All tensors of the
-    problem, those of the Hamiltonian and the coupling cost included, must
-    share one floating-point dtype and one device, which are those of a
-    solve.
+    attribute. The demand, the volatility, the fill factor, the population
+    weight and the guess of the density are registered as given, as a
+    parameter when they are an `nn.Parameter` and as a buffer otherwise. A
+    coefficient given as a Python number becomes a tensor of the dtype and
+    on the device of the coefficients of the Hamiltonian. The number of
+    nodes `V` is that of the network, or without one the size of the node
+    dimension of the coefficients, and one when all of them are scalars.
+    All tensors of the problem, those of the Hamiltonian and the coupling
+    cost included, must share one floating-point dtype and one device,
+    which are those of a solve.
 
     The always-on checks read metadata only. With `validate=True` the
     values are checked as well, which synchronises the device with the
@@ -112,9 +112,16 @@ class ErgodicProblem(_NodeProblem):
         rationing: Whether, in a network, the stockouts of a supplier lower
             the fill factor of its customers. Ignored without a network.
             Defaults to `True`.
+        density_guess: Guess of the stationary density, shape
+            `(*batch, V, Nx)` or `(Nx,)`, which a solver starts from. The
+            `density` of an `ErgodicResult` of a nearby problem is a warm
+            start. Defaults to `None`, and a solver then starts from the
+            uniform density.
         validate: Check that the demand is finite and nonnegative, the
-            volatility and the population weight finite and positive, and
-            that the fill factor lies in $[0, 1]$.
+            volatility and the population weight finite and positive, that
+            the fill factor lies in $[0, 1]$, and that the guess of the
+            density is finite, nonnegative and of mass one within the
+            square root of the machine epsilon of its dtype.
 
     Raises:
         TypeError: If an argument has the wrong type, or the tensors are
@@ -154,6 +161,7 @@ class ErgodicProblem(_NodeProblem):
         network: SupplyNetwork | None = None,
         population_weight: torch.Tensor | float = 1.0,
         rationing: bool = True,
+        density_guess: torch.Tensor | None = None,
         validate: bool = False,
     ) -> None:
         """Register the data of the problem and check it."""
@@ -175,6 +183,7 @@ class ErgodicProblem(_NodeProblem):
             dtype=coefficient_dtypes(hamiltonian)[1],
             device=coefficient_device(hamiltonian),
         )
+        self._register_density_guess(density_guess)
         self._check(validate)
 
     def _independent_nodes(self) -> "ErgodicProblem":
@@ -184,7 +193,8 @@ class ErgodicProblem(_NodeProblem):
         is broadcast to the `V` nodes, a view, so that the problem keeps `V`
         nodes. A solver of the network solves each of its levels with it
         under `torch.func.functional_call`, with the tensors of
-        `_node_tensors` and the demand and fill factor of the level.
+        `_node_tensors` and the demand and fill factor of the level. The
+        guess of the density stays, so the level solves start from it.
         """
         demand = self.demand
         if demand.dim() == 0:
@@ -197,6 +207,7 @@ class ErgodicProblem(_NodeProblem):
             coupling_cost=self.coupling_cost,
             fill_factor=self.fill_factor,
             population_weight=self.population_weight,
+            density_guess=self.density_guess,
         )
 
     def _check_values(self, tensors: Mapping[str, torch.Tensor]) -> None:

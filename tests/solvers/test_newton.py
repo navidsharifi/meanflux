@@ -45,6 +45,7 @@ from tests.instances import (
     UPPER_END,
     Instance,
     batched_problem,
+    with_density_guess,
 )
 from tests.oracles import linear_quadratic_equilibrium
 from tests.strategies import EXAMPLES, instances, replay
@@ -1055,6 +1056,242 @@ def test_gradient_of_a_converged_solve_matches_finite_differences() -> None:
     torch.testing.assert_close(gradient[0, 0], difference, rtol=1e-6, atol=0.0)
 
 
+# Starts from a guess of the density.
+
+
+def nearby_density(**changes: Any) -> torch.Tensor:
+    """Return the equilibrium density of the game with another demand."""
+    return NewtonSolver(tol=1e-10).solve(game_problem(demand=0.6, **changes)).density
+
+
+def test_a_solve_from_its_own_density_takes_no_iteration() -> None:
+    problem = game_problem()
+    cold = NewtonSolver(tol=1e-10).solve(problem)
+
+    warm = NewtonSolver(tol=1e-10).solve(with_density_guess(problem, cold.density))
+
+    assert int(cold.status.num_iterations) > 1
+    assert int(warm.status.num_iterations) == 0
+    assert bool(warm.status.converged)
+    # The start is one HJB sweep at the guess and one FP sweep, the pair
+    # that the solver returned, up to the residual it stopped at.
+    for name in FIELDS:
+        torch.testing.assert_close(
+            getattr(warm, name), getattr(cold, name), rtol=0.0, atol=1e-10
+        )
+    assert_solves_the_discrete_system(
+        problem, warm.value[0], warm.density[0], atol=1e-10
+    )
+
+
+def test_a_guess_next_to_the_equilibrium_saves_iterations_and_keeps_the_solution() -> (
+    None
+):
+    # A strong herding coupling, so that the cold start is far away.
+    problem = game_problem(mean_weight=1.0, coupling_deviation_cost=4.0)
+    cold = NewtonSolver(tol=1e-10).solve(problem)
+    guess = nearby_density(mean_weight=1.0, coupling_deviation_cost=4.0)
+
+    warm = NewtonSolver(tol=1e-10).solve(with_density_guess(problem, guess))
+
+    assert bool(cold.status.converged)
+    assert bool(warm.status.converged)
+    assert int(warm.status.num_iterations) < int(cold.status.num_iterations)
+    for name in FIELDS:
+        torch.testing.assert_close(
+            getattr(warm, name), getattr(cold, name), rtol=0.0, atol=1e-9
+        )
+
+
+def test_a_game_without_coupling_does_not_read_the_guess() -> None:
+    problem = uncoupled_problem()
+    cold = NewtonSolver(tol=1e-10).solve(problem)
+    guess = torch.full_like(cold.density, math.nan)
+
+    warm = NewtonSolver(tol=1e-10).solve(with_density_guess(problem, guess))
+
+    # The HJB equation reads the density through the coupling cost only.
+    for name in FIELDS:
+        assert torch.equal(getattr(warm, name), getattr(cold, name)), name
+    assert int(warm.status.num_iterations) == 0
+
+
+def test_the_first_time_point_of_a_guess_is_not_read() -> None:
+    problem = game_problem()
+    guess = nearby_density()
+    unread = guess.clone()
+    unread[..., 0, :] = math.nan
+    solver = NewtonSolver(max_iter=2, tol=1e-300)
+
+    expected = solver.solve(with_density_guess(problem, guess))
+    result = solver.solve(with_density_guess(problem, unread))
+
+    for name in FIELDS:
+        assert torch.equal(getattr(result, name), getattr(expected, name)), name
+
+
+def guessed_batch() -> tuple[FiniteHorizonProblem, torch.Tensor]:
+    """Return the game for three mean weights and a guess for each of them."""
+    weights = torch.tensor([[-1.0], [0.0], [1.0]], dtype=torch.float64)
+    # The guess of each scenario is the equilibrium of another one.
+    guess = nearby_density(mean_weight=weights).flip(0)
+    return game_problem(mean_weight=weights), guess
+
+
+def test_batched_guesses_equal_looped_solves() -> None:
+    problem, guess = guessed_batch()
+    solver = NewtonSolver(tol=1e-10)
+
+    batched = solver.solve(with_density_guess(problem, guess))
+
+    for scenario, weight in enumerate((-1.0, 0.0, 1.0)):
+        single = solver.solve(
+            with_density_guess(game_problem(mean_weight=weight), guess[scenario])
+        )
+        for name in FIELDS:
+            expected = getattr(single, name)
+            torch.testing.assert_close(
+                getattr(batched, name)[scenario],
+                expected,
+                rtol=0.0,
+                atol=rounding_tolerance(torch.float64)
+                * (1.0 + float(expected.abs().max())),
+            )
+        assert batched.status.num_iterations[scenario] == single.status.num_iterations
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2])
+def test_a_chunked_solve_takes_the_guess_of_each_chunk(chunk_size: int) -> None:
+    problem, guess = guessed_batch()
+    guessed = with_density_guess(problem, guess)
+
+    whole = NewtonSolver(tol=1e-10).solve(guessed)
+    chunked = NewtonSolver(tol=1e-10, chunk_size=chunk_size).solve(guessed)
+
+    for name in FIELDS:
+        expected = getattr(whole, name)
+        torch.testing.assert_close(
+            getattr(chunked, name),
+            expected,
+            rtol=0.0,
+            atol=rounding_tolerance(torch.float64)
+            * (1.0 + float(expected.abs().max())),
+        )
+    assert torch.equal(chunked.status.num_iterations, whole.status.num_iterations)
+
+
+def test_vmap_over_the_guess_equals_the_batched_solve() -> None:
+    problem, guess = guessed_batch()
+    weights = torch.tensor([[-1.0], [0.0], [1.0]], dtype=torch.float64)
+
+    def solve(weight: torch.Tensor, density: torch.Tensor) -> torch.Tensor:
+        guessed = with_density_guess(game_problem(mean_weight=weight), density)
+        result: torch.Tensor = NewtonSolver(**UNROLLED).solve(guessed).density
+        return result
+
+    mapped = torch.func.vmap(solve)(weights, guess)
+    expected = (
+        NewtonSolver(**UNROLLED).solve(with_density_guess(problem, guess)).density
+    )
+
+    torch.testing.assert_close(
+        mapped, expected, rtol=0.0, atol=rounding_tolerance(torch.float64)
+    )
+
+
+def test_a_solve_from_a_guess_preserves_device_and_dtype(
+    device: torch.device, dtype: torch.dtype
+) -> None:
+    problem = game_problem(dtype=dtype, device=device.type)
+    tol = 1e-10 if dtype == torch.float64 else 1e-3
+    cold = NewtonSolver(tol=tol).solve(problem)
+
+    warm = NewtonSolver(tol=tol).solve(with_density_guess(problem, cold.density))
+
+    assert bool(warm.status.converged)
+    assert int(warm.status.num_iterations) == 0
+    for tensor in (warm.value, warm.density, warm.order_rate):
+        assert tensor.device.type == device.type
+        assert tensor.dtype == dtype
+
+
+def test_gradients_with_respect_to_the_guess_are_correct() -> None:
+    grid = Grid(lower=-2.5, upper=2.5, size=6)
+    points = grid.points(dtype=torch.float64)
+    density = torch.exp(-0.5 * (points - 0.4) ** 2)
+    density = density / midpoint(density, spacing=grid.spacing)
+    # Three densities that differ from each other and from the initial one.
+    trajectory = torch.stack(
+        [torch.roll(density, shift) for shift in (0, 1, -1)]
+    ).unsqueeze(0)
+    inputs = (
+        trajectory.clone().requires_grad_(),
+        torch.tensor([[0.5]], dtype=torch.float64, requires_grad=True),
+    )
+
+    def solve(guess: torch.Tensor, demand: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        problem = FiniteHorizonProblem(
+            hamiltonian=LinearQuadraticHamiltonian(1.0, 1.0, 2.0, dtype=torch.float64),
+            grid=grid,
+            time_grid=TimeGrid(horizon=0.5, steps=2),
+            demand=demand,
+            volatility=0.6,
+            initial_density=density,
+            coupling_cost=MeanTargetCouplingCost(2.0, 0.5, dtype=torch.float64),
+            density_guess=guess,
+        )
+        # One inexact Newton step, so that the result still depends on the
+        # start.
+        result = NewtonSolver(
+            max_iter=1, tol=1e-300, gmres_iterations=1, newton_iterations=1
+        ).solve(problem)
+        return result.value, result.density, result.order_rate
+
+    assert gradcheck(solve, inputs)
+    assert gradgradcheck(solve, inputs)
+    value, _, _ = solve(*inputs)
+    (gradient,) = torch.autograd.grad(value.sum(), inputs[0])
+    assert bool((gradient[..., 0, :] == 0).all())
+    assert float(gradient[..., 1:, :].abs().amax()) > 1e-6
+
+
+def test_a_guess_adds_no_host_sync(host_sync_counter: HostSyncCounter) -> None:
+    problem = game_problem()
+    guess = nearby_density()
+
+    with host_sync_counter() as cold:
+        NewtonSolver(max_iter=2, tol=1e-300).solve(problem)
+    with host_sync_counter() as warm:
+        NewtonSolver(max_iter=2, tol=1e-300).solve(with_density_guess(problem, guess))
+    with host_sync_counter() as never:
+        NewtonSolver(max_iter=2, check_interval=5).solve(
+            with_density_guess(problem, guess)
+        )
+
+    assert warm == cold == ["__bool__"] * 2
+    assert never == []
+
+
+def test_a_guess_does_not_raise_the_peak_memory_of_a_solve() -> None:
+    problem = game_problem(
+        grid=Grid(lower=-6.0, upper=8.0, size=201),
+        time_grid=TimeGrid(horizon=1.0, steps=20),
+        mean_weight=torch.linspace(-1.0, 1.0, 8, dtype=torch.float64)[:, None],
+    )
+    solver = NewtonSolver(max_iter=1, tol=1e-300, check_interval=2)
+    guess = solver.solve(problem).density
+
+    with MemoryRecorder() as cold:
+        solver.solve(problem)
+    with MemoryRecorder() as warm:
+        solver.solve(with_density_guess(problem, guess))
+
+    # The start copies the guess after the initial density and frees the
+    # copy before the first iteration, where the peak is.
+    assert warm.max_memory_allocated == cold.max_memory_allocated
+    assert warm.memory_allocated == 0
+
+
 # Budgets.
 
 
@@ -1302,6 +1539,23 @@ def test_a_graph_solve_equals_the_eager_solve_bit_for_bit(
         expected = NewtonSolver(**options).solve(problem)
         found = NewtonSolver(**options, cuda_graph=True).solve(problem)
 
+    assert_equal_results(found, expected)
+
+
+@pytest.mark.gpu
+def test_a_graph_solve_from_a_guess_equals_the_eager_solve_bit_for_bit() -> None:
+    problem = scenarios_problem("cuda")
+    # The guess of each scenario is the equilibrium of another one, so the
+    # solves need several blocks, and the second one is captured.
+    guess = NewtonSolver(tol=1e-10).solve(problem).density.flip(0)
+    guessed = with_density_guess(problem, guess)
+    options: dict[str, Any] = {"tol": 1e-10, "check_interval": 1}
+
+    with as_if_captured():
+        expected = NewtonSolver(**options).solve(guessed)
+        found = NewtonSolver(**options, cuda_graph=True).solve(guessed)
+
+    assert int(expected.status.num_iterations.max()) > 2
     assert_equal_results(found, expected)
 
 

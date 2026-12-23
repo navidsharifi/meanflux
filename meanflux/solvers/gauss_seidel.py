@@ -44,11 +44,12 @@ The nodes of one level of the tree are not coupled to each other, so a
 level is a problem of independent nodes, which the node solver solves in
 one call. A sweep runs from the deepest level to the root. Each level is
 solved with the orders of its customers, solved earlier in the same sweep,
-and the stockouts of its suppliers from the previous sweep, and the first
-sweep uses the given fill factor. Without rationing the system is
-triangular and the first sweep solves it exactly (proposal, section 5).
-With rationing the sweeps repeat, a nonlinear block Gauss-Seidel iteration
-whose blocks are the levels.
+and the stockouts of its suppliers from the previous sweep. The first
+sweep takes the stockouts of the `density_guess` of the problem, and
+without a guess it uses the given fill factor, as if no supplier ran out
+of stock. Without rationing the system is triangular and the first sweep
+solves it exactly (proposal, section 5). With rationing the sweeps repeat,
+a nonlinear block Gauss-Seidel iteration whose blocks are the levels.
 
 After a sweep the demand of every node matches the orders of its
 customers, since each customer is solved before its supplier, so the fill
@@ -59,10 +60,11 @@ the levels. Convergence is tracked per scenario with
 `meanflux.core.ConvergenceStatus`, and a converged scenario is frozen.
 
 A sweep costs one solve of every node, in as many calls of the node solver
-as the network has levels, each started as the node solver starts. The
-solver holds the outputs of the current and of the previous sweep on top
-of the peak of one level solve, and two more fields for a moment while the
-outputs of the levels are put in the order of the nodes. Over a finite
+as the network has levels, each started as the node solver starts, from
+the guess of the problem when it has one. The solver holds the outputs of
+the current and of the previous sweep on top of the peak of one level
+solve, and two more fields for a moment while the outputs of the levels
+are put in the order of the nodes. Over a finite
 horizon a field is a trajectory of shape `(*batch, V, Nt + 1, Nx)` and a
 sweep has three, so the solver holds six of them and eight for a moment.
 
@@ -233,9 +235,14 @@ class GaussSeidelSolver(Solver[_ProblemT, _ResultT]):
             )
         work = working_dtype(problem.volatility)
         batch_shape: torch.Size = problem.batch_shape
-        stockouts = problem.volatility.new_zeros(
-            (*batch_shape, _num_time_points(problem), network.num_nodes), dtype=work
-        )
+        shape = (*batch_shape, _num_time_points(problem), network.num_nodes)
+        guess = problem.density_guess
+        if guess is None:
+            stockouts = problem.volatility.new_zeros(shape, dtype=work)
+        else:
+            if isinstance(problem, ErgodicProblem):
+                guess = guess.unsqueeze(-2)
+            stockouts = _stockouts(guess.to(work), grid=problem.grid).expand(shape)
         status = ConvergenceStatus.start(
             problem.volatility.new_full(batch_shape, math.inf, dtype=work),
             tol=self.tol,
@@ -432,9 +439,9 @@ def _aggregates(
 
     Returns:
         The orders $h \sum_i q^n_i m^{n+1}_i$ of one firm and the stockout
-        probability $\pi(m^{n+1})$, both of shape `(*batch, T, n)` in the
-        working dtype, with `T` the number of time points, one for a
-        stationary solution.
+        probability $\pi(m^{n+1})$ of `_stockouts`, both of shape
+        `(*batch, T, n)` in the working dtype, with `T` the number of time
+        points, one for a stationary solution.
     """
     work = working_dtype(result.density)
     rate, density = result.order_rate.to(work), result.density.to(work)
@@ -449,6 +456,25 @@ def _aggregates(
         ],
         dim=-1,
     )
+    return (orders * grid.spacing).transpose(-1, -2), _stockouts(density, grid=grid)
+
+
+def _stockouts(density: torch.Tensor, *, grid: Grid) -> torch.Tensor:
+    r"""Return the stockout probability that the fill factor of every time point reads.
+
+    Point $n$ is $\pi(m^{n+1})$ and the last point $\pi(m^{N_t})$, as in
+    `_aggregates`.
+
+    Args:
+        density: Density of nodes, shape `(*batch, n, T, Nx)` or `(T, Nx)`.
+        grid: Grid of the inventory.
+
+    Returns:
+        The stockout probabilities, shape `(*batch, T, n)`, or `(T, 1)` for
+        a density without a node dimension.
+    """
     stockouts = lower_partial_moment(density, 0.0, grid=grid)
     stockouts = torch.cat([stockouts[..., 1:], stockouts[..., -1:]], dim=-1)
-    return (orders * grid.spacing).transpose(-1, -2), stockouts.transpose(-1, -2)
+    if stockouts.dim() == 1:
+        return stockouts.unsqueeze(-1)
+    return stockouts.transpose(-1, -2)

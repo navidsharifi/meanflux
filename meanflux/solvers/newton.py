@@ -80,11 +80,12 @@ reduction that GMRES reaches, and quadratically when GMRES solves the
 Newton system (Dembo, Eisenstat and Steihaug, 1982).
 
 The iteration starts from the first iterate of `FixedPointSolver`, the HJB
-solution for the initial density held at every time. A game without a
-coupling cost is solved by this start. The solver stops on the largest
-absolute value of the HJB equations, in units per time, and tracks
-convergence with `meanflux.core.ConvergenceStatus`. The nodes of a problem
-are independent games, like its scenarios. Each node of each scenario has
+solution for the `density_guess` of the problem, and without one for the
+initial density held at every time. A game without a coupling cost is
+solved by this start. The solver stops on the largest absolute value of the
+HJB equations, in units per time, and tracks convergence with
+`meanflux.core.ConvergenceStatus`. The nodes of a problem are
+independent games, like its scenarios. Each node of each scenario has
 its own Krylov space, step length and convergence flag, so `V` nodes solved
 together return what each returns alone, and the status of a scenario
 reports the largest residual and iteration count of its nodes. A problem
@@ -364,7 +365,7 @@ class NewtonSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
         every later full block is a replay of that graph.
         """
         scheme = _Scheme.of(problem, newton_iterations=self.newton_iterations)
-        held = scheme.initial.unsqueeze(-2).expand(scheme.trajectory_shape)
+        held = scheme.start_density()
         value = scheme.hjb_sweep(scheme.cost(held))
         density = scheme.fokker_planck_sweep(value)
         state = (value, density, _equations(scheme, value, density))

@@ -37,6 +37,7 @@ from meanflux import (
 from meanflux.coupling import fill_factor, order_flow
 from meanflux.numerics import lower_partial_moment, midpoint
 from tests.fixture_types import HostSyncCounter, OperationCounter
+from tests.instances import with_density_guess
 from tests.oracles import (
     FirmSimulation,
     gaussian_density,
@@ -526,6 +527,233 @@ def test_gradient_of_a_parameter_is_bitwise_repeatable() -> None:
     assert torch.equal(gradient(), first)
 
 
+# Starts from a guess of the density.
+
+
+def low_inventory_guess(count: int, mean: float = 0.5) -> torch.Tensor:
+    """Return normal densities around `mean`, shape `(count, Nt + 1, Nx)`.
+
+    Their stockout probabilities are far above those of the equilibria of
+    the tests, which start around 3 units.
+    """
+    points = GRID.points(dtype=torch.float64)
+    density = gaussian_density(points, GRID.spacing, mean=mean, deviation=1.0)
+    return density.expand(count, TIME_GRID.size, -1).clone()
+
+
+def test_a_solve_from_its_own_density_converges_at_the_first_sweep() -> None:
+    cold = solution("tree")
+    problem = network_problem(NETWORKS["tree"], density_guess=cold.density)
+
+    warm = SOLVER.solve(problem)
+
+    assert int(cold.status.num_iterations) > 2
+    assert int(warm.status.num_iterations) == 1
+    assert bool(warm.status.converged)
+    for name in ("value", "density", "order_rate"):
+        torch.testing.assert_close(
+            getattr(warm, name), getattr(cold, name), rtol=0.0, atol=1e-7, msg=name
+        )
+
+
+def test_the_first_sweep_reads_the_stockouts_of_the_guess() -> None:
+    supplier = NETWORKS["tree"]
+    guess = low_inventory_guess(len(supplier))
+    problem = network_problem(supplier, density_guess=guess)
+
+    first = GaussSeidelSolver(NODE_SOLVER, max_iter=1).solve(problem)
+
+    # The nodes solved alone, with the fill factor that `fill_factor` gives
+    # for the guess and the demand of the orders of the sweep, return it.
+    demand, _ = couplings(problem, first.density, first.order_rate)
+    _, fill = couplings(problem, guess, first.order_rate)
+    alone = NODE_SOLVER.solve(independent_problem(problem, demand, fill))
+    free = solution("tree", rationing=False)
+    root = supplier.index(None)
+    others = [node for node in range(len(supplier)) if node != root]
+    assert bool((fill[others] < 0.9).all())
+    assert float((first.density - free.density).abs().amax()) > 1e-3
+    for name in ("value", "density", "order_rate"):
+        torch.testing.assert_close(
+            getattr(first, name), getattr(alone, name), rtol=0.0, atol=1e-7, msg=name
+        )
+
+
+def test_the_first_time_point_of_the_guess_is_not_read_by_the_sweeps() -> None:
+    supplier = NETWORKS["serial"]
+    guess = low_inventory_guess(len(supplier))
+    other = guess.clone()
+    other[..., 0, :] = math.nan
+    solver = GaussSeidelSolver(UNROLLED_NODES, **UNROLLED)
+
+    first = solver.solve(network_problem(supplier, density_guess=guess))
+    second = solver.solve(network_problem(supplier, density_guess=other))
+
+    for name in ("value", "density", "order_rate"):
+        assert torch.equal(getattr(first, name), getattr(second, name)), name
+
+
+def test_a_guess_far_from_the_equilibrium_leads_to_the_same_equilibrium() -> None:
+    supplier = NETWORKS["tree"]
+    cold = solution("tree")
+    guess = low_inventory_guess(len(supplier))
+
+    warm = SOLVER.solve(network_problem(supplier, density_guess=guess))
+
+    assert bool(warm.status.converged)
+    for name in ("value", "density", "order_rate"):
+        torch.testing.assert_close(
+            getattr(warm, name), getattr(cold, name), rtol=0.0, atol=1e-7, msg=name
+        )
+
+
+def test_a_guess_from_a_nearby_network_saves_sweeps() -> None:
+    supplier = NETWORKS["tree"]
+    cold = solution("tree")
+    nearby = SOLVER.solve(network_problem(supplier, fill_factor=0.98))
+
+    warm = SOLVER.solve(network_problem(supplier, density_guess=nearby.density))
+
+    assert bool(warm.status.converged)
+    assert int(warm.status.num_iterations) < int(cold.status.num_iterations)
+    for name in ("value", "density", "order_rate"):
+        torch.testing.assert_close(
+            getattr(warm, name), getattr(cold, name), rtol=0.0, atol=1e-7, msg=name
+        )
+
+
+def test_without_rationing_the_stockouts_of_the_guess_are_not_read() -> None:
+    supplier = NETWORKS["tree"]
+    guess = low_inventory_guess(len(supplier))
+    problem = network_problem(supplier, rationing=False, density_guess=guess)
+
+    warm = SOLVER.solve(problem)
+    free = solution("tree", rationing=False)
+
+    assert int(warm.status.num_iterations) == 1
+    assert bool(warm.status.converged)
+    for name in ("value", "density", "order_rate"):
+        torch.testing.assert_close(
+            getattr(warm, name), getattr(free, name), rtol=0.0, atol=1e-8, msg=name
+        )
+
+
+def test_batched_guesses_equal_looped_solves() -> None:
+    supplier = NETWORKS["tree"]
+    means = (0.0, 1.0, 2.0)
+    guess = torch.stack([low_inventory_guess(len(supplier), mean) for mean in means])
+    solver = GaussSeidelSolver(NODE_SOLVER, max_iter=3, tol=1e-9)
+
+    batched = solver.solve(network_problem(supplier, density_guess=guess))
+
+    for index in range(len(means)):
+        alone = solver.solve(network_problem(supplier, density_guess=guess[index]))
+        for name in ("value", "density", "order_rate"):
+            torch.testing.assert_close(
+                getattr(batched, name)[index],
+                getattr(alone, name),
+                rtol=rounding_tolerance(torch.float64),
+                atol=rounding_tolerance(torch.float64),
+                msg=f"{name} of scenario {index}",
+            )
+    assert batched.density.shape[0] == len(means)
+    assert float((batched.density[0] - batched.density[2]).abs().amax()) > 1e-6
+
+
+def test_vmap_over_the_guess_equals_the_batched_solve() -> None:
+    supplier = NETWORKS["serial"]
+    guess = torch.stack(
+        [low_inventory_guess(len(supplier), mean) for mean in (0.0, 2.0)]
+    )
+    solver = GaussSeidelSolver(UNROLLED_NODES, **UNROLLED)
+
+    def density(trajectory: torch.Tensor) -> torch.Tensor:
+        return solver.solve(network_problem(supplier, density_guess=trajectory)).density
+
+    mapped = torch.func.vmap(density)(guess)
+    batched = solver.solve(network_problem(supplier, density_guess=guess)).density
+
+    torch.testing.assert_close(
+        mapped,
+        batched,
+        rtol=rounding_tolerance(torch.float64),
+        atol=rounding_tolerance(torch.float64),
+    )
+    assert float((batched[0] - batched[1]).abs().amax()) > 1e-6
+
+
+def test_a_solve_from_a_guess_preserves_device_and_dtype(
+    device: torch.device, dtype: torch.dtype
+) -> None:
+    supplier = NETWORKS["tree"]
+    tol = 1e-3 if dtype == torch.float32 else 1e-9
+    solver = GaussSeidelSolver(FixedPointSolver(tol=tol, max_iter=50), tol=tol)
+    guess = solution("tree").density.to(device=device, dtype=dtype)
+
+    result = solver.solve(
+        network_problem(supplier, dtype=dtype, device=device, density_guess=guess)
+    )
+    reference = solution("tree")
+
+    assert bool(result.status.converged)
+    for name in ("value", "density", "order_rate"):
+        field = getattr(result, name)
+        assert field.dtype == dtype, name
+        assert field.device.type == device.type, name
+        error = (field.cpu().double() - getattr(reference, name)).abs().amax()
+        assert float(error) < 100 * tol, name
+
+
+def test_gradients_with_respect_to_the_guess_are_correct() -> None:
+    # A root that supplies one customer, over one time step. The guess
+    # reaches the result through the stockouts of the first sweep and
+    # through the first iterate of every node solve.
+    grid = Grid(lower=-2.3, upper=2.7, size=6)
+    points = grid.points(dtype=torch.float64)
+    density = torch.exp(-0.5 * (points - 0.4) ** 2)
+    density = density / midpoint(density, spacing=grid.spacing)
+    initial = torch.stack([density, density.flip(-1)])
+    inputs = (
+        initial.flip(0).unsqueeze(-2).expand(2, 2, 6).clone().requires_grad_(),
+        torch.tensor([[0.9], [0.8]], dtype=torch.float64, requires_grad=True),
+    )
+
+    def solve(guess: torch.Tensor, fill: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        problem = FiniteHorizonProblem(
+            hamiltonian=LinearQuadraticHamiltonian(
+                torch.tensor([1.0, 1.5], dtype=torch.float64),
+                torch.tensor([0.5, 0.8], dtype=torch.float64),
+                torch.tensor([2.0, 1.0], dtype=torch.float64),
+            ),
+            grid=grid,
+            time_grid=TimeGrid(horizon=0.25, steps=1),
+            demand=torch.tensor([[0.3], [0.6]], dtype=torch.float64),
+            volatility=torch.tensor([0.6, 0.5], dtype=torch.float64),
+            initial_density=initial,
+            coupling_cost=MeanTargetCouplingCost(1.5, 0.5, dtype=torch.float64),
+            fill_factor=fill,
+            network=SupplyNetwork([None, 0]),
+            density_guess=guess,
+        )
+        solver = GaussSeidelSolver(
+            FixedPointSolver(max_iter=1, tol=1e-300, newton_iterations=1),
+            max_iter=1,
+            tol=1e-300,
+        )
+        result = solver.solve(problem)
+        return result.value, result.density, result.order_rate
+
+    assert gradcheck(solve, inputs)
+    assert gradgradcheck(solve, inputs)
+    value, *_ = solve(*inputs)
+    (gradient,) = torch.autograd.grad(value.sum(), inputs[0])
+    # The stockouts of the root ration its customer, node 1, and the guess
+    # of a node at the first time point is replaced by its initial density.
+    assert bool((gradient[..., 0, :] == 0).all())
+    assert float(gradient[0, 1:].abs().amax()) > 1e-6
+    assert float(gradient[1, 1:].abs().amax()) > 1e-6
+
+
 # Budgets.
 
 
@@ -550,6 +778,47 @@ def test_host_syncs_are_one_per_sweep_on_top_of_the_node_solves(
     assert node_syncs == ["__bool__"] * 2
     assert every == ["__bool__"] * (sweeps * (levels + 1))
     assert never == []
+
+
+def test_a_guess_adds_no_host_sync(host_sync_counter: HostSyncCounter) -> None:
+    supplier = NETWORKS["tree"]
+    guess = low_inventory_guess(len(supplier))
+    syncs = []
+    for density_guess in (None, guess):
+        problem = network_problem(supplier, density_guess=density_guess)
+        with host_sync_counter() as every:
+            GaussSeidelSolver(NODE_SOLVER, max_iter=2, tol=1e-300).solve(problem)
+        with host_sync_counter() as never:
+            GaussSeidelSolver(UNROLLED_NODES, **UNROLLED).solve(problem)
+        assert never == []
+        syncs.append(every)
+
+    assert syncs[1] == syncs[0]
+
+
+def test_a_guess_adds_one_operation_per_level_to_a_sweep(
+    operation_counter: OperationCounter,
+) -> None:
+    supplier = NETWORKS["serial"]
+    guess = low_inventory_guess(len(supplier))
+    problem = network_problem(supplier, coupled=False, density_guess=guess)
+    node = network_problem([None], coupled=False)
+    counts = []
+    for max_iter in (1, 2):
+        with operation_counter() as operations:
+            GaussSeidelSolver(
+                UNROLLED_NODES, max_iter=max_iter, tol=1e-300, check_interval=5
+            ).solve(problem)
+        counts.append(len(operations))
+    alone = with_density_guess(
+        independent_problem(node, node.demand, node.fill_factor), guess[:1]
+    )
+    with operation_counter() as node_operations:
+        UNROLLED_NODES.solve(alone)
+
+    # The selection of the guess of the nodes of each level, three levels.
+    sweep = counts[1] - counts[0] - 3 * len(node_operations)
+    assert sweep == OPERATIONS_PER_SWEEP + 3
 
 
 def test_operation_count_per_sweep_is_fixed(
@@ -1154,6 +1423,202 @@ def test_operation_count_per_ergodic_sweep_is_fixed(
     # fill factor of each level, the writes of its results, the residual and
     # the freezing. Shapes fix the count.
     assert counts[1] - counts[0] - 3 * node_operations == OPERATIONS_PER_ERGODIC_SWEEP
+
+
+# The ergodic network from a guess of the density.
+
+
+def low_stationary_guess(count: int, mean: float = 0.5) -> torch.Tensor:
+    """Return normal densities around `mean` on `ERGODIC_GRID`, shape `(count, Nx)`."""
+    points = ERGODIC_GRID.points(dtype=torch.float64)
+    density = gaussian_density(points, ERGODIC_GRID.spacing, mean=mean, deviation=1.0)
+    return density.expand(count, -1).clone()
+
+
+def test_an_ergodic_solve_from_its_own_density_converges_at_the_first_sweep() -> None:
+    cold = ergodic_solution("tree")
+    problem = ergodic_problem(NETWORKS["tree"], density_guess=cold.density)
+
+    warm = ERGODIC_SOLVER.solve(problem)
+
+    assert int(cold.status.num_iterations) > 2
+    assert int(warm.status.num_iterations) == 1
+    assert bool(warm.status.converged)
+    for name in ERGODIC_FIELDS:
+        torch.testing.assert_close(
+            getattr(warm, name), getattr(cold, name), rtol=0.0, atol=1e-7, msg=name
+        )
+
+
+def test_the_first_ergodic_sweep_reads_the_stockouts_of_the_guess() -> None:
+    supplier = NETWORKS["tree"]
+    guess = low_stationary_guess(len(supplier))
+    problem = ergodic_problem(supplier, density_guess=guess)
+    network = problem.network
+    assert network is not None
+
+    first = GaussSeidelSolver(ERGODIC_NODE_SOLVER, max_iter=1).solve(problem)
+
+    demand, _ = ergodic_couplings(problem, first)
+    fill = problem.fill_factor * fill_factor(guess, network=network, grid=problem.grid)
+    alone = ERGODIC_NODE_SOLVER.solve(
+        independent_ergodic_problem(problem, demand, fill)
+    )
+    free = ergodic_solution("tree", rationing=False)
+    root = supplier.index(None)
+    others = [node for node in range(len(supplier)) if node != root]
+    assert bool((fill[others] < 0.9).all())
+    assert float((first.density - free.density).abs().amax()) > 1e-3
+    for name in ERGODIC_FIELDS:
+        torch.testing.assert_close(
+            getattr(first, name), getattr(alone, name), rtol=0.0, atol=1e-7, msg=name
+        )
+
+
+def test_an_ergodic_guess_far_from_the_equilibrium_leads_to_the_same_equilibrium() -> (
+    None
+):
+    supplier = NETWORKS["tree"]
+    cold = ergodic_solution("tree")
+    guess = low_stationary_guess(len(supplier))
+
+    warm = ERGODIC_SOLVER.solve(ergodic_problem(supplier, density_guess=guess))
+
+    assert bool(warm.status.converged)
+    for name in ERGODIC_FIELDS:
+        torch.testing.assert_close(
+            getattr(warm, name), getattr(cold, name), rtol=0.0, atol=1e-7, msg=name
+        )
+
+
+def test_an_ergodic_guess_shared_by_every_node_broadcasts() -> None:
+    supplier = NETWORKS["tree"]
+    guess = low_stationary_guess(len(supplier))
+    solver = GaussSeidelSolver(UNROLLED_ERGODIC_NODES, **UNROLLED)
+
+    shared = solver.solve(ergodic_problem(supplier, density_guess=guess[0]))
+    repeated = solver.solve(ergodic_problem(supplier, density_guess=guess))
+
+    for name in ERGODIC_FIELDS:
+        assert torch.equal(getattr(shared, name), getattr(repeated, name)), name
+
+
+def test_batched_ergodic_guesses_equal_looped_solves() -> None:
+    supplier = NETWORKS["tree"]
+    means = (0.0, 1.0, 2.0)
+    guess = torch.stack([low_stationary_guess(len(supplier), mean) for mean in means])
+    solver = GaussSeidelSolver(ERGODIC_NODE_SOLVER, max_iter=2, tol=1e-10)
+
+    batched = solver.solve(ergodic_problem(supplier, density_guess=guess))
+
+    for index in range(len(means)):
+        alone = solver.solve(ergodic_problem(supplier, density_guess=guess[index]))
+        for name in ERGODIC_FIELDS:
+            torch.testing.assert_close(
+                getattr(batched, name)[index],
+                getattr(alone, name),
+                rtol=0.0,
+                atol=1e-9,
+                msg=f"{name} of scenario {index}",
+            )
+    assert float((batched.density[0] - batched.density[2]).abs().amax()) > 1e-6
+
+
+def test_vmap_over_an_ergodic_guess_equals_the_batched_solve() -> None:
+    supplier = NETWORKS["serial"]
+    guess = torch.stack(
+        [low_stationary_guess(len(supplier), mean) for mean in (0.0, 2.0)]
+    )
+    solver = GaussSeidelSolver(UNROLLED_ERGODIC_NODES, **UNROLLED)
+
+    def density(stationary: torch.Tensor) -> torch.Tensor:
+        return solver.solve(ergodic_problem(supplier, density_guess=stationary)).density
+
+    mapped = torch.func.vmap(density)(guess)
+    batched = solver.solve(ergodic_problem(supplier, density_guess=guess)).density
+
+    torch.testing.assert_close(
+        mapped,
+        batched,
+        rtol=rounding_tolerance(torch.float64),
+        atol=rounding_tolerance(torch.float64),
+    )
+    assert float((batched[0] - batched[1]).abs().amax()) > 1e-6
+
+
+def test_an_ergodic_solve_from_a_guess_preserves_device_and_dtype(
+    device: torch.device, dtype: torch.dtype
+) -> None:
+    supplier = NETWORKS["tree"]
+    guess = low_stationary_guess(len(supplier)).to(device=device, dtype=dtype)
+    solver = GaussSeidelSolver(UNROLLED_ERGODIC_NODES, **UNROLLED)
+
+    result = solver.solve(
+        ergodic_problem(supplier, dtype=dtype, device=device, density_guess=guess)
+    )
+
+    for name in ERGODIC_FIELDS:
+        field = getattr(result, name)
+        assert field.dtype == dtype, name
+        assert field.device.type == device.type, name
+        assert bool(field.isfinite().all()), name
+
+
+@pytest.mark.slow
+def test_gradients_with_respect_to_an_ergodic_guess_are_correct() -> None:
+    grid = Grid(lower=-2.3, upper=2.7, size=5)
+    points = grid.points(dtype=torch.float64)
+    density = torch.exp(-0.5 * (points - 0.4) ** 2)
+    density = density / midpoint(density, spacing=grid.spacing)
+    inputs = (
+        torch.stack([density, density.flip(-1)]).requires_grad_(),
+        torch.tensor([0.9, 0.8], dtype=torch.float64, requires_grad=True),
+    )
+
+    def solve(guess: torch.Tensor, fill: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        problem = ErgodicProblem(
+            hamiltonian=LinearQuadraticHamiltonian(
+                torch.tensor([1.0, 1.5], dtype=torch.float64),
+                torch.tensor([0.5, 0.8], dtype=torch.float64),
+                torch.tensor([2.0, 1.0], dtype=torch.float64),
+            ),
+            grid=grid,
+            demand=torch.tensor([0.3, 0.6], dtype=torch.float64),
+            volatility=torch.tensor([0.6, 0.5], dtype=torch.float64),
+            coupling_cost=MeanTargetCouplingCost(1.5, 0.5, dtype=torch.float64),
+            fill_factor=fill,
+            network=SupplyNetwork([None, 0]),
+            density_guess=guess,
+        )
+        solver = GaussSeidelSolver(
+            ErgodicSolver(max_iter=1, tol=1e-300, check_interval=5),
+            max_iter=1,
+            tol=1e-300,
+        )
+        result = solver.solve(problem)
+        return tuple(getattr(result, name) for name in ERGODIC_FIELDS)
+
+    assert gradcheck(solve, inputs)
+    assert gradgradcheck(solve, inputs)
+    # The values are normalised to sum to zero, so the dependence on the
+    # guess of each node is read from the ergodic constants.
+    *_, constant = solve(*inputs)
+    (gradient,) = torch.autograd.grad(constant.sum(), inputs[0])
+    assert bool((gradient.abs().amax(dim=-1) > 1e-3).all()), gradient
+
+
+def test_an_ergodic_guess_adds_no_host_sync(
+    host_sync_counter: HostSyncCounter,
+) -> None:
+    supplier = NETWORKS["tree"]
+    guess = low_stationary_guess(len(supplier))
+
+    with host_sync_counter() as never:
+        GaussSeidelSolver(UNROLLED_ERGODIC_NODES, **UNROLLED).solve(
+            ergodic_problem(supplier, density_guess=guess)
+        )
+
+    assert never == []
 
 
 # Options.
