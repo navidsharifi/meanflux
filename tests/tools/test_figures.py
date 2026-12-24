@@ -14,7 +14,8 @@ import pytest
 import torch
 
 import meanflux
-from meanflux import SupplyNetwork
+from meanflux import ErgodicSolver, GaussSeidelSolver, SupplyNetwork
+from meanflux.coupling import fill_factor, order_flow
 from meanflux.numerics import lower_partial_moment
 from tests.instances import (
     CONGESTION,
@@ -39,6 +40,7 @@ from tools.figures import (
     continuation,
     coupling,
     ergodic,
+    gauss_seidel,
     hamiltonians,
     network,
     operators,
@@ -72,6 +74,8 @@ newsvendor figure."""
 SMALL_CONTINUATION = {"_TARGETS": (-4.0, 4.0, 9), "_SIZE": 81, "_CURVE_POINTS": 41}
 """Nine targets of the continuation figure on a coarse grid, one unit apart,
 so that the folds near 2.76 lie between two of them."""
+SMALL_GAUSS_SEIDEL = {"_GRID": (-8.0, 10.0, 73)}
+"""The network of the sweep figure on a coarse grid."""
 
 
 @pytest.fixture
@@ -88,6 +92,9 @@ def small_benchmarks(monkeypatch: pytest.MonkeyPatch) -> None:
         "_ALLOCATOR_GAMES": ((3, 17, 2),),
         "_ALLOCATOR_PROCESSES": 1,
         "_ALLOCATOR_SOLVES": {"solve_tridiagonal": 2, "fixed_point": 1},
+        "_NETWORK_NODES": (2, 3, 5),
+        "_NETWORK_GAME": (2, 17, 2),
+        "_NETWORK_SAMPLES": 2,
     }
     for name, value in smaller.items():
         monkeypatch.setattr(benchmarks, name, value)
@@ -107,6 +114,8 @@ def test_every_figure_writes_one_json_file(
         monkeypatch.setattr(ergodic, name, value)
     for name, value in SMALL_CONTINUATION.items():
         monkeypatch.setattr(continuation, name, value)
+    for name, value in SMALL_GAUSS_SEIDEL.items():
+        monkeypatch.setattr(gauss_seidel, name, value)
     # The docs workflow installs the `docs` extra only, so no figure may
     # import SciPy, which the oracles of `tests/oracles.py` import lazily.
     monkeypatch.setitem(sys.modules, "scipy", None)
@@ -1118,6 +1127,7 @@ def test_benchmark_device_comes_from_the_environment_variable(
     assert data["workload"] == {"systems": 4, "size": 17, "step": 0.01}
     assert data["allocator"] is None
     assert [row["key"] for row in data["summary"]] == list(benchmarks.ROUTINES)
+    assert data["network"]["nodes"] == [2, 3, 5]
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
@@ -1486,3 +1496,193 @@ def test_browser_helper_names_a_solver_with_its_relaxation() -> None:
         "fixed point, ω = 0.5",
         "fixed point, ω by Aitken's rule",
     ]
+
+
+@pytest.fixture(scope="module")
+def gauss_seidel_figure() -> dict[str, Any]:
+    """Return the figure of the Gauss-Seidel sweeps on a coarse grid."""
+    with pytest.MonkeyPatch.context() as patch:
+        for name, value in SMALL_GAUSS_SEIDEL.items():
+            patch.setattr(gauss_seidel, name, value)
+        return gauss_seidel.figure()
+
+
+def test_sweep_figure_holds_the_runs_with_and_without_rationing(
+    gauss_seidel_figure: dict[str, Any],
+) -> None:
+    data = gauss_seidel_figure
+    rationed, plain = data["runs"]
+
+    assert (data["lower"], data["upper"], data["size"]) == (-8.0, 10.0, 73)
+    assert data["network"]["supplier"] == [None, 0, 0, 1, 1, 2]
+    assert data["network"]["level"] == [0, 1, 1, 2, 2, 2]
+    assert [node["role"] for node in data["nodes"]] == [
+        "factory",
+        "wholesaler",
+        "wholesaler",
+        "retailer",
+        "retailer",
+        "retailer",
+    ]
+    assert [(run["name"], run["rationing"]) for run in data["runs"]] == [
+        ("with rationing", True),
+        ("without rationing", False),
+    ]
+    assert all(run["converged"] for run in data["runs"])
+    # The grid holds every stationary density.
+    assert all(run["boundary_density"] < 1e-3 for run in data["runs"])
+    residuals = [sweep["residual"] for sweep in rationed["sweeps"]]
+    assert len(residuals) > 2
+    # The first sweep moves the fill factors from one to about two thirds.
+    assert residuals[0] > 0.1
+    assert residuals == sorted(residuals, reverse=True)
+    assert residuals[-1] <= data["tol"] < residuals[-2]
+    # Without rationing the system is triangular, and the first sweep of
+    # the run with rationing is that solve.
+    (only,) = plain["sweeps"]
+    assert only["residual"] == 0.0
+    assert only["fill_factor"] == [1.0] * 6
+    first = rationed["sweeps"][0]
+    assert all(only[name] == first[name] for name in ("demand", "stockout", "mean"))
+
+
+def test_sweep_figure_ends_at_the_solve_of_the_library(
+    gauss_seidel_figure: dict[str, Any],
+) -> None:
+    data = gauss_seidel_figure
+    run = data["runs"][0]
+    last = run["sweeps"][-1]
+    with pytest.MonkeyPatch.context() as patch:
+        for name, value in SMALL_GAUSS_SEIDEL.items():
+            patch.setattr(gauss_seidel, name, value)
+        problem = gauss_seidel._problem(rationing=True)
+    assert problem.network is not None
+    solver: GaussSeidelSolver[Any, Any] = GaussSeidelSolver(
+        ErgodicSolver(tol=data["tol"]), tol=data["tol"]
+    )
+
+    result = solver.solve(problem)
+
+    grid = problem.grid
+    assert int(result.status.num_iterations) == len(run["sweeps"])
+    assert float(result.status.residual) == last["residual"]
+    orders = order_flow(
+        result.order_rate, result.density, network=problem.network, grid=grid
+    )
+    filled = fill_factor(result.density, network=problem.network, grid=grid)
+    stockout = lower_partial_moment(result.density, 0.0, grid=grid).squeeze(-1)
+    assert last["demand"] == pytest.approx((problem.demand + orders).tolist(), abs=1e-5)
+    assert last["fill_factor"] == pytest.approx(filled.tolist(), abs=1e-5)
+    assert last["stockout"] == pytest.approx(stockout.tolist(), abs=1e-5)
+
+
+def test_sweep_figure_shows_the_couplings_of_the_network(
+    gauss_seidel_figure: dict[str, Any],
+) -> None:
+    data = gauss_seidel_figure
+    supplier = data["network"]["supplier"]
+    nodes = data["nodes"]
+    sweeps = data["runs"][0]["sweeps"]
+    first, last = sweeps[0], sweeps[-1]
+
+    for sweep in sweeps:
+        for node, description in enumerate(nodes):
+            # A leaf faces its own demand only, in every sweep.
+            if node not in supplier:
+                assert sweep["demand"][node] == description["demand"]
+            # Without a coupling cost the stockout is the newsvendor ratio
+            # at every demand, up to the error of the coarse grid.
+            assert sweep["stockout"][node] == pytest.approx(
+                description["ratio"], abs=5e-3
+            )
+    # At the fixed point the fill factor of a node is one minus the
+    # stockout probability of its supplier, and one at the root.
+    for node, above in enumerate(supplier):
+        expected = 1.0 if above is None else 1.0 - last["stockout"][above]
+        assert last["fill_factor"][node] == pytest.approx(expected, abs=2e-5)
+    # A rationed customer orders more, so the demand grows upstream.
+    for node in (0, 1, 2):
+        assert last["demand"][node] > 1.2 * first["demand"][node]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_browser_helper_follows_a_sweep_level_by_level(
+    gauss_seidel_figure: dict[str, Any], tmp_path: Path
+) -> None:
+    data = tmp_path / "gauss_seidel.json"
+    data.write_text(json.dumps(gauss_seidel_figure))
+    check = f"""
+    const figures = require({json.dumps(str(SCRIPT))});
+    const data = require({json.dumps(str(data))});
+    const run = data.runs[0];
+    const at = (sweep, solved) =>
+      figures.sweepProgress(run, data.nodes, data.network.level, sweep, solved);
+    console.log(JSON.stringify([at(0, 0), at(0, 1), at(0, 2), at(0, 3), at(1, 1)]));
+    """
+
+    result = subprocess.run(
+        ["node", "-e", check], capture_output=True, encoding="utf-8", check=True
+    )
+
+    start, leaves, middle, whole, second = json.loads(result.stdout)
+    nodes = gauss_seidel_figure["nodes"]
+    first, later = gauss_seidel_figure["runs"][0]["sweeps"][:2]
+    # Before the first sweep every node shows the data of the problem.
+    assert [state["demand"] for state in start] == [node["demand"] for node in nodes]
+    assert all(state["fill_factor"] == 1.0 for state in start)
+    assert all(state["stockout"] is None and not state["solved"] for state in start)
+    # The retailers are solved first, and nothing else has changed yet.
+    assert [state["solved"] for state in leaves] == [False] * 3 + [True] * 3
+    assert [state["stockout"] for state in leaves] == [None] * 3 + first["stockout"][3:]
+    assert all(state["fill_factor"] == 1.0 for state in leaves)
+    # The stockouts of the wholesalers then ration the retailers.
+    assert [state["solved"] for state in middle] == [False] + [True] * 5
+    assert [state["demand"] for state in middle][1:] == first["demand"][1:]
+    assert [state["fill_factor"] for state in middle] == [
+        1.0,
+        1.0,
+        1.0,
+        *first["fill_factor"][3:],
+    ]
+    # After the root the state is the record of the sweep.
+    for name in ("demand", "fill_factor", "stockout", "mean"):
+        assert [state[name] for state in whole] == first[name]
+    # A later sweep starts from the sweep before it.
+    assert [state["demand"] for state in second] == [
+        *first["demand"][:3],
+        *later["demand"][3:],
+    ]
+    assert [state["fill_factor"] for state in second] == first["fill_factor"]
+
+
+@pytest.mark.usefixtures("small_benchmarks")
+def test_network_scaling_counts_the_operations_of_a_sweep_by_level() -> None:
+    data = benchmarks.network_scaling(CPU)
+    serial, distribution = data["series"]
+
+    assert data["nodes"] == [2, 3, 5]
+    assert data["game"] == {"scenarios": 2, "size": 17, "steps": 2}
+    assert [series["key"] for series in data["series"]] == list(benchmarks.NETWORKS)
+    assert serial["levels"] == [2, 3, 5]
+    assert distribution["levels"] == [2, 2, 2]
+    assert all(min(series["median"]) > 0.0 for series in data["series"])
+    # Two nodes are the same network in both shapes.
+    assert serial["operations"][0] == distribution["operations"][0]
+    # A level costs one call of the node solver, whatever its width.
+    assert serial["operations"] == sorted(set(serial["operations"]))
+    assert max(distribution["operations"]) < serial["operations"][1]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_browser_helper_divides_the_operations_of_a_sweep_by_its_levels() -> None:
+    series = {"operations": [120, 180, 300], "levels": [2, 3, 5]}
+    check = f"""
+    const figures = require({json.dumps(str(SCRIPT))});
+    console.log(JSON.stringify(figures.operationsPerLevel({json.dumps(series)})));
+    """
+
+    result = subprocess.run(
+        ["node", "-e", check], capture_output=True, encoding="utf-8", check=True
+    )
+
+    assert json.loads(result.stdout) == [60, 60, 60]

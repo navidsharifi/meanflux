@@ -30,6 +30,22 @@ gradients, give the same bits on every run and every device.
 orders move back. Each node is sized by the total demand of the leaves it
 serves, computed level by level with <code>sum_customers</code>.</p>
 
+A problem with a network couples its nodes. Both problems take the network
+through three arguments, and
+[`GaussSeidelSolver`](solvers.md#gauss-seidel-sweeps) solves the coupled
+game.
+
+| Argument | Meaning | Default |
+| --- | --- | --- |
+| `network` | the `SupplyNetwork` of the $V$ nodes | `None`, independent nodes |
+| `population_weight` | mass of the firms at each node per unit mass of firms at its supplier, shape `(*batch, V)` or a scalar | 1 |
+| `rationing` | whether the stockouts of a supplier lower the fill factor of its customers | `True` |
+
+The demand and the fill factor given to a problem keep their meaning in a
+network. The demand of a node is added to the orders of its customers, so
+at a leaf it is the demand of the end customers, and the fill factor
+multiplies the share that the supplier fills.
+
 ::: meanflux.core.network
     options:
       members:

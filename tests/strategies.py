@@ -2,7 +2,8 @@
 
 The strategies draw small games, from both Hamiltonians, without a
 coupling or with a mean-target or a local one, whose solves take a fraction
-of a second. `replay` adds the
+of a second. `network_instances` puts such games on a random tree of up to
+four nodes, with labels in any order. `replay` adds the
 named instances of `tests/instances.py` as explicit examples, so a property
 is checked on every known hard regime on every run (lesson L30).
 """
@@ -13,9 +14,23 @@ from typing import TypeVar
 from hypothesis import example, settings
 from hypothesis import strategies as st
 
-from tests.instances import CouplingKind, HamiltonianKind, Instance
+from tests.instances import (
+    CouplingKind,
+    HamiltonianKind,
+    Instance,
+    NetworkInstance,
+    relabelled_supplier,
+)
 
-__all__ = ["EXAMPLES", "batches", "instances", "replay"]
+__all__ = [
+    "EXAMPLES",
+    "batches",
+    "instances",
+    "network_batches",
+    "network_instances",
+    "replay",
+    "suppliers",
+]
 
 # Each example solves a game, so the properties draw a tenth of the examples
 # of the active profile (10 by default, 200 with `thorough`).
@@ -110,3 +125,61 @@ def batches(draw: st.DrawFn) -> tuple[Instance, ...]:
     first = draw(instances())
     others = [draw(instances(like=first)) for _ in range(draw(st.integers(1, 2)))]
     return (first, *others)
+
+
+@st.composite
+def suppliers(draw: st.DrawFn, *, max_nodes: int = 4) -> tuple[int | None, ...]:
+    """Draw a tree by the supplier of every node, with labels in any order.
+
+    Node `k` of the drawn tree takes its supplier among the nodes before
+    it, which gives every tree shape from a serial chain to a distribution
+    network, and a permutation then renames the nodes.
+    """
+    count = draw(st.integers(1, max_nodes))
+    supplier = [None, *(draw(st.integers(0, node - 1)) for node in range(1, count))]
+    return relabelled_supplier(supplier, draw(st.permutations(range(count))))
+
+
+@st.composite
+def network_instances(
+    draw: st.DrawFn, like: NetworkInstance | None = None
+) -> NetworkInstance:
+    r"""Draw a small game on a supply network.
+
+    Rationing is drawn for the order-rate game only. Firms of the
+    linear-quadratic game may return goods, so the demand of their supplier
+    can be negative, and with rationing its fill factor $\varphi$ can be
+    small at the same time. The numerical Hamiltonian then loses about
+    $2.5 \, \epsilon \, D^2 c / (2 \varphi^2)$ to cancellation, measured
+    against rational arithmetic, $10^{-8}$ at $\varphi = 2 \cdot 10^{-4}$,
+    which is no longer rounding. Without rationing the fill factor stays
+    at the drawn one, at least one half.
+
+    Args:
+        draw: Hypothesis draw function.
+        like: Instance whose network key the drawn game takes, if given, so
+            that both can be solved as one batch.
+    """
+    supplier = draw(suppliers()) if like is None else like.supplier
+    first = draw(instances(like=None if like is None else like.nodes[0]))
+    others = [draw(instances(like=first)) for _ in supplier[1:]]
+    if like is not None:
+        rationing = like.rationing
+    else:
+        rationing = first.hamiltonian == "order_rate" and draw(st.booleans())
+    return NetworkInstance(
+        name="drawn",
+        supplier=supplier,
+        nodes=(first, *others),
+        population_weight=tuple(draw(st.floats(0.25, 2.0)) for _ in supplier),
+        rationing=rationing,
+        fill_factor=draw(st.floats(0.5, 1.0)),
+    )
+
+
+@st.composite
+def network_batches(draw: st.DrawFn) -> tuple[NetworkInstance, ...]:
+    """Draw two to four networks that can be solved as one batch."""
+    first = draw(network_instances())
+    count = draw(st.integers(1, 3))
+    return (first, *(draw(network_instances(like=first)) for _ in range(count)))
