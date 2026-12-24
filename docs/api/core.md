@@ -91,6 +91,17 @@ warn when it exceeds $10^{-3}$ at any time point. The
 [ergodic problem](#ergodic-problem) reports its stationary density in the
 same way.
 
+<div class="mf-figure" data-figure="boundary-density" data-src="../../assets/figures/boundary_density.json"></div>
+<p class="mf-caption">Two games, each solved by <code>NewtonSolver</code> on a
+grid that truncates the density and on a longer grid with the same spacing,
+computed with MeanFlux at build time. In the first game the firms order less
+than the demand, so the density moves to the lower end, and the ratio on the
+short grid passes the bound during the horizon. In the second game the
+target of the firms lies next to the upper end, and the ratio is above the
+bound from the start. On the longer grids it stays below. Every solve
+converges with mass one, so the residual does not show the truncation.
+Choose a game, play the animation, and hover to move the time.</p>
+
 A solver starts from the `density_guess` of the problem when it has one,
 as [Starting from a guess](solvers.md#starting-from-a-guess) describes.
 
