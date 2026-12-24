@@ -737,6 +737,15 @@
   stroke-width: 1.6;
 }
 
+/* Sweep figure: a node grows with the demand it faces. */
+.md-typeset .mf-node--sized circle {
+  transition: transform 0.2s, r 0.5s;
+}
+
+.md-typeset .mf-node--sized {
+  transition: opacity 0.4s;
+}
+
 /* A second chart inside one figure, which places its own tooltip. */
 .md-typeset .mf-part {
   position: relative;

@@ -10,6 +10,9 @@ same as in `tests/benchmarks/`. The figure records
   points, with its exact count of tensor operations and host syncs,
 - the time of every routine as the number of systems grows and as the grid
   grows, next to a Thomas solve that loops over the rows in Python,
+- the tensor operations and the time of one sweep of
+  `meanflux.GaussSeidelSolver` over a serial chain and over a distribution
+  network as the number of nodes grows,
 - on Linux, the minor page faults and the time of a tridiagonal solve and
   of a solve of `meanflux.FixedPointSolver` in fresh processes, with the
   default glibc allocator and with fixed thresholds.
@@ -19,6 +22,7 @@ The device is the CPU unless the environment variable
 """
 
 import datetime as dt
+import functools
 import importlib
 import json
 import math
@@ -36,7 +40,15 @@ from typing import Any
 import torch
 
 import meanflux
-from meanflux import FixedPointSolver, Grid
+from meanflux import (
+    FiniteHorizonProblem,
+    FixedPointSolver,
+    GaussSeidelSolver,
+    Grid,
+    OrderRateHamiltonian,
+    SupplyNetwork,
+    TimeGrid,
+)
 from meanflux.numerics import (
     lower_partial_moment,
     midpoint,
@@ -51,6 +63,7 @@ from tools.operations import HostSyncRecorder, OperationRecorder
 __all__ = [
     "ALLOCATOR_ROUTINES",
     "DEVICE_VARIABLE",
+    "NETWORKS",
     "ROUTINES",
     "THRESHOLDS",
     "allocation_sample",
@@ -58,6 +71,7 @@ __all__ = [
     "environment",
     "figure",
     "measure",
+    "network_scaling",
     "scaling",
     "summary",
 ]
@@ -89,6 +103,12 @@ ALLOCATOR_ROUTINES = {
 }
 """Routines of the allocator comparison, by key, with the label the page shows."""
 
+NETWORKS = {
+    "serial": "serial chain",
+    "distribution": "distribution network",
+}
+"""Shapes of the networks of the sweep comparison, by key, with their label."""
+
 _ROOT = Path(__file__).resolve().parents[2]
 _SYSTEMS, _SIZE = 192, 401
 _STEP, _SPACING = 0.01, 0.2
@@ -103,6 +123,10 @@ _ALLOCATOR_GAMES = ((64, 201, 10),)
 _ALLOCATOR_ITERATIONS = 2
 _ALLOCATOR_PROCESSES = 3
 _ALLOCATOR_SOLVES = {"solve_tridiagonal": 40, "fixed_point": 10}
+_NETWORK_NODES = (2, 4, 8, 16)
+# Scenarios, grid points and time steps of the games on the networks.
+_NETWORK_GAME = (4, 101, 2)
+_NETWORK_SAMPLES = 3
 
 
 @dataclass(frozen=True)
@@ -296,6 +320,92 @@ def scaling(device: torch.device, *, axis: str) -> dict[str, Any]:
     }
 
 
+def _network_problem(
+    kind: str, nodes: int, device: torch.device
+) -> FiniteHorizonProblem:
+    """Return the order-rate game on a network of `nodes` nodes.
+
+    A serial chain has one node per level. A distribution network has the
+    root and one level with every other node. The leaves face a demand of
+    one, and each scenario has its own backlog cost.
+    """
+    scenarios, size, steps = _NETWORK_GAME
+    if kind == "serial":
+        network = SupplyNetwork.serial(nodes)
+    else:
+        network = SupplyNetwork.distribution([nodes - 1])
+    grid = Grid(lower=-6.0, upper=8.0, size=size)
+    points = grid.points(dtype=torch.float64)
+    density = torch.exp(-0.5 * (points - 2.0) ** 2)
+    backlog = torch.linspace(1.0, 4.0, scenarios, dtype=torch.float64)
+    leaves = [float(node not in network.supplier) for node in range(nodes)]
+    return FiniteHorizonProblem(
+        hamiltonian=OrderRateHamiltonian(
+            1.0, 0.1, backlog[:, None].expand(-1, nodes), dtype=torch.float64
+        ),
+        grid=grid,
+        time_grid=TimeGrid(horizon=1.0, steps=steps),
+        demand=torch.tensor(leaves, dtype=torch.float64)[:, None],
+        volatility=0.6,
+        initial_density=density / midpoint(density, spacing=grid.spacing),
+        network=network,
+        # Every customer of a node carries an equal share of its mass, so
+        # the orders that reach a node do not grow with the width.
+        population_weight=1.0 / max(nodes - 1, 1) if kind == "distribution" else 1.0,
+    ).to(device)
+
+
+def network_scaling(device: torch.device) -> dict[str, Any]:
+    """Count and time one sweep over networks of growing depth and width.
+
+    The sweep is one iteration of `GaussSeidelSolver` around one iteration
+    of `FixedPointSolver`, without a host read. It solves a level of the
+    network in one call of the node solver, whatever the number of nodes of
+    the level, so the operations follow the number of levels.
+
+    Args:
+        device: Device of the measurements.
+
+    Returns:
+        The numbers of nodes, the shape of the games and, per network of
+        `NETWORKS`, the number of levels, the tensor operations and the
+        median time of a sweep at each number of nodes, in seconds.
+    """
+    node_solver = FixedPointSolver(max_iter=1, tol=1e-300, check_interval=2)
+    solver = GaussSeidelSolver(node_solver, max_iter=1, tol=1e-300, check_interval=2)
+    series = []
+    for key, label in NETWORKS.items():
+        levels, operations, median = [], [], []
+        for nodes in _NETWORK_NODES:
+            problem = _network_problem(key, nodes, device)
+            assert problem.network is not None
+            with OperationRecorder() as recorder:
+                solver.solve(problem)
+            times = measure(
+                functools.partial(solver.solve, problem),
+                device=device,
+                samples=_NETWORK_SAMPLES,
+            )
+            levels.append(len(problem.network.level_sizes))
+            operations.append(len(recorder.names))
+            median.append(times["median"])
+        series.append(
+            {
+                "key": key,
+                "label": label,
+                "levels": levels,
+                "operations": operations,
+                "median": median,
+            }
+        )
+    scenarios, size, steps = _NETWORK_GAME
+    return {
+        "nodes": list(_NETWORK_NODES),
+        "game": {"scenarios": scenarios, "size": size, "steps": steps},
+        "series": series,
+    }
+
+
 def _allocator_call(routine: str, shape: Sequence[int]) -> Callable[[], Any]:
     """Return a CPU call of `routine` of `ALLOCATOR_ROUTINES` on `shape`."""
     if routine == "solve_tridiagonal":
@@ -484,7 +594,8 @@ def figure() -> dict[str, Any]:
 
     Returns:
         The environment, the workload, the summary rows, the two scaling
-        series and the allocator comparison (`None` off Linux).
+        series, the sweeps over networks and the allocator comparison
+        (`None` off Linux).
     """
     device = _device()
     return {
@@ -493,5 +604,6 @@ def figure() -> dict[str, Any]:
         "summary": summary(device),
         "systems": scaling(device, axis="systems"),
         "size": scaling(device, axis="size"),
+        "network": network_scaling(device),
         "allocator": allocator(),
     }

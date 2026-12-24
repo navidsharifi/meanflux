@@ -6,8 +6,8 @@ icon: lucide/gauge
 
 Every number on this page is measured when the site is built. The
 documentation workflow installs this commit of MeanFlux, times each routine
-of `meanflux.numerics` on the CPU of the GitHub-hosted runner, and counts
-its tensor operations and host syncs. Nothing is typed in by hand, and the
+of `meanflux.numerics` and a sweep of `GaussSeidelSolver` on the CPU of the
+GitHub-hosted runner, and counts their tensor operations and host syncs. Nothing is typed in by hand, and the
 [environment](#environment) table records the machine.
 
 !!! note "CPU numbers, by design"
@@ -51,6 +51,24 @@ system to read the throughput.</p>
 grows from 51 to 3201 points. The reference takes one Python step per
 grid point, so its cost grows with the grid at a high constant, while
 every MeanFlux routine works on whole slabs of the batch.</p>
+
+## Scaling with the network
+
+`GaussSeidelSolver` solves one level of a supply network in one call of
+its node solver, with the nodes of the level as one batch. The chart takes
+the two extreme shapes of a tree with the same number of nodes. A serial
+chain has one node per level, and a distribution network has the root and
+one level with every other node.
+
+<div class="mf-figure" data-figure="benchmarks-network" data-src="../assets/figures/benchmarks.json"></div>
+<p class="mf-caption">Tensor operations and median time of one sweep of
+<code>GaussSeidelSolver</code> around one iteration of
+<code>FixedPointSolver</code>, on logarithmic axes, as the network grows
+from 2 to 16 nodes. The operations of the serial chain grow with its
+levels. Those of the distribution network stay at the count of two
+levels, since its second level is a larger batch and not a longer loop.
+Switch between the two quantities, and hover for the levels and the
+values.</p>
 
 ## Allocator on Linux
 
