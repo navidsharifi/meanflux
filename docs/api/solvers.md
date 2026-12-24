@@ -15,7 +15,7 @@ also available from the package root.
 | --- | --- | --- |
 | `FixedPointSolver` | `FiniteHorizonProblem` | damped fixed-point iteration on the density trajectory |
 | `NewtonSolver` | `FiniteHorizonProblem` | Newton's method on the HJB equations of all time steps, with the density eliminated and each step computed by GMRES |
-| `ErgodicSolver` | `ErgodicProblem` | Newton's method on the value, the stationary density and the ergodic constant, then policy iteration for the scenarios it leaves unsolved |
+| `ErgodicSolver` | `ErgodicProblem` | Newton's method on the value, the stationary density and the ergodic constant, then policy iteration for the scenarios on which it stalls |
 | `ContinuationSolver` | either problem | natural-parameter continuation along one batch dimension, around one of the solvers above |
 
 <div class="mf-figure" data-figure="solvers" data-src="../../assets/figures/solvers.json"></div>
@@ -270,15 +270,25 @@ shows.
 | --- | --- | --- |
 | Start | HJB equation with the coupling cost at the `density_guess` of the problem, the uniform density without one, by Newton's method (Howard's policy iteration) | bordered tridiagonal |
 | Newton | HJB equation with the coupling cost at the stationary density $m(u)$ of the policy, by damped Newton iterations until the residual is below `tol` | dense |
-| Policy iteration | HJB equation linearised at the iterate, with the coupling cost frozen at the stationary density of its policy, full steps from the same start, only for the scenarios that Newton's method leaves unsolved | bordered tridiagonal |
+| Policy iteration | HJB equation linearised at the iterate, with the coupling cost frozen at the stationary density of its policy, full steps from the same start, only for the scenarios that Newton's method has handed over or left unsolved | bordered tridiagonal |
 
 A herding coupling is not monotone. The residual can then have a local
 minimum at a kink of the numerical Hamiltonian, where no step along the
 Newton direction lowers it, and Newton's method stops short of the
 equilibrium. The policy iteration of Cacace, Camilli and Goffi (2021) uses
 no merit function and passes such a point at a linear rate. On a strongly
-monotone coupling it can diverge, so Newton's method runs first and keeps
-every scenario it solves. The status counts the iterations of both stages.
+monotone coupling it can diverge, so Newton's method runs first.
+
+| Failed line searches of a scenario | What the solver does |
+| --- | --- |
+| fewer than five | Newton's method continues |
+| five | the scenario is handed over to the policy iteration, before the budget `max_iter` is used |
+| five, and the policy iteration does not converge | Newton's method resumes where it stopped and uses the rest of its budget |
+
+Failed searches do not prove a stall. On strongly monotone couplings
+Newton's method also recovers after several of them, which is why it
+resumes, and the handover loses no scenario that Newton's method solves.
+The status counts the iterations of both stages.
 
 The nodes of a problem are independent games, like its scenarios. Each node
 of each scenario has its own step length, convergence flag and stage, so
@@ -291,7 +301,7 @@ nodes.
 | Bordered tridiagonal solve (start, policy iteration) | $O(N_x)$ operations, no matrix |
 | Jacobian (Newton) | $(N_x + 1)^2$ entries, at most 16 such matrices at the peak |
 | Dense solve (Newton) | $O(N_x^3)$ operations |
-| Host reads | one per checkpoint, none inside an iteration |
+| Host reads | one per checkpoint, and one after Newton's method when it took five iterations or more. None inside an iteration |
 
 No iteration of any stage branches in Python on tensor values, the dense
 solve and the line search included. With `cuda_graph=True` each stage
@@ -379,8 +389,8 @@ the animation, click a target, and hover for values.</p>
 A point on the branch of the point before starts next to its equilibrium.
 In the figure such a point takes 2 to 6 iterations of `ErgodicSolver`. The
 guess of the point after a fold lies on a branch that has ended. Newton's
-method then uses its whole budget, and the policy iteration solves the
-point afterwards.
+method stalls there, and the policy iteration takes the point over after
+five failed line searches.
 
 ::: meanflux.solvers.continuation
     options:
