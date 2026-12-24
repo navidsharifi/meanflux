@@ -1,11 +1,14 @@
 """Checks of the GitHub Actions workflows in `.github/workflows/`.
 
 The workflows are configuration, so these tests pin the rules that a review
-would otherwise have to catch: every action is pinned by commit hash, and
-the site is uploaded and deployed in two jobs. The deploy of pull request
-#52 failed because `deploy-pages` listed the artifacts of its own job right
-after the upload and found none, and its re-run failed on two artifacts of
-the same name.
+would otherwise have to catch: every action is pinned by commit hash, the
+gate needs every job of CI, CI builds the site with the steps of the
+deployment, and the site is uploaded and deployed in two jobs. The deploy of
+pull request #52 failed because `deploy-pages` listed the artifacts of its
+own job right after the upload and found none, and its re-run failed on two
+artifacts of the same name. A figure that needs a package of the `dev` extra
+once passed CI, which installed that extra, and would have failed in the
+deployment, which does not (issue #94).
 """
 
 import re
@@ -16,6 +19,8 @@ import pytest
 import yaml
 
 WORKFLOWS = Path(__file__).parents[1] / ".github" / "workflows"
+
+CI = WORKFLOWS / "ci.yml"
 
 DOCS = WORKFLOWS / "docs.yml"
 
@@ -51,6 +56,42 @@ def test_every_action_is_pinned_by_commit_hash(path: Path) -> None:
                 assert re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", uses), (
                     f"{path.name}, job {name}: {uses} is not pinned by commit hash"
                 )
+
+
+def test_the_gate_of_ci_needs_every_other_job() -> None:
+    jobs = load(CI)["jobs"]
+
+    assert sorted(jobs["gate"]["needs"]) == sorted(set(jobs) - {"gate"})
+
+
+def test_ci_builds_the_site_with_the_steps_of_the_deployment() -> None:
+    workflow = load(CI)
+    index = workflow["env"]["TORCH_INDEX_URL"]
+    rehearsal = [
+        {
+            key: value.replace("${{ env.TORCH_INDEX_URL }}", index)
+            if key == "run"
+            else value
+            for key, value in step.items()
+        }
+        for step in workflow["jobs"]["docs"]["steps"]
+    ]
+
+    # The deployment then names and uploads the artifact.
+    build = load(DOCS)["jobs"]["build"]["steps"]
+    assert rehearsal == build[:-2]
+    assert build[-2]["id"] == "artifact"
+    assert build[-1] == step_of(load(DOCS)["jobs"]["build"], UPLOAD)
+
+
+def test_the_site_is_built_with_the_docs_extra_only() -> None:
+    installs = [
+        step["run"]
+        for step in load(CI)["jobs"]["docs"]["steps"]
+        if "pip install -e" in step.get("run", "")
+    ]
+
+    assert installs == ['python -m pip install -e ".[docs]"']
 
 
 @pytest.mark.parametrize("path", sorted(WORKFLOWS.glob("*.yml")), ids=lambda p: p.name)
