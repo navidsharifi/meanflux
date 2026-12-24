@@ -111,13 +111,13 @@ from typing import Literal
 
 import torch
 
-from meanflux.core._cuda_graphs import capturable, capture_block
 from meanflux.core._transforms import transform_active
 from meanflux.core._truncation import warn_if_truncated
 from meanflux.core._validation import positive_float, validate_count
 from meanflux.core.convergence import ConvergenceStatus
 from meanflux.core.finite_horizon import FiniteHorizonProblem, FiniteHorizonResult
 from meanflux.core.solver_base import Solver
+from meanflux.solvers._blocks import iterate_in_blocks
 from meanflux.solvers._chunks import solve_in_chunks
 from meanflux.solvers._scheme import _Scheme
 
@@ -131,7 +131,6 @@ _MIN_RELAXATION = 1e-2
 # An iteration maps its state and the status to the next state. The state
 # starts with the value function and the density.
 _State = tuple[torch.Tensor, ...]
-_Iteration = Callable[..., _State]
 
 
 class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
@@ -328,44 +327,18 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
         """Solve every scenario of `problem` at once.
 
         The iterations run in blocks of `check_interval`, each followed by a
-        checkpoint. With `cuda_graph`, the second full block is captured and
-        every later full block is a replay of that graph.
+        checkpoint (`iterate_in_blocks`).
         """
         scheme = _Scheme.of(problem, newton_iterations=self.newton_iterations)
-        density = scheme.start_density()
-        value = scheme.hjb_sweep(scheme.cost(density))
-        status = ConvergenceStatus.start(scheme.residual(value, density), tol=self.tol)
-        iteration, state = self._iteration(scheme, value, density)
-        del value, density
-        graph: torch.cuda.CUDAGraph | None = None
-        for start in range(0, self.max_iter, self.check_interval):
-            count = min(self.check_interval, self.max_iter - start)
-            full = count == self.check_interval
-            if (
-                graph is None
-                and full
-                and start > 0
-                and self.cuda_graph
-                and capturable(*state[:2])
-            ):
-                graph = capture_block(
-                    iteration,
-                    lambda *state: scheme.residual(*state[:2]),
-                    state,
-                    status,
-                    count=self.check_interval,
-                    tol=self.tol,
-                )
-            if graph is not None and full:
-                graph.replay()
-            else:
-                for _ in range(count):
-                    state = iteration(*state, status)
-                    status = status.update(scheme.residual(*state[:2]), tol=self.tol)
-            if status.should_stop(
-                start + count - 1, check_interval=self.check_interval
-            ):
-                break
+        state, status, _, _ = iterate_in_blocks(
+            self._step(scheme),
+            lambda *state: scheme.residual(*state[:2]),
+            partial(self._start, scheme),
+            max_iter=self.max_iter,
+            tol=self.tol,
+            check_interval=self.check_interval,
+            cuda_graph=self.cuda_graph,
+        )
         value, density = state[:2]
         dtype = problem.initial_density.dtype
         return FiniteHorizonResult(
@@ -375,26 +348,26 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
             status=status,
         )
 
-    def _iteration(
-        self, scheme: _Scheme, value: torch.Tensor, density: torch.Tensor
-    ) -> tuple[_Iteration, _State]:
-        """Return the iteration of the options and its state at the first pair.
-
-        The state is the pair, and with Aitken's rule also the gap of the
-        pair and the relaxation of each scenario.
-        """
+    def _step(self, scheme: _Scheme) -> Callable[..., _State]:
+        """Return the iteration that the options ask for."""
         if self.acceleration is None:
-            return partial(_iterate, scheme, relaxation=self.relaxation), (
-                value,
-                density,
-            )
+            return partial(_iterate, scheme, relaxation=self.relaxation)
+        return partial(_iterate_with_aitken, scheme)
+
+    def _start(self, scheme: _Scheme) -> tuple[_State, ConvergenceStatus]:
+        """Return the first state of the iteration and its status.
+
+        The state is the pair of the value and the density, and with
+        Aitken's rule also the gap of the pair and the relaxation of each
+        scenario.
+        """
+        density = scheme.start_density()
+        value = scheme.hjb_sweep(scheme.cost(density))
+        status = ConvergenceStatus.start(scheme.residual(value, density), tol=self.tol)
+        if self.acceleration is None:
+            return (value, density), status
         relaxation = value.new_full(value.shape[:-3], self.relaxation)
-        return partial(_iterate_with_aitken, scheme), (
-            value,
-            density,
-            _gap(scheme, value, density),
-            relaxation,
-        )
+        return (value, density, _gap(scheme, value, density), relaxation), status
 
 
 def _iterate(

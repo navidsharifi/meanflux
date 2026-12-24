@@ -28,7 +28,7 @@ _ARMIJO = 1e-4
 
 def armijo_index(
     merit: torch.Tensor, merits: torch.Tensor, lengths: torch.Tensor
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Return the index of the step length that the line search takes.
 
     The largest step length that satisfies the Armijo condition is taken.
@@ -44,11 +44,11 @@ def armijo_index(
             shape.
 
     Returns:
-        The index of the chosen candidate, shape `(*shape,)`, int64.
+        The index of the chosen candidate, int64, and whether it satisfies
+        the Armijo condition, both of shape `(*shape,)`.
     """
     steps = lengths.reshape(-1, *(1,) * merit.dim())
     accepted = merits <= (1.0 - 2.0 * _ARMIJO * steps) * merit
     lowest = torch.nan_to_num(merits, nan=torch.inf).argmin(dim=0)
-    return torch.where(
-        accepted.any(dim=0), accepted.to(torch.int8).argmax(dim=0), lowest
-    )
+    found = accepted.any(dim=0)
+    return torch.where(found, accepted.to(torch.int8).argmax(dim=0), lowest), found

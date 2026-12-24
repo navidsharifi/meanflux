@@ -16,6 +16,7 @@ the newsvendor model.
 import itertools
 import math
 from dataclasses import replace
+from operator import attrgetter
 from typing import Any
 
 import pytest
@@ -43,6 +44,8 @@ from meanflux.numerics import (
     one_sided_differences,
     upwind_generator,
 )
+from meanflux.solvers import ergodic
+from meanflux.solvers._line_search import armijo_index
 from tests.fixture_types import HostSyncCounter, OperationCounter
 from tests.instances import (
     CONGESTION,
@@ -71,9 +74,9 @@ from tools.cuda_graphs import GraphSpy, as_if_captured
 # Tensor operations of one iteration of each stage on the uncoupled game of
 # `uncoupled_problem`, pinned (see
 # `test_operation_count_per_iteration_is_fixed`): 232 for a Newton iteration
-# of the HJB stage, 243 for one of the coupled stage, and 210 for a policy
+# of the HJB stage, 251 for one of the coupled stage, and 210 for a policy
 # iteration.
-OPERATIONS_PER_ITERATION = 685
+OPERATIONS_PER_ITERATION = 693
 
 # Newton iterations of the HJB stage on the uncoupled game, with the
 # coupled stage converged at its start.
@@ -84,6 +87,15 @@ HJB_ITERATIONS = 12
 # Newton's method on the coupled equations has used its budget.
 HERDING_HJB_ITERATIONS = 7
 POLICY_ITERATIONS = 12
+
+# The congestion cost of `strong_congestion_problem` at which five line
+# searches of Newton's method have failed after 8 iterations. Policy
+# iteration diverges there, and Newton's method converges in 23 iterations.
+# The counts are the same for relative changes of the cost up to 1e-8.
+RECOVERING_COST = 30.0
+RECOVERING_HANDOVER = 8
+RECOVERING_ITERATIONS = 23
+STRONG_HJB_ITERATIONS = 12
 
 # A solve with a fixed number of iterations: the flags are never read.
 UNROLLED: dict[str, Any] = {"max_iter": 2, "tol": 1e-300, "check_interval": 5}
@@ -117,6 +129,21 @@ def congestion_problem(
     """Return the stationary congestion game with the given congestion cost."""
     options: dict[str, Any] = {"dtype": dtype, "device": device}
     problem = CONGESTION.ergodic_problem(**options)
+    return ErgodicProblem(
+        hamiltonian=problem.hamiltonian,
+        grid=problem.grid,
+        demand=problem.demand,
+        volatility=problem.volatility,
+        coupling_cost=LocalCouplingCost(congestion_cost, **options),
+    )
+
+
+def strong_congestion_problem(
+    congestion_cost: torch.Tensor | float, device: str = "cpu"
+) -> ErgodicProblem:
+    """Return the congestion game on 41 points with the given congestion cost."""
+    options: dict[str, Any] = {"dtype": torch.float64, "device": device}
+    problem = replace(CONGESTION, size=41).ergodic_problem(**options)
     return ErgodicProblem(
         hamiltonian=problem.hamiltonian,
         grid=problem.grid,
@@ -373,6 +400,146 @@ def test_result_of_policy_iteration_does_not_depend_on_check_interval() -> None:
         for name in ("value", "density", "order_rate", "ergodic_constant"):
             assert torch.equal(getattr(every, name), getattr(other, name))
         assert torch.equal(every.status.num_iterations, other.status.num_iterations)
+
+
+# The handover from Newton's method to policy iteration.
+
+
+def test_a_game_that_stalls_after_a_fold_is_handed_over_early() -> None:
+    # The lowest equilibrium has disappeared at the target 3, and Newton's
+    # method started from it at 2.75 cycles at a local minimum of the merit.
+    (lowest, *_) = saturating_target_equilibria(target=2.75, **SATURATING_TARGET_GAME)
+    problem = saturating_target_problem(
+        3.0, size=161, density_guess=guess_around(lowest.mean, 161)
+    )
+
+    results = [
+        ErgodicSolver(max_iter=max_iter, tol=1e-11).solve(problem)
+        for max_iter in (20, 100, 200)
+    ]
+
+    for result in results:
+        assert bool(result.status.converged)
+        assert int(result.status.num_iterations) < 40
+        assert_equal_results(result, results[0])
+
+
+@pytest.mark.parametrize("check_interval", [1, 3])
+@pytest.mark.parametrize(
+    ("max_iter", "converged"),
+    # The budget ends at the handover, before Newton's method recovers, at
+    # the iteration at which it converges, and long after it.
+    [
+        (RECOVERING_HANDOVER, False),
+        (RECOVERING_ITERATIONS - 1, False),
+        (RECOVERING_ITERATIONS, True),
+        (60, True),
+    ],
+)
+def test_newtons_method_resumes_when_policy_iteration_does_not_converge(
+    max_iter: int, converged: bool, check_interval: int
+) -> None:
+    problem = strong_congestion_problem(RECOVERING_COST)
+    options: dict[str, Any] = {"max_iter": max_iter, "tol": 1e-10}
+
+    result = ErgodicSolver(**options, check_interval=check_interval).solve(problem)
+    # Without a host read Newton's method is never interrupted.
+    uninterrupted = ErgodicSolver(**options, check_interval=max_iter + 1).solve(problem)
+
+    assert bool(result.status.converged) == converged
+    # Policy iteration has used its budget in between.
+    assert int(result.status.num_iterations) == max_iter + min(
+        max_iter, RECOVERING_ITERATIONS
+    )
+    assert_equal_results(result, uninterrupted)
+
+
+def test_games_that_recover_batch_like_scenarios() -> None:
+    # The first game starts at its solution. Newton's method solves the
+    # second one without a stall, and the third after policy iteration has
+    # failed.
+    costs = torch.tensor([[0.0], [2.0], [RECOVERING_COST]], dtype=torch.float64)
+    solver = ErgodicSolver(max_iter=60, tol=1e-11)
+
+    batched = solver.solve(strong_congestion_problem(costs))
+    density, constant = torch.func.vmap(
+        lambda cost: attrgetter("density", "ergodic_constant")(
+            solver.solve(strong_congestion_problem(cost))
+        )
+    )(costs)
+
+    assert bool(batched.status.converged.all())
+    tolerance = rounding_tolerance(torch.float64)
+    torch.testing.assert_close(density, batched.density, rtol=0.0, atol=tolerance)
+    torch.testing.assert_close(
+        constant, batched.ergodic_constant, rtol=0.0, atol=tolerance
+    )
+    counts = batched.status.num_iterations.tolist()
+    assert counts[0] == 0
+    assert 0 < counts[1] < solver.max_iter < counts[2]
+    for index, cost in enumerate(costs):
+        alone = solver.solve(strong_congestion_problem(cost))
+        assert int(alone.status.num_iterations) == counts[index]
+        for name in RESULT_FIELDS:
+            torch.testing.assert_close(
+                getattr(batched, name)[index],
+                getattr(alone, name),
+                rtol=0.0,
+                atol=tolerance,
+            )
+
+
+def test_a_converged_game_counts_no_failed_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Every line search reports a failure here. The first game converges
+    # before the fifth iteration and stays with Newton's method, although
+    # the second one keeps the batch running until it is handed over.
+    def failing(*args: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        index, found = armijo_index(*args)
+        return index, torch.zeros_like(found)
+
+    solver = ErgodicSolver(max_iter=60, tol=1e-10)
+    weak = solver.solve(strong_congestion_problem(torch.tensor([0.5]).double()))
+    monkeypatch.setattr(ergodic, "armijo_index", failing)
+    costs = torch.tensor([[0.5], [RECOVERING_COST]], dtype=torch.float64)
+
+    batched = solver.solve(strong_congestion_problem(costs))
+
+    assert 0 < int(weak.status.num_iterations) < 5
+    assert int(batched.status.num_iterations[0]) == int(weak.status.num_iterations)
+    assert int(batched.status.num_iterations[1]) > solver.max_iter
+
+
+def test_a_game_that_both_methods_solve_is_solved_by_policy_iteration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Handed over at the first failed line search, some of these games would
+    # also be solved by Newton's method, which keeps running while another
+    # game of the batch needs it. The result must not depend on that.
+    monkeypatch.setattr(ergodic, "_FAILED_SEARCHES", 1)
+    targets = torch.linspace(-4.0, 4.0, 25, dtype=torch.float64)[:, None]
+    problem = saturating_target_problem(targets, size=41)
+    options: dict[str, Any] = {"max_iter": 40, "tol": 1e-10}
+
+    every = ErgodicSolver(**options).solve(problem)
+    never = ErgodicSolver(**options, check_interval=41).solve(problem)
+
+    assert bool(every.status.converged.all())
+    assert_equal_results(every, never)
+    for index, target in enumerate(targets):
+        alone = ErgodicSolver(**options).solve(
+            saturating_target_problem(target, size=41)
+        )
+        assert int(alone.status.num_iterations) == int(
+            every.status.num_iterations[index]
+        )
+        torch.testing.assert_close(
+            every.density[index],
+            alone.density,
+            rtol=0.0,
+            atol=rounding_tolerance(torch.float64),
+        )
 
 
 @pytest.mark.parametrize(
@@ -1107,15 +1274,40 @@ def test_gradient_of_a_converged_solve_matches_finite_differences() -> None:
     torch.testing.assert_close(cost.grad, difference, rtol=1e-6, atol=0.0)
 
 
-def test_gradient_through_policy_iteration_matches_finite_differences() -> None:
+@pytest.mark.parametrize("max_iter", [20, 60])
+def test_gradient_through_policy_iteration_matches_finite_differences(
+    max_iter: int,
+) -> None:
+    # Newton's method uses the budget of 20 iterations, and with 60 it is
+    # interrupted by the handover.
     cost = nn.Parameter(torch.tensor([1.0], dtype=torch.float64))
-    solver = ErgodicSolver(max_iter=60, tol=1e-12)
+    solver = ErgodicSolver(max_iter=max_iter, tol=1e-12)
     result = solver.solve(herding_problem(deviation_cost=cost))
     result.ergodic_constant.sum().backward()
 
     step = 1e-5
     above, below = (
         solver.solve(herding_problem(deviation_cost=1.0 + sign * step)).ergodic_constant
+        for sign in (1.0, -1.0)
+    )
+    difference = (above - below) / (2 * step)
+
+    assert 20 < int(result.status.num_iterations) < 60
+    assert cost.grad is not None
+    torch.testing.assert_close(cost.grad, difference, rtol=1e-6, atol=0.0)
+
+
+def test_gradient_through_a_resumed_solve_matches_finite_differences() -> None:
+    cost = nn.Parameter(torch.tensor([RECOVERING_COST], dtype=torch.float64))
+    solver = ErgodicSolver(max_iter=40, tol=1e-11)
+    result = solver.solve(strong_congestion_problem(cost))
+    result.ergodic_constant.sum().backward()
+
+    step = 1e-4
+    above, below = (
+        solver.solve(
+            strong_congestion_problem(RECOVERING_COST + sign * step)
+        ).ergodic_constant
         for sign in (1.0, -1.0)
     )
     difference = (above - below) / (2 * step)
@@ -1398,6 +1590,27 @@ def test_host_syncs_with_policy_iteration_are_one_per_checkpoint(
     assert never == []
 
 
+def test_the_handover_adds_one_host_read(host_sync_counter: HostSyncCounter) -> None:
+    problem = strong_congestion_problem(RECOVERING_COST)
+    solver = ErgodicSolver(max_iter=40, tol=1e-10)
+    with host_sync_counter() as syncs:
+        result = solver.solve(problem)
+    with host_sync_counter() as solved_by_newton:
+        weak = solver.solve(strong_congestion_problem(8.0))
+
+    # One read per checkpoint of the HJB stage, of Newton's method, which is
+    # interrupted at the handover and resumed, and of policy iteration, which
+    # uses its budget. The read at the end of Newton's method tells whether
+    # policy iteration is needed, and it is not made before the fifth
+    # iteration, when no game can have been handed over.
+    assert bool(result.status.converged)
+    reads = STRONG_HJB_ITERATIONS + RECOVERING_ITERATIONS + solver.max_iter
+    assert syncs == ["__bool__"] * (reads + 1)
+    count = int(weak.status.num_iterations)
+    assert 5 <= count < solver.max_iter
+    assert solved_by_newton == ["__bool__"] * (STRONG_HJB_ITERATIONS + count + 1)
+
+
 @pytest.mark.gpu
 @pytest.mark.filterwarnings("ignore:Synchronization debug mode is a prototype")
 def test_solve_has_no_synchronising_operator_on_a_gpu() -> None:
@@ -1527,6 +1740,21 @@ def test_a_graph_solve_with_policy_iteration_equals_the_eager_solve() -> None:
 
     assert bool(found.status.converged)
     assert int(found.status.num_iterations) == 20 + POLICY_ITERATIONS
+    assert_equal_results(found, expected)
+
+
+@pytest.mark.gpu
+def test_a_resumed_graph_solve_equals_the_eager_solve_bit_for_bit() -> None:
+    costs = torch.tensor([[2.0], [RECOVERING_COST]], dtype=torch.float64)
+    problem = strong_congestion_problem(costs.cuda(), device="cuda")
+    options: dict[str, Any] = {"max_iter": 60, "tol": 1e-10, "check_interval": 2}
+
+    with as_if_captured():
+        expected = ErgodicSolver(**options).solve(problem)
+        found = ErgodicSolver(**options, cuda_graph=True).solve(problem)
+
+    assert bool(found.status.converged.all())
+    assert int(found.status.num_iterations.max()) > 60
     assert_equal_results(found, expected)
 
 
