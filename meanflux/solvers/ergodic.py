@@ -133,8 +133,20 @@ coupling cost through $m(u)$. It takes the full step and uses no merit
 function, so a kink does not stop it, and it converges at a linear rate.
 It solves every herding game of the test suite that stops Newton's
 method. On a strongly monotone coupling it can diverge, which is why
-Newton's method runs first and keeps every scenario it solves. A scenario
-that neither method solves is returned from Newton's method.
+Newton's method runs first. A scenario that neither method solves is
+returned from Newton's method.
+
+At a local minimum of the merit function Newton's method cycles. A line
+search without an acceptable step length raises the merit, the next steps
+lower it to the same minimum, and the search fails again. A scenario is
+therefore handed over to the policy iteration after five failed line
+searches, before Newton's method has used its budget. Failed searches do
+not prove a stall. On strongly monotone couplings Newton's method also
+recovers after several of them, and the policy iteration can diverge there.
+A scenario that the policy iteration leaves unsolved therefore goes back to
+Newton's method, which resumes at the iterate it had reached and takes the
+steps of an uninterrupted run. The handover saves iterations, and it loses
+no scenario that Newton's method solves.
 
 References:
     Y. Achdou and I. Capuzzo-Dolcetta (2010). Mean field games: numerical
@@ -161,7 +173,6 @@ from functools import partial
 import torch
 import torch.nn.functional as F
 
-from meanflux.core._cuda_graphs import capturable, capture_block
 from meanflux.core._transforms import transform_active, vmap_active
 from meanflux.core._truncation import warn_if_truncated
 from meanflux.core._validation import positive_float, validate_count
@@ -171,6 +182,7 @@ from meanflux.core.precision import working_dtype
 from meanflux.core.solver_base import Solver
 from meanflux.numerics.operators import one_sided_differences, upwind_generator
 from meanflux.numerics.tridiagonal import solve_tridiagonal
+from meanflux.solvers._blocks import iterate_in_blocks
 from meanflux.solvers._line_search import armijo_index
 
 __all__ = ["ErgodicSolver"]
@@ -178,11 +190,16 @@ __all__ = ["ErgodicSolver"]
 # Number of step lengths of the line search, 1 down to 2^-9.
 _STEP_LENGTHS = 10
 
+# Failed line searches after which a game is handed over to policy iteration.
+# A smaller number hands over more games that only Newton's method solves, and
+# a larger one spends more iterations on games that it does not solve.
+_FAILED_SEARCHES = 5
+
 _Residual = Callable[[torch.Tensor], torch.Tensor]
-# A direction maps the unknowns and their equations to a Newton direction.
-_Direction = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
-# A step maps the unknowns and their equations to the next ones.
-_Step = Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
+# The unknowns and their equations, followed in the coupled stage by two
+# counts per game, of the failed line searches and of the iterations before
+# the handover.
+_State = tuple[torch.Tensor, ...]
 
 
 class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
@@ -190,24 +207,30 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
 
     The algorithm of the module description, in three stages: the HJB
     stage of the start, Newton's method on the coupled equations, and
-    policy iteration for the scenarios that Newton's method leaves
-    unsolved. The solver holds Python options only. One iteration of
+    policy iteration for the scenarios on which Newton's method stalls or
+    uses its budget. The solver holds Python options only. One iteration of
     Newton's method on the coupled equations builds and factorises a dense
     Jacobian per node and scenario, and the other two stages solve a
     bordered tridiagonal system. By default the solver reads the convergence flags
     on the host after every iteration, one synchronisation each.
 
-    The policy iteration is skipped when a host read has shown that
-    Newton's method solved every scenario. Without such a read, inside
-    `torch.func.vmap` or with `check_interval` above `max_iter`, it runs
-    its `max_iter` iterations on frozen scenarios, which changes no result.
+    A game on which five line searches of Newton's method have failed is
+    handed over to the policy iteration. If that does not solve it either,
+    Newton's method resumes where it stopped and uses the rest of its
+    budget. The policy iteration is skipped when a host read has shown that
+    Newton's method solved every scenario without a handover. Without such a
+    read, inside `torch.func.vmap` or with `check_interval` above
+    `max_iter`, both stages run their `max_iter` iterations, which changes
+    no result.
 
     A game that no stage has solved after `max_iter` iterations each is
     returned from Newton's method as it is, with `status.converged` false.
     The status counts the iterations of Newton's method on the coupled
     equations, plus those of the policy iteration for a game that reached
-    it. With several nodes, a scenario has converged when all its nodes
-    have, and its count and its residual are the largest of its nodes.
+    it. For a game that the policy iteration solved, only the iterations of
+    Newton's method before the handover are counted. With several nodes, a
+    scenario has converged when all its nodes have, and its count and its
+    residual are the largest of its nodes.
 
     Args:
         max_iter: Maximum number of iterations of each stage, at least 1.
@@ -322,17 +345,7 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
                 "a network. Solve it with GaussSeidelSolver(ErgodicSolver())."
             )
         system = _System.of(problem)
-        held = system.start_density()
-        start, _, _ = self._newton(
-            lambda unknowns: system.hjb(unknowns, held),
-            system.hjb_direction,
-            system.zero_value(),
-        )
-        unknowns, status, solved = self._newton(
-            system.equations, partial(_direction, system.equations), start
-        )
-        if not solved:
-            unknowns, status = self._policy_iteration(system, start, unknowns, status)
+        unknowns, status = self._solve_coupled(system, self._solve_hjb(system))
         size = problem.grid.size
         value = unknowns[..., :size]
         dtype = problem.demand.dtype
@@ -356,97 +369,115 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
             )
         return result
 
-    def _newton(
-        self, residual: _Residual, direction: _Direction, unknowns: torch.Tensor
-    ) -> tuple[torch.Tensor, ConvergenceStatus, bool]:
-        """Run damped Newton iterations on `residual` from `unknowns`."""
-        return self._iterate(
-            partial(_damped_step, residual, direction), unknowns, residual(unknowns)
+    def _solve_hjb(self, system: "_System") -> torch.Tensor:
+        r"""Return the solution of the HJB equations at the start density.
+
+        This is the start of the coupled stage, $(u, \lambda)$ of shape
+        `(*batch, V, Nx + 1)`.
+        """
+        residual = partial(system.hjb, density=system.start_density())
+        (unknowns, _), *_ = self._iterate(
+            partial(_hjb_step, system, residual),
+            partial(self._first_state, residual, system.zero_value()),
         )
+        return unknowns
 
-    def _policy_iteration(
-        self,
-        system: "_System",
-        start: torch.Tensor,
-        unknowns: torch.Tensor,
-        status: ConvergenceStatus,
+    def _solve_coupled(
+        self, system: "_System", start: torch.Tensor
     ) -> tuple[torch.Tensor, ConvergenceStatus]:
-        """Solve again, from `start`, the games Newton's method left unsolved.
+        """Solve the coupled equations from `start`.
 
-        A game that `status` reports as converged enters at its solution
-        and stays frozen there. The others enter at `start`, and take the
-        policy iterate only if it converges.
+        Newton's method runs until every game has converged or has been
+        handed over. The policy iteration then starts again from `start`,
+        with the games that Newton's method solved without a handover frozen
+        at their solutions. If it leaves a game unsolved, Newton's method
+        resumes with the rest of its budget.
+
+        A game that was handed over takes the policy iterate if that
+        converges, even if Newton's method, kept running by the other games
+        of the batch, has solved it as well. What a game returns then
+        depends neither on the other games nor on `check_interval`.
 
         Args:
             system: The discrete system.
-            start: Start of Newton's method, shape `(*batch, V, Nx + 1)`.
-            unknowns: Last iterate of Newton's method, of the same shape.
-            status: Status of Newton's method.
+            start: Start of both methods, shape `(*batch, V, Nx + 1)`.
 
         Returns:
-            The unknowns and the status of the two stages together.
+            The unknowns and the status per node and scenario.
         """
-        initial = status.freeze(unknowns, start)
-        iterate, policy, _ = self._iterate(
-            partial(_policy_step, system), initial, system.equations(initial)
+
+        def first_state() -> tuple[_State, ConvergenceStatus]:
+            state, status = self._first_state(system.equations, start)
+            none = torch.zeros_like(status.num_iterations)
+            return (*state, none, none), status
+
+        newton = partial(_newton_step, system)
+        state, status, count, stopped = self._iterate(
+            newton,
+            first_state,
+            finished=lambda *state: state[-1].converged | _handed_over(state[2]),
         )
-        solved = policy.converged
+        kept = status.converged & ~_handed_over(state[2])
+        # The checkpoint has read that every game has finished. A second
+        # read tells whether one was handed over, if there was time for it.
+        if stopped and (count < _FAILED_SEARCHES or bool(kept.all())):
+            return state[0], status
+        (iterate, _), policy, _, solved = self._iterate(
+            partial(_policy_step, system),
+            partial(
+                self._first_state,
+                system.equations,
+                torch.where(kept.unsqueeze(-1), state[0], start),
+            ),
+        )
+        if stopped and not solved and count < self.max_iter:
+            reached = (state, status)
+            state, status, _, _ = self._iterate(
+                newton,
+                lambda: reached,
+                max_iter=self.max_iter - count,
+                finished=lambda *state: state[-1].converged | policy.converged,
+            )
+        unknowns, _, _, before = state
         return (
-            torch.where(solved[..., None], iterate, unknowns),
+            torch.where(policy.converged.unsqueeze(-1), iterate, unknowns),
             ConvergenceStatus(
-                converged=solved,
-                num_iterations=status.num_iterations + policy.num_iterations,
-                residual=torch.where(solved, policy.residual, status.residual),
+                converged=policy.converged | status.converged,
+                num_iterations=policy.num_iterations
+                + torch.where(policy.converged, before, status.num_iterations),
+                residual=torch.where(
+                    policy.converged, policy.residual, status.residual
+                ),
             ),
         )
 
-    def _iterate(
-        self, step: _Step, unknowns: torch.Tensor, equations: torch.Tensor
-    ) -> tuple[torch.Tensor, ConvergenceStatus, bool]:
-        """Iterate `step` from `unknowns`, where the equations are `equations`.
-
-        The iterations run in blocks of `check_interval`, each followed by a
-        checkpoint. With `cuda_graph`, the second full block is captured and
-        every later full block is a replay of that graph.
-
-        Returns:
-            The last iterate, its status per node and scenario, and whether
-            a host read has shown that every one of them converged.
-        """
+    def _first_state(
+        self, residual: _Residual, unknowns: torch.Tensor
+    ) -> tuple[_State, ConvergenceStatus]:
+        """Return `unknowns` with their equations, and the status there."""
+        equations = residual(unknowns)
         status = ConvergenceStatus.start(_size(equations), tol=self.tol)
-        advance = partial(_advance, step)
-        solved = False
-        graph: torch.cuda.CUDAGraph | None = None
-        for start in range(0, self.max_iter, self.check_interval):
-            count = min(self.check_interval, self.max_iter - start)
-            full = count == self.check_interval
-            if (
-                graph is None
-                and full
-                and start > 0
-                and self.cuda_graph
-                and capturable(unknowns)
-            ):
-                graph = capture_block(
-                    advance,
-                    _residual,
-                    (unknowns, equations),
-                    status,
-                    count=self.check_interval,
-                    tol=self.tol,
-                )
-            if graph is not None and full:
-                graph.replay()
-            else:
-                for _ in range(count):
-                    unknowns, equations = advance(unknowns, equations, status)
-                    status = status.update(_residual(unknowns, equations), tol=self.tol)
-            solved = status.should_stop(
-                start + count - 1, check_interval=self.check_interval
-            )
-            if solved:
-                break
-        return unknowns, status, solved
+        return (unknowns, equations), status
+
+    def _iterate(
+        self,
+        step: Callable[..., _State],
+        start: Callable[[], tuple[_State, ConvergenceStatus]],
+        *,
+        max_iter: int | None = None,
+        finished: Callable[..., torch.Tensor] | None = None,
+    ) -> tuple[_State, ConvergenceStatus, int, bool]:
+        """Run `iterate_in_blocks` with the options of the solver."""
+        return iterate_in_blocks(
+            step,
+            _residual,
+            start,
+            max_iter=self.max_iter if max_iter is None else max_iter,
+            tol=self.tol,
+            check_interval=self.check_interval,
+            cuda_graph=self.cuda_graph,
+            finished=finished,
+        )
 
 
 @dataclass(frozen=True)
@@ -643,27 +674,16 @@ def _size(equations: torch.Tensor) -> torch.Tensor:
     return equations.abs().amax(dim=-1)
 
 
-def _residual(unknowns: torch.Tensor, equations: torch.Tensor) -> torch.Tensor:
+def _residual(
+    unknowns: torch.Tensor, equations: torch.Tensor, *counts: torch.Tensor
+) -> torch.Tensor:
     """Return the residual of the state of an iteration, the size of its equations."""
     return _size(equations)
 
 
-def _advance(
-    step: _Step,
-    unknowns: torch.Tensor,
-    equations: torch.Tensor,
-    status: ConvergenceStatus,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Take one step of the games that have not converged.
-
-    Returns:
-        The next unknowns and their equations.
-    """
-    next_unknowns, next_equations = step(unknowns, equations)
-    return (
-        status.freeze(unknowns, next_unknowns),
-        status.freeze(equations, next_equations),
-    )
+def _handed_over(failures: torch.Tensor) -> torch.Tensor:
+    """Tell which games Newton's method hands over to the policy iteration."""
+    return failures >= _FAILED_SEARCHES
 
 
 def _jacobian(residual: _Residual, unknowns: torch.Tensor) -> torch.Tensor:
@@ -707,39 +727,111 @@ def _direction(
 
 def _damped_step(
     residual: _Residual,
-    direction_of: _Direction,
+    direction: torch.Tensor,
     unknowns: torch.Tensor,
     equations: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return the Newton step shortened by the line search, and its equations.
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return the Newton step shortened by the line search.
 
     Every step length is tried at once, along a new leading dimension, and
     the choice per node and scenario is gathered from it. The lengths are made on the
     device, since copying them from the host would synchronise.
+
+    Returns:
+        The next unknowns, their equations, and per node and scenario
+        whether the search found an acceptable step length.
     """
-    direction = direction_of(unknowns, equations)
     powers = torch.arange(_STEP_LENGTHS, dtype=unknowns.dtype, device=unknowns.device)
     lengths = powers.neg().exp2().reshape(-1, *(1,) * unknowns.dim())
     candidates = unknowns + lengths * direction
     candidate_equations = residual(candidates)
     merit = 0.5 * equations.square().sum(dim=-1)
     merits = 0.5 * candidate_equations.square().sum(dim=-1)
-    chosen = armijo_index(merit, merits, lengths)
+    chosen, found = armijo_index(merit, merits, lengths)
     index = chosen.reshape(1, *chosen.shape, 1)
     return (
         candidates.gather(0, index.expand(1, *unknowns.shape)).squeeze(0),
         candidate_equations.gather(0, index.expand(1, *equations.shape)).squeeze(0),
+        found,
+    )
+
+
+def _hjb_step(
+    system: _System,
+    residual: _Residual,
+    unknowns: torch.Tensor,
+    equations: torch.Tensor,
+    status: ConvergenceStatus,
+) -> _State:
+    """Take one Newton step on the HJB equations of the unconverged games.
+
+    Args:
+        system: The discrete system.
+        residual: Its HJB equations at a fixed density.
+        unknowns: The iterate, shape `(*batch, V, Nx + 1)`.
+        equations: The equations at the iterate, of the same shape.
+        status: Status per node and scenario.
+
+    Returns:
+        The next iterate and its equations.
+    """
+    direction = system.hjb_direction(unknowns, equations)
+    iterate, residuals, _ = _damped_step(residual, direction, unknowns, equations)
+    return status.freeze(unknowns, iterate), status.freeze(equations, residuals)
+
+
+def _newton_step(
+    system: _System,
+    unknowns: torch.Tensor,
+    equations: torch.Tensor,
+    failures: torch.Tensor,
+    before: torch.Tensor,
+    status: ConvergenceStatus,
+) -> _State:
+    """Take one Newton step on the coupled equations of the unconverged games.
+
+    Args:
+        system: The discrete system.
+        unknowns: The iterate, shape `(*batch, V, Nx + 1)`.
+        equations: The equations at the iterate, of the same shape.
+        failures: Number of failed line searches, shape `(*batch, V)`.
+        before: Number of iterations before the handover to the policy
+            iteration, of the same shape.
+        status: Status per node and scenario.
+
+    Returns:
+        The next iterate, its equations, and the two counts.
+    """
+    direction = _direction(system.equations, unknowns, equations)
+    iterate, residuals, found = _damped_step(
+        system.equations, direction, unknowns, equations
+    )
+    running = ~status.converged
+    return (
+        status.freeze(unknowns, iterate),
+        status.freeze(equations, residuals),
+        failures + (running & ~found),
+        before + (running & ~_handed_over(failures)),
     )
 
 
 def _policy_step(
-    system: _System, unknowns: torch.Tensor, equations: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return the policy iterate after `unknowns`, and its equations.
+    system: _System,
+    unknowns: torch.Tensor,
+    equations: torch.Tensor,
+    status: ConvergenceStatus,
+) -> _State:
+    """Take one policy iteration on the unconverged games.
 
     The HJB equation is linearised at `unknowns` with the coupling cost
     frozen at the stationary density of their policy, and the full step is
     taken.
+
+    Returns:
+        The next iterate and its equations.
     """
-    step = unknowns + system.hjb_direction(unknowns, equations)
-    return step, system.equations(step)
+    iterate = unknowns + system.hjb_direction(unknowns, equations)
+    return (
+        status.freeze(unknowns, iterate),
+        status.freeze(equations, system.equations(iterate)),
+    )
