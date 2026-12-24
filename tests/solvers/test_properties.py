@@ -11,7 +11,9 @@ any guess of the density the density keeps its mass and its sign too, and
 it starts at the initial density. A new solver of a `FiniteHorizonProblem`
 of independent nodes joins `SOLVERS`.
 `GaussSeidelSolver` needs a network, and `test_gauss_seidel.py` checks the
-same properties on networks.
+same properties on networks. `ContinuationSolver` needs a batch dimension
+and solves its points one from another, so `test_continuation.py` checks it
+against a loop over the points.
 """
 
 from dataclasses import replace

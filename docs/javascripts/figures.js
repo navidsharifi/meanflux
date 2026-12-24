@@ -2530,6 +2530,228 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* Continuation: two passes over a game with three equilibria.         */
+  /* ------------------------------------------------------------------ */
+
+  /** Indices of the points of a pass in the order in which it visits them. */
+  function passOrder(count, reverse) {
+    return Array.from({ length: count }, (unused, step) => (reverse ? count - 1 - step : step));
+  }
+
+  /**
+   * Split the curve of equilibria, sampled by increasing mean, where it
+   * turns. A part on which the target falls holds the middle equilibria.
+   */
+  function curveBranches(curve) {
+    const branches = [];
+    for (let index = 0; index + 1 < curve.mean.length; index += 1) {
+      const middle = curve.target[index + 1] < curve.target[index];
+      let branch = branches[branches.length - 1];
+      if (!branch || branch.middle !== middle) {
+        branch = { middle, points: [[curve.target[index], curve.mean[index]]] };
+        branches.push(branch);
+      }
+      branch.points.push([curve.target[index + 1], curve.mean[index + 1]]);
+    }
+    return branches;
+  }
+
+  /** Smallest and largest iteration count of a pass, the given steps left out. */
+  function iterationRange(iterations, order, skipped) {
+    const counts = order.filter((unused, step) => !skipped.includes(step)).map((index) => iterations[index]);
+    return [Math.min(...counts), Math.max(...counts)];
+  }
+
+  function renderContinuation(container, data) {
+    const passes = data.passes;
+    const targets = data.targets;
+    const count = targets.length;
+    const orders = passes.map((pass) => passOrder(count, pass.reverse));
+    const colours = ["var(--mf-series-0)", "var(--mf-series-1)"];
+    const bar = html("div", { class: "mf-toolbar" }, container);
+    html("span", { class: "mf-toolbar__label" }, bar, "Pass");
+    const group = html("div", { class: "mf-segmented", role: "group", "aria-label": "Pass" }, bar);
+    const choices = passes.map((pass, index) => button(group, pass.name, () => choose(index, null), index === 0));
+    const legend = html("div", { class: "mf-legend mf-legend--wide" }, container);
+    passes.forEach((pass, index) => {
+      const key = html("span", { class: "mf-key mf-key--series" }, legend, `${pass.name} pass`);
+      key.style.setProperty("--mf-series", colours[index]);
+    });
+    const coldKey = html("span", { class: "mf-key mf-key--series" }, legend, "without a guess");
+    coldKey.style.setProperty("--mf-series", "var(--md-default-fg-color--lighter)");
+    html("span", { class: "mf-key mf-key--exact" }, legend, "closed form, middle equilibrium dashed");
+    const layout = html("div", { class: "mf-split" }, container);
+    const facts = html("div", { class: "mf-facts" }, container);
+    const tip = tooltip(container);
+    const [width, height] = [340, 260];
+    const [left, right, top, bottom] = [40, 10, 26, 40];
+
+    function panel(title, axis) {
+      const chart = svg("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": title, class: "mf-svg" }, html("div", {}, layout));
+      const heading = svg("text", { x: left, y: top - 12, class: "mf-axis-label" }, chart);
+      heading.textContent = title;
+      const label = svg("text", { x: (left + width - right) / 2, y: height - 4, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+      label.textContent = axis;
+      return chart;
+    }
+
+    function path(pairs, x, y) {
+      return pairs.map(([first, second], order) => `${order ? "L" : "M"}${x(first).toFixed(1)},${y(second).toFixed(1)}`).join("");
+    }
+
+    // Left: the mean of the stationary density against the target.
+    const meanHigh = Math.ceil(Math.max(...data.curve.mean.map(Math.abs)));
+    const xTarget = (value) => left + ((width - left - right) * (value - targets[0])) / (targets[count - 1] - targets[0]);
+    const yMean = (value) => height - bottom - ((height - top - bottom) * (value + meanHigh)) / (2 * meanHigh);
+    const diagram = panel("mean of the stationary density", "target of the Hamiltonian");
+    for (let tick = -meanHigh; tick <= meanHigh; tick += 1) {
+      svg("line", { x1: left, x2: width - right, y1: yMean(tick), y2: yMean(tick), class: "mf-grid" }, diagram);
+      const label = svg("text", { x: left - 6, y: yMean(tick), class: "mf-axis-label", "text-anchor": "end", dy: "0.35em" }, diagram);
+      label.textContent = String(tick);
+    }
+    for (let tick = Math.ceil(targets[0]); tick <= targets[count - 1]; tick += 2) {
+      const label = svg("text", { x: xTarget(tick), y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, diagram);
+      label.textContent = String(tick);
+    }
+    data.folds.forEach((fold) => {
+      svg("line", { x1: xTarget(fold), x2: xTarget(fold), y1: top, y2: height - bottom, class: "mf-guide" }, diagram);
+    });
+    const foldLabel = svg("text", { x: xTarget(data.folds[1]) + 4, y: height - bottom - 6, class: "mf-axis-label" }, diagram);
+    foldLabel.textContent = "fold";
+    curveBranches(data.curve).forEach((branch) => {
+      const line = svg("path", { d: path(branch.points, xTarget, yMean), class: "mf-line mf-line--exact" }, diagram);
+      if (!branch.middle) line.style.strokeDasharray = "none";
+    });
+    data.cold.mean.forEach((mean, index) => {
+      svg("circle", { cx: xTarget(targets[index]), cy: yMean(mean), r: 2.6, class: "mf-ring", style: "stroke: var(--md-default-fg-color--lighter)" }, diagram);
+    });
+    const trails = passes.map((pass, index) => svg("path", { class: "mf-line mf-line--series", style: `stroke: ${colours[index]}` }, diagram));
+    const dots = passes.map((pass, index) =>
+      pass.mean.map((mean, point) => svg("circle", { cx: xTarget(targets[point]), cy: yMean(mean), r: 2.6, style: `fill: ${colours[index]}` }, diagram))
+    );
+    const cursor = svg("circle", { r: 6.5, class: "mf-ring" }, diagram);
+
+    // Right: the densities of both passes at the target of the cursor.
+    const points = gridPoints(data.lower, data.upper, data.size);
+    const rows = passes.flatMap((pass) => pass.density);
+    const [xLow, xHigh] = densityBand(points, rows, 0.002);
+    const densityTicks = linearTicks(Math.max(...rows.flat()));
+    const densityHigh = densityTicks[densityTicks.length - 1];
+    const xDensity = (value) => left + ((width - left - right) * (value - xLow)) / (xHigh - xLow);
+    const yDensity = (value) => height - bottom - ((height - top - bottom) * value) / densityHigh;
+    const shown = points.map((x, point) => [x, point]).filter(([x]) => x >= xLow && x <= xHigh);
+    const densityChart = panel("stationary density m(x) of both passes", "inventory x");
+    densityTicks.forEach((tick) => {
+      svg("line", { x1: left, x2: width - right, y1: yDensity(tick), y2: yDensity(tick), class: "mf-grid" }, densityChart);
+      const label = svg("text", { x: left - 6, y: yDensity(tick), class: "mf-axis-label", "text-anchor": "end", dy: "0.35em" }, densityChart);
+      label.textContent = format(tick);
+    });
+    for (let tick = Math.ceil(xLow); tick <= xHigh; tick += 1) {
+      const label = svg("text", { x: xDensity(tick), y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, densityChart);
+      label.textContent = String(tick);
+    }
+    const curves = passes.map((pass, index) => svg("path", { class: "mf-line mf-line--series", style: `stroke: ${colours[index]}` }, densityChart));
+
+    // The step after which each pass leaves its branch: the largest change of the mean.
+    const jumps = passes.map((pass, index) => {
+      const changes = orders[index].slice(1).map((point, step) => Math.abs(pass.mean[point] - pass.mean[orders[index][step]]));
+      return changes.indexOf(Math.max(...changes)) + 1;
+    });
+
+    function describe(point) {
+      const equilibria = data.roots[point].length;
+      return [
+        `target ${format(targets[point], 2)}: ${equilibria} ${equilibria === 1 ? "equilibrium" : "equilibria"} at ${data.roots[point].map((root) => format(root, 3)).join(", ")}`,
+        ...passes.map((pass) => `${pass.name} pass: mean ${format(pass.mean[point], 3)}, ${pass.iterations[point]} iterations`),
+        `without a guess: mean ${format(data.cold.mean[point], 3)}, ${data.cold.iterations[point]} iterations`,
+      ];
+    }
+
+    let chosen = 0;
+    let step = 0;
+    let clock = 0;
+
+    function paint() {
+      const order = orders[chosen];
+      const point = order[step];
+      const other = 1 - chosen;
+      trails.forEach((trail, index) => {
+        const visited = index === chosen ? order.slice(0, step + 1) : [];
+        trail.setAttribute("d", path(visited.map((item) => [targets[item], passes[index].mean[item]]), xTarget, yMean));
+      });
+      dots.forEach((row, index) => row.forEach((dot, item) => {
+        const visited = index === chosen && orders[index].indexOf(item) <= step;
+        dot.style.opacity = visited ? "1" : "0.3";
+      }));
+      cursor.setAttribute("cx", xTarget(targets[point]));
+      cursor.setAttribute("cy", yMean(passes[chosen].mean[point]));
+      cursor.style.stroke = colours[chosen];
+      passes.forEach((pass, index) => {
+        curves[index].setAttribute("d", path(shown.map(([x, item]) => [x, pass.density[point][item]]), xDensity, yDensity));
+        curves[index].style.strokeDasharray = index === chosen ? "none" : "5 4";
+        curves[index].style.opacity = index === chosen ? "1" : "0.75";
+      });
+      const gap = Math.abs(passes[chosen].mean[point] - passes[other].mean[point]);
+      const [low, high] = iterationRange(passes[chosen].iterations, order, [0, jumps[chosen]]);
+      facts.replaceChildren(
+        ...[
+          `target ${format(targets[point], 2)}, ${data.roots[point].length === 1 ? "one equilibrium" : `${data.roots[point].length} equilibria`}`,
+          `${passes[chosen].name} mean ${format(passes[chosen].mean[point], 3)}, ${passes[other].name} mean ${format(passes[other].mean[point], 3)}`,
+          gap > 1e-3 ? `the passes differ by ${format(gap, 3)}` : "the passes agree",
+          `${passes[chosen].iterations[point]} iterations here, ${low} to ${high} along the branch, ${passes[chosen].iterations[order[jumps[chosen]]]} after the fold`,
+        ].map((text) => html("span", {}, null, text))
+      );
+    }
+
+    function nearest(event) {
+      const box = diagram.getBoundingClientRect();
+      const drawn = ((event.clientX - box.left) / box.width) * width;
+      const distances = targets.map((target) => Math.abs(xTarget(target) - drawn));
+      return distances.indexOf(Math.min(...distances));
+    }
+
+    diagram.addEventListener("pointermove", (event) => tip.show(describe(nearest(event)), event.clientX, event.clientY));
+    diagram.addEventListener("pointerleave", () => tip.hide());
+    diagram.addEventListener("click", (event) => choose(chosen, nearest(event)));
+    densityChart.addEventListener("pointermove", (event) => tip.show(describe(orders[chosen][step]), event.clientX, event.clientY));
+    densityChart.addEventListener("pointerleave", () => tip.hide());
+
+    const pace = 0.24;
+    const hold = 1.6;
+    function tick(seconds) {
+      clock += seconds;
+      if (step + 1 < count) {
+        if (clock < pace) return;
+        clock = 0;
+        step += 1;
+      } else {
+        if (clock < hold) return;
+        clock = 0;
+        step = 0;
+        chosen = 1 - chosen;
+        press(choices, chosen);
+      }
+      paint();
+    }
+
+    const state = animate(container, tick);
+    const relabel = playButton(bar, state);
+    /** Show a pass at a point, the one under the cursor when `point` is null. */
+    function choose(index, point) {
+      state.playing = false;
+      relabel();
+      const target = point === null ? orders[chosen][step] : point;
+      chosen = index;
+      step = orders[chosen].indexOf(target);
+      clock = 0;
+      press(choices, chosen);
+      paint();
+    }
+
+    paint();
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Mounting                                                            */
   /* ------------------------------------------------------------------ */
 
@@ -2540,6 +2762,7 @@
     "benchmarks-summary": renderBenchmarkSummary,
     "benchmarks-systems": (container, data) => scalingChart(container, data, "systems"),
     "benchmarks-tiles": renderBenchmarkTiles,
+    continuation: renderContinuation,
     coupling: renderCoupling,
     "coupling-congestion": renderCouplingCongestion,
     ergodic: renderErgodic,
@@ -2606,6 +2829,9 @@
       densityBand,
       newsvendorGap,
       nodeLabel,
+      passOrder,
+      curveBranches,
+      iterationRange,
     };
   } else if (typeof document$ !== "undefined") {
     document$.subscribe(mountAll);

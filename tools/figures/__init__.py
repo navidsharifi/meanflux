@@ -23,6 +23,7 @@ from typing import Any
 
 from tools.figures import (
     benchmarks,
+    continuation,
     coupling,
     ergodic,
     hamiltonians,
@@ -41,6 +42,7 @@ OUTPUT = Path("docs/assets/figures")
 
 FIGURES: dict[str, Callable[[], dict[str, Any]]] = {
     "benchmarks": benchmarks.figure,
+    "continuation": continuation.figure,
     "coupling": coupling.figure,
     "ergodic": ergodic.figure,
     "hamiltonians": hamiltonians.figure,

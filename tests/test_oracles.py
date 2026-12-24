@@ -29,6 +29,7 @@ from tests.oracles import (
     exact_partial_moment,
     gaussian_density,
     gaussian_partial_moment,
+    saturating_target_at_mean,
     saturating_target_equilibria,
     saturating_target_folds,
     simulate_firms,
@@ -469,6 +470,43 @@ def test_the_saturating_game_at_the_target_zero_is_symmetric() -> None:
     assert lower.ergodic_constant == pytest.approx(upper.ergodic_constant, abs=1e-14)
     # A firm at the middle equilibrium pays less in the long run.
     assert middle.ergodic_constant < upper.ergodic_constant
+
+
+@pytest.mark.parametrize("target", [-3.5, -1.0, 0.0, 0.5, 2.7, 4.0])
+def test_the_target_at_the_mean_of_an_equilibrium_is_its_target(target: float) -> None:
+    shape = {key: SATURATING_TARGET_GAME[key] for key in FOLD_KEYS}
+
+    for solution in saturating_target_equilibria(
+        target=target, **SATURATING_TARGET_GAME
+    ):
+        found = saturating_target_at_mean(solution.mean, **shape)
+        assert found == pytest.approx(target, abs=1e-12)
+
+
+def test_the_curve_of_equilibria_turns_at_the_folds() -> None:
+    shape = {key: SATURATING_TARGET_GAME[key] for key in FOLD_KEYS}
+    lower, upper = folds()
+    h, kappa = shape["deviation_cost"], shape["coupling_deviation_cost"]
+    # The mean of the equilibrium at a fold, from the saturation of
+    # `saturating_target_folds`.
+    saturation = math.sqrt(
+        1.0 - (h + kappa) / (kappa * shape["amplitude"] * shape["steepness"])
+    )
+    turn = math.atanh(saturation) / shape["steepness"]
+    means = torch.linspace(-3.0, 3.0, 601, dtype=torch.float64).tolist()
+    targets = torch.tensor(
+        [saturating_target_at_mean(mean, **shape) for mean in means],
+        dtype=torch.float64,
+    )
+    inside = torch.tensor([abs(mean) < turn for mean in means])
+
+    # The lower fold is reached at the positive turning mean: the curve
+    # decreases between the two turning means and increases outside.
+    assert saturating_target_at_mean(turn, **shape) == pytest.approx(lower, abs=1e-12)
+    assert saturating_target_at_mean(-turn, **shape) == pytest.approx(upper, abs=1e-12)
+    rising = targets.diff() > 0.0
+    assert bool((~rising[inside[:-1] & inside[1:]]).all())
+    assert bool(rising[~inside[:-1] & ~inside[1:]].all())
 
 
 @pytest.mark.parametrize("target", [-5.0, 0.0, 0.3, 5.0])

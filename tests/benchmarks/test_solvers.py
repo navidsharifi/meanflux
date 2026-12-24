@@ -28,6 +28,12 @@ The workload of `GaussSeidelSolver` on an ergodic network is two sweeps over
 the same distribution network of 7 nodes, with 16 scenarios on 201 grid
 points, each level solved by two iterations of each stage of
 `ErgodicSolver`, without a host read.
+
+The workload of `ContinuationSolver` is the congestion game with 4
+congestion costs as the points of one sequence, each point solved from the
+density of the point before by two iterations of each stage of
+`ErgodicSolver`, without a host read. The points are solved one after
+another, so the time grows with their number on every device.
 """
 
 from typing import Any
@@ -36,6 +42,7 @@ import pytest
 import torch
 
 from meanflux import (
+    ContinuationSolver,
     ErgodicProblem,
     ErgodicSolver,
     FiniteHorizonProblem,
@@ -197,9 +204,11 @@ def test_gauss_seidel_solver(guarded_benchmark: GuardedBenchmark) -> None:
 ERGODIC_SCENARIOS = 16
 
 
-def congestion_problem(device: str) -> ErgodicProblem:
+def congestion_problem(
+    device: str, scenarios: int = ERGODIC_SCENARIOS
+) -> ErgodicProblem:
     """Return the ergodic game of the workload, one scenario per congestion cost."""
-    costs = torch.linspace(0.5, 4.0, ERGODIC_SCENARIOS, dtype=torch.float64)[:, None]
+    costs = torch.linspace(0.5, 4.0, scenarios, dtype=torch.float64)[:, None]
     return ErgodicProblem(
         hamiltonian=OrderRateHamiltonian(1.0, 0.5, 4.0, dtype=torch.float64),
         grid=Grid(lower=-6.0, upper=8.0, size=GRID),
@@ -258,3 +267,15 @@ def test_gauss_seidel_solver_on_an_ergodic_network(
     result = guarded_benchmark(lambda: solver.solve(problem), host_syncs=0)
 
     assert result.density.shape == (NETWORK_SCENARIOS, 7, GRID)
+
+
+CONTINUATION_POINTS = 4
+
+
+def test_continuation_solver(guarded_benchmark: GuardedBenchmark) -> None:
+    problem = congestion_problem(DEVICE, CONTINUATION_POINTS)
+    solver = ContinuationSolver(ErgodicSolver(max_iter=2, tol=1e-300, check_interval=5))
+
+    result = guarded_benchmark(lambda: solver.solve(problem), host_syncs=0)
+
+    assert result.density.shape == (CONTINUATION_POINTS, 1, GRID)

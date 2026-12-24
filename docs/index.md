@@ -142,7 +142,10 @@ Every figure on this site is drawn in the browser from data that
     game by Newton's method on the value, the stationary density and the
     ergodic constant, with the `cuda_graph` option of the fixed point. All
     three stop on the residual of the discrete system and freeze each
-    scenario once it converges.
+    scenario once it converges. `ContinuationSolver` follows an equilibrium
+    along a sequence of games, each solved from the density of the one
+    before, and two passes in opposite directions detect several
+    equilibria.
 
     [:octicons-arrow-right-24: `meanflux.solvers`](api/solvers.md)
 
