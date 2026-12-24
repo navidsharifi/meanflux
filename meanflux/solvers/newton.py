@@ -154,7 +154,6 @@ from functools import partial
 import torch
 import torch.nn.functional as F
 
-from meanflux.core._cuda_graphs import capturable, capture_block
 from meanflux.core._transforms import transform_active
 from meanflux.core._truncation import warn_if_truncated
 from meanflux.core._validation import positive_float, validate_count
@@ -169,6 +168,7 @@ from meanflux.numerics._tridiagonal_factorization import (
 )
 from meanflux.numerics._tridiagonal_product import transposed_product
 from meanflux.numerics.operators import one_sided_differences, upwind_generator
+from meanflux.solvers._blocks import iterate_in_blocks
 from meanflux.solvers._chunks import solve_in_chunks
 from meanflux.solvers._line_search import armijo_index
 from meanflux.solvers._scheme import _Scheme
@@ -361,51 +361,23 @@ class NewtonSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
         """Solve every scenario of `problem` at once.
 
         The iterations run in blocks of `check_interval`, each followed by a
-        checkpoint. With `cuda_graph`, the second full block is captured and
-        every later full block is a replay of that graph.
+        checkpoint (`iterate_in_blocks`).
         """
         scheme = _Scheme.of(problem, newton_iterations=self.newton_iterations)
-        held = scheme.start_density()
-        value = scheme.hjb_sweep(scheme.cost(held))
-        density = scheme.fokker_planck_sweep(value)
-        state = (value, density, _equations(scheme, value, density))
-        del held, value, density
-        status = ConvergenceStatus.start(_residual(*state), tol=self.tol)
-        step = partial(
-            _step,
-            scheme,
-            scheme.stacked(_STEP_LENGTHS),
-            gmres_iterations=self.gmres_iterations,
+        state, status, _, _ = iterate_in_blocks(
+            partial(
+                _step,
+                scheme,
+                scheme.stacked(_STEP_LENGTHS),
+                gmres_iterations=self.gmres_iterations,
+            ),
+            _residual,
+            partial(self._start, scheme),
+            max_iter=self.max_iter,
+            tol=self.tol,
+            check_interval=self.check_interval,
+            cuda_graph=self.cuda_graph,
         )
-        graph: torch.cuda.CUDAGraph | None = None
-        for start in range(0, self.max_iter, self.check_interval):
-            count = min(self.check_interval, self.max_iter - start)
-            full = count == self.check_interval
-            if (
-                graph is None
-                and full
-                and start > 0
-                and self.cuda_graph
-                and capturable(*state)
-            ):
-                graph = capture_block(
-                    step,
-                    _residual,
-                    state,
-                    status,
-                    count=self.check_interval,
-                    tol=self.tol,
-                )
-            if graph is not None and full:
-                graph.replay()
-            else:
-                for _ in range(count):
-                    state = step(*state, status)
-                    status = status.update(_residual(*state), tol=self.tol)
-            if status.should_stop(
-                start + count - 1, check_interval=self.check_interval
-            ):
-                break
         value, density, _ = state
         dtype = problem.initial_density.dtype
         return FiniteHorizonResult(
@@ -418,6 +390,13 @@ class NewtonSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
                 residual=status.residual.amax(dim=-1),
             ),
         )
+
+    def _start(self, scheme: _Scheme) -> tuple[_State, ConvergenceStatus]:
+        """Return the first iterate, with its density and equations, and its status."""
+        value = scheme.hjb_sweep(scheme.cost(scheme.start_density()))
+        density = scheme.fokker_planck_sweep(value)
+        state = (value, density, _equations(scheme, value, density))
+        return state, ConvergenceStatus.start(_residual(*state), tol=self.tol)
 
 
 @dataclass(frozen=True)
@@ -685,6 +664,6 @@ def _line_search(
             for index in range(_STEP_LENGTHS)
         ]
     )
-    chosen = armijo_index(merit, merits, lengths)
+    chosen, _ = armijo_index(merit, merits, lengths)
     index = chosen.reshape(1, *chosen.shape, 1, 1).expand(1, *value.shape)
     return values.gather(0, index).squeeze(0), densities.gather(0, index).squeeze(0)

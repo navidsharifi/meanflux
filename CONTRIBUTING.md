@@ -45,6 +45,11 @@ Tests marked `gpu` run only when a CUDA device is present. The hosted CI
 runners have none, so please run `pytest -m gpu` locally if your change
 touches tensor code and you have a GPU.
 
+CI computes the figures and builds the site with the `docs` extra only, as
+the deployment from `main` does. A figure, and every function of `tests/`
+that it calls, may therefore use PyTorch, MeanFlux and the standard library,
+but no package of the `dev` extra.
+
 ## Design rules
 
 These rules keep the library fast and easy to extend. Several of them are
