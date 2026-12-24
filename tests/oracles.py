@@ -613,6 +613,29 @@ def ergodic_linear_quadratic_equilibrium(
     )
 
 
+def _bisect(function: Callable[[float], float], left: float, right: float) -> float:
+    """Return a root of `function` in a cell at whose ends it changes sign.
+
+    The cell is halved until its midpoint is one of its ends in floating
+    point, about 50 times for a cell of width $10^{-3}$. A zero at the left
+    end is returned as it is.
+    """
+    start = function(left)
+    if start == 0.0:
+        return left
+    while True:
+        middle = 0.5 * (left + right)
+        if middle in (left, right):
+            return middle
+        value = function(middle)
+        if value == 0.0:
+            return middle
+        if (value < 0.0) == (start < 0.0):
+            left = middle
+        else:
+            right = middle
+
+
 def saturating_target_equilibria(
     *,
     ordering_cost: float,
@@ -653,9 +676,11 @@ def saturating_target_equilibria(
     Bardi and Fischer (2019).
 
     The roots are bracketed by the sign changes of the equation on 4,000
-    cells of the interval that holds them and refined by Brent's method.
-    Two roots within one cell show no sign change and are missed, so a
-    target has to keep a distance of about $10^{-5}$ from a fold.
+    cells of the interval that holds them and refined by bisection down to
+    rounding. Two roots within one cell show no sign change and are missed,
+    so a target has to keep a distance of about $10^{-5}$ from a fold. The
+    function needs no SciPy, since the documentation build, which does not
+    install it, calls it for the continuation figure.
 
     References:
         S. Friedli and Y. Velenik (2017). *Statistical Mechanics of Lattice
@@ -680,8 +705,6 @@ def saturating_target_equilibria(
     Returns:
         The equilibria, one or three, in the order of their means.
     """
-    from scipy import optimize
-
     c, h, kappa = ordering_cost, deviation_cost, coupling_deviation_cost
     diffusion = 0.5 * volatility * volatility
     curvature = math.sqrt(c * (h + kappa))
@@ -700,7 +723,7 @@ def saturating_target_equilibria(
     ]
     values = [equation(node) for node in nodes]
     means = [
-        float(optimize.brentq(equation, left, right, xtol=1e-15, rtol=1e-15))
+        _bisect(equation, left, right)
         for left, right, before, after in zip(
             nodes[:-1], nodes[1:], values[:-1], values[1:], strict=True
         )
@@ -761,6 +784,42 @@ def saturating_target_folds(
         - (h + kappa) * math.atanh(saturation) / steepness
     ) / h
     return -fold, fold
+
+
+def saturating_target_at_mean(
+    mean: float,
+    *,
+    deviation_cost: float,
+    coupling_deviation_cost: float,
+    amplitude: float,
+    steepness: float,
+) -> float:
+    r"""Return the target whose saturating game has an equilibrium of a given mean.
+
+    The equation of `saturating_target_equilibria` solved for the target,
+
+    $$
+    \bar x(\mu) = \frac{(c_h + \kappa) \, \mu
+        - \kappa \, a \tanh(\gamma \mu)}{c_h} .
+    $$
+
+    Every mean belongs to one target, so the equilibria of all targets lie
+    on the curve $\mu \mapsto \bar x(\mu)$. With three equilibria it
+    decreases between the means of the two folds, which are the middle
+    equilibria, and increases outside.
+
+    Args:
+        mean: Mean $\mu$ of the stationary density.
+        deviation_cost: Cost $c_h > 0$ of the Hamiltonian's deviation.
+        coupling_deviation_cost: Cost $\kappa \ge 0$ of the coupling.
+        amplitude: Largest target $a > 0$ of the coupling.
+        steepness: Slope $\gamma > 0$ of the target.
+
+    Returns:
+        The target $\bar x$ of the Hamiltonian.
+    """
+    h, kappa = deviation_cost, coupling_deviation_cost
+    return ((h + kappa) * mean - kappa * amplitude * math.tanh(steepness * mean)) / h
 
 
 def tridiagonal_system(

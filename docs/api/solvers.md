@@ -16,6 +16,7 @@ also available from the package root.
 | `FixedPointSolver` | `FiniteHorizonProblem` | damped fixed-point iteration on the density trajectory |
 | `NewtonSolver` | `FiniteHorizonProblem` | Newton's method on the HJB equations of all time steps, with the density eliminated and each step computed by GMRES |
 | `ErgodicSolver` | `ErgodicProblem` | Newton's method on the value, the stationary density and the ergodic constant, then policy iteration for the scenarios it leaves unsolved |
+| `ContinuationSolver` | either problem | natural-parameter continuation along one batch dimension, around one of the solvers above |
 
 <div class="mf-figure" data-figure="solvers" data-src="../../assets/figures/solvers.json"></div>
 <p class="mf-caption"><code>FixedPointSolver</code> on the mean-target game
@@ -172,6 +173,8 @@ and the guess then decides which one a solve returns. The test suite
 checks this on a stationary game with three equilibria in closed form.
 From a guess next to each of them `ErgodicSolver` returns that one, at
 first order in $h$, and from the uniform density it returns the middle one.
+[`ContinuationSolver`](#continuation) passes the density on from one game
+to the next, which follows an equilibrium along a sequence of games.
 
 ## Fixed-point iteration
 
@@ -325,3 +328,61 @@ move in time.</p>
     options:
       members:
         - ErgodicSolver
+
+## Continuation
+
+`ContinuationSolver` wraps one of the solvers above and follows an
+equilibrium while a parameter of the game changes, by natural-parameter
+continuation (Allgower and Georg, 1990). The sequence of games is one batch
+dimension `dim` of the problem. Each point is solved from the density of
+the point before, and the other batch dimensions remain scenarios, each
+followed on its own.
+
+```python
+strengths = torch.linspace(0.0, 4.0, 33, dtype=torch.float64)
+problem = ErgodicProblem(..., coupling_cost=LocalCouplingCost(strengths[:, None]))
+solver = ErgodicSolver(tol=1e-10)
+forward = ContinuationSolver(solver).solve(problem)
+backward = ContinuationSolver(solver, reverse=True).solve(problem)
+```
+
+Two passes in opposite directions detect several equilibria. Where they
+return different densities for one point, the game has at least two
+equilibria there. Where they agree nothing is proved, since a branch that
+neither pass reaches stays unseen.
+
+<div class="mf-figure" data-figure="continuation" data-src="../../assets/figures/continuation.json"></div>
+<p class="mf-caption">A stationary game whose coupling is not monotone,
+followed over 33 targets of the Hamiltonian by
+<code>ContinuationSolver</code> around <code>ErgodicSolver</code>, computed
+with MeanFlux at build time. The firms are drawn to a target that saturates
+in the mean of the population, and the means of the equilibria are known in
+closed form, one outside the two folds and three between them. The forward
+pass stays on the lowest equilibrium until that branch ends at the upper
+fold and then moves to the other branch. The reverse pass stays on the
+highest one down to the lower fold. Between the folds the passes differ,
+and this hysteresis is the evidence of several equilibria. The rings are
+the same targets solved as one batch without a guess. Several of them lie
+on the middle equilibrium, which neither pass returns. Choose a pass, play
+the animation, click a target, and hover for values.</p>
+
+| A pass over the points | Behaviour |
+| --- | --- |
+| Points | the indices of the batch dimension `dim`, in order, or from the last one with `reverse=True` |
+| Guess | the density of the point before. The `density_guess` of the problem starts the first point only |
+| Result | that of the wrapped solver with the batch shape of the problem, and a status per point and scenario |
+| Cost | one solve of the wrapped solver per point, one after another |
+| Peak memory | the outputs of every point, the density of one point, and the peak of one point solve |
+| Host reads | those of the wrapped solver, none added |
+| Gradients | the guess is not detached, so a point is differentiated through the points before it |
+
+A point on the branch of the point before starts next to its equilibrium.
+In the figure such a point takes 2 to 6 iterations of `ErgodicSolver`. The
+guess of the point after a fold lies on a branch that has ended. Newton's
+method then uses its whole budget, and the policy iteration solves the
+point afterwards.
+
+::: meanflux.solvers.continuation
+    options:
+      members:
+        - ContinuationSolver

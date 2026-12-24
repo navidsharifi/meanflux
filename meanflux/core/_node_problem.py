@@ -11,7 +11,8 @@ through `_num_independent_nodes`, adds its own functions on the grid
 through `_on_grid`, names its paths in time through `_paths` and its
 trajectories through `_trajectories`, and adds its own value checks through
 `_check_values`. `_node_tensors` selects nodes, as `_scenario_tensors`
-selects scenarios, for solves of part of a network.
+selects scenarios, for solves of part of a network, and `_tensors_along`
+puts one batch dimension first, for solves of a sequence of problems.
 
 Four kinds of tensors carry the node dimension $V$. A coefficient per node
 has shape `(*batch, V)`, a path in time `(*batch, V, T)` with `T` one of
@@ -153,31 +154,51 @@ class _NodeProblem(nn.Module):
             },
         }
 
-    def _scenario_tensors(self) -> dict[str, torch.Tensor]:
-        """Return every batched tensor with its batch flattened to one dimension.
+    def _broadcast_tensors(self) -> dict[str, torch.Tensor]:
+        """Return every batched tensor broadcast to `batch_shape`, as views.
 
-        Each tensor with a batch shape is broadcast to `batch_shape`, which
-        is flattened to a leading dimension of `batch_shape.numel()`
-        scenarios, so that a slice of that dimension selects scenarios. The
-        keys are those of `named_parameters` and `named_buffers`, the form
-        that `torch.func.functional_call` takes. Tensors without a batch
-        shape broadcast against any selection and are left out. A tensor
-        that broadcasts over part of the batch is copied, which costs at
-        most one function on the grid per scenario.
+        The keys are those of `named_parameters` and `named_buffers`, the
+        form that `torch.func.functional_call` takes. Tensors without a
+        batch shape broadcast against any selection of the batch and are
+        left out.
         """
         batch_shape = self.batch_shape
         tensors = self._tensors()
-        flattened = {}
-        for name, shape in self._batch_shapes().items():
-            if not shape:
-                continue
-            event = tensors[name].shape[len(shape) :]
-            flattened[name] = (
-                tensors[name]
-                .expand(*batch_shape, *event)
-                .reshape(batch_shape.numel(), *event)
-            )
-        return flattened
+        return {
+            name: tensors[name].expand(*batch_shape, *tensors[name].shape[len(shape) :])
+            for name, shape in self._batch_shapes().items()
+            if shape
+        }
+
+    def _scenario_tensors(self) -> dict[str, torch.Tensor]:
+        """Return every batched tensor with its batch flattened to one dimension.
+
+        The tensors of `_broadcast_tensors` with `batch_shape` flattened to
+        a leading dimension of `batch_shape.numel()` scenarios, so that a
+        slice of that dimension selects scenarios. A tensor that broadcasts
+        over part of the batch is copied, which costs at most one function
+        on the grid per scenario.
+        """
+        batch = len(self.batch_shape)
+        return {
+            name: tensor.reshape(self.batch_shape.numel(), *tensor.shape[batch:])
+            for name, tensor in self._broadcast_tensors().items()
+        }
+
+    def _tensors_along(self, dim: int) -> dict[str, torch.Tensor]:
+        """Return every batched tensor with the batch dimension `dim` first.
+
+        The tensors of `_broadcast_tensors` with one batch dimension moved
+        to the front, so that an index of that dimension selects one
+        problem of a sequence of problems. Every tensor is a view.
+
+        Args:
+            dim: A batch dimension, in `[0, len(batch_shape))`.
+        """
+        return {
+            name: tensor.movedim(dim, 0)
+            for name, tensor in self._broadcast_tensors().items()
+        }
 
     def _node_tensors(self, index: torch.Tensor) -> dict[str, torch.Tensor]:
         """Return every tensor with a node dimension at the nodes of `index`.

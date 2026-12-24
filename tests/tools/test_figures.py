@@ -16,15 +16,25 @@ import torch
 import meanflux
 from meanflux import SupplyNetwork
 from meanflux.numerics import lower_partial_moment
-from tests.instances import CONGESTION, NEWSVENDOR_NODES, newsvendor_problem
+from tests.instances import (
+    CONGESTION,
+    NEWSVENDOR_NODES,
+    SATURATING_TARGET_GAME,
+    newsvendor_problem,
+    saturating_target_problem,
+)
 from tests.oracles import (
     looped_customer_sum,
     newsvendor_stockout_probability,
     node_levels,
+    saturating_target_at_mean,
+    saturating_target_equilibria,
+    saturating_target_folds,
 )
 from tools.figures import (
     FIGURES,
     benchmarks,
+    continuation,
     coupling,
     ergodic,
     hamiltonians,
@@ -57,6 +67,9 @@ SMALL_ERGODIC = {
 """Two short horizons of the long-horizon figure on the coarse test grid, two
 grids of the convergence figure, and three cost pairs on two grids of the
 newsvendor figure."""
+SMALL_CONTINUATION = {"_TARGETS": (-4.0, 4.0, 9), "_SIZE": 81, "_CURVE_POINTS": 41}
+"""Nine targets of the continuation figure on a coarse grid, one unit apart,
+so that the folds near 2.76 lie between two of them."""
 
 
 @pytest.fixture
@@ -90,6 +103,11 @@ def test_every_figure_writes_one_json_file(
     monkeypatch.setattr(coupling, "_CONGESTION_COSTS", (2.0,))
     for name, value in SMALL_ERGODIC.items():
         monkeypatch.setattr(ergodic, name, value)
+    for name, value in SMALL_CONTINUATION.items():
+        monkeypatch.setattr(continuation, name, value)
+    # The docs workflow installs the `docs` extra only, so no figure may
+    # import SciPy, which the oracles of `tests/oracles.py` import lazily.
+    monkeypatch.setitem(sys.modules, "scipy", None)
 
     paths = render(tmp_path)
 
@@ -523,6 +541,155 @@ def test_newsvendor_gap_falls_faster_than_first_order(
         assert order == pytest.approx(
             math.log2(coarse["errors"][name] / fine["errors"][name]), abs=0.01
         )
+
+
+@pytest.fixture(scope="module")
+def continuation_figure() -> dict[str, Any]:
+    """Return the continuation figure on nine targets and a coarse grid."""
+    with pytest.MonkeyPatch.context() as patch:
+        for name, value in SMALL_CONTINUATION.items():
+            patch.setattr(continuation, name, value)
+        return continuation.figure()
+
+
+def test_continuation_figure_holds_the_two_passes_of_the_library(
+    continuation_figure: dict[str, Any],
+) -> None:
+    data = continuation_figure
+    targets = torch.linspace(-4.0, 4.0, 9, dtype=torch.float64)
+    problem = saturating_target_problem(targets.unsqueeze(-1), size=81)
+    solver = meanflux.ErgodicSolver(tol=data["tol"])
+
+    assert (data["lower"], data["upper"], data["size"]) == (-8.0, 8.0, 81)
+    assert data["game"] == SATURATING_TARGET_GAME
+    assert data["targets"] == targets.tolist()
+    assert [item["name"] for item in data["passes"]] == ["forward", "reverse"]
+    for item in data["passes"]:
+        result = meanflux.ContinuationSolver(solver, reverse=item["reverse"]).solve(
+            problem
+        )
+        assert item["converged"]
+        assert item["iterations"] == result.status.num_iterations.tolist()
+        for row, expected in zip(
+            item["density"], result.density[:, 0].tolist(), strict=True
+        ):
+            assert row == pytest.approx(expected, abs=1e-5)
+            assert problem.grid.spacing * sum(row) == pytest.approx(1.0, abs=1e-3)
+            # The density stays away from both reflecting ends.
+            assert max(row[0], row[-1]) < 1e-6
+    cold = solver.solve(problem)
+    assert data["cold"]["converged"]
+    assert data["cold"]["iterations"] == cold.status.num_iterations.tolist()
+
+
+def test_continuation_passes_differ_between_the_folds_of_the_closed_form(
+    continuation_figure: dict[str, Any],
+) -> None:
+    data = continuation_figure
+    forward, backward = data["passes"]
+    shape = {
+        name: SATURATING_TARGET_GAME[name]
+        for name in (
+            "deviation_cost",
+            "coupling_deviation_cost",
+            "amplitude",
+            "steepness",
+        )
+    }
+    lower, upper = saturating_target_folds(**shape)
+
+    assert data["folds"] == pytest.approx([lower, upper], abs=1e-5)
+    for index, target in enumerate(data["targets"]):
+        roots = [
+            item.mean
+            for item in saturating_target_equilibria(
+                target=target, **SATURATING_TARGET_GAME
+            )
+        ]
+        assert data["roots"][index] == pytest.approx(roots, abs=1e-5)
+        assert len(roots) == (3 if lower < target < upper else 1)
+        # The forward pass is on the lowest equilibrium and the reverse
+        # pass on the highest, within the error of the coarse grid
+        # (measured 3.4e-4).
+        assert forward["mean"][index] == pytest.approx(roots[0], abs=1e-3)
+        assert backward["mean"][index] == pytest.approx(roots[-1], abs=1e-3)
+    between = [index for index, roots in enumerate(data["roots"]) if len(roots) == 3]
+    assert len(between) == 5
+    # Without a guess some targets are solved at the middle equilibrium,
+    # which no pass returns.
+    middle = [
+        index
+        for index in between
+        if abs(data["cold"]["mean"][index] - data["roots"][index][1]) < 1e-3
+    ]
+    assert len(middle) >= 2
+    # A point on the branch of the point before takes few iterations.
+    assert max(forward["iterations"][1:7]) <= 6
+    assert forward["iterations"][7] > 12
+
+
+def test_continuation_curve_is_the_closed_form_of_every_equilibrium(
+    continuation_figure: dict[str, Any],
+) -> None:
+    data = continuation_figure
+    curve = data["curve"]
+    shape = {
+        name: SATURATING_TARGET_GAME[name]
+        for name in (
+            "deviation_cost",
+            "coupling_deviation_cost",
+            "amplitude",
+            "steepness",
+        )
+    }
+
+    assert len(curve["mean"]) == len(curve["target"]) == 41
+    assert curve["mean"] == sorted(curve["mean"])
+    # The curve runs from the equilibrium of the first target to that of
+    # the last one.
+    assert curve["mean"][0] == pytest.approx(data["roots"][0][0], abs=1e-5)
+    assert curve["mean"][-1] == pytest.approx(data["roots"][-1][-1], abs=1e-5)
+    assert curve["target"][0] == pytest.approx(data["targets"][0], abs=1e-4)
+    assert curve["target"][-1] == pytest.approx(data["targets"][-1], abs=1e-4)
+    for mean, target in zip(curve["mean"], curve["target"], strict=True):
+        assert target == pytest.approx(
+            saturating_target_at_mean(mean, **shape), abs=1e-4
+        )
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_browser_helpers_order_a_pass_and_split_the_curve_of_equilibria() -> None:
+    # A curve that rises, falls and rises again, as with three equilibria.
+    curve = {"mean": [-2, -1, 0, 1, 2], "target": [-3, 1, 0, -1, 3]}
+    iterations = [5, 2, 3, 90, 2]
+    check = f"""
+    const figures = require({json.dumps(str(SCRIPT))});
+    const branches = figures.curveBranches({json.dumps(curve)});
+    const iterations = {json.dumps(iterations)};
+    const order = figures.passOrder(5, true);
+    console.log(JSON.stringify([
+      figures.passOrder(3, false),
+      order,
+      branches,
+      figures.iterationRange(iterations, figures.passOrder(5, false), [0, 3]),
+      figures.iterationRange(iterations, order, [0]),
+    ]));
+    """
+
+    result = subprocess.run(
+        ["node", "-e", check], capture_output=True, encoding="utf-8", check=True
+    )
+
+    forward, backward, branches, on_branch, after_first = json.loads(result.stdout)
+    assert forward == [0, 1, 2]
+    assert backward == [4, 3, 2, 1, 0]
+    assert [branch["middle"] for branch in branches] == [False, True, False]
+    # Each part starts at the point where the part before ends.
+    assert branches[0]["points"] == [[-3, -2], [1, -1]]
+    assert branches[1]["points"] == [[1, -1], [0, 0], [-1, 1]]
+    assert branches[2]["points"] == [[-1, 1], [3, 2]]
+    assert on_branch == [2, 3]
+    assert after_first == [2, 90]
 
 
 @pytest.fixture(scope="module")

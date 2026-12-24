@@ -39,6 +39,7 @@ from torch import nn
 
 import meanflux
 from meanflux import (
+    ContinuationSolver,
     ErgodicProblem,
     ErgodicSolver,
     FiniteHorizonProblem,
@@ -266,6 +267,20 @@ def module_inputs_ergodic_problem(device: torch.device) -> list[ModuleInput]:
             ),
             desc="network-guess",
         ),
+        ModuleInput(
+            lambda: ErgodicProblem(
+                hamiltonian=OrderRateHamiltonian(
+                    *(points(value, device) for value in (1.0, 0.1, 1.0))
+                ),
+                grid=grid,
+                demand=points(2.0, device),
+                volatility=points(0.5, device),
+                coupling_cost=LocalCouplingCost(points(1.0, device)),
+                fill_factor=points(0.8, device),
+                density_guess=density_guess(2, 1, device=device),
+            ),
+            desc="sequence-parameters",
+        ),
     ]
 
 
@@ -424,7 +439,34 @@ def module_inputs_finite_horizon_problem(device: torch.device) -> list[ModuleInp
             ),
             desc="network-guess",
         ),
+        ModuleInput(
+            lambda: build(
+                LinearQuadraticHamiltonian(
+                    *(points(value, device) for value in (1.0, 0.5, 0.5))
+                ),
+                demand=nn.Parameter(torch.full((2, 1, 1), 2.0, device=device)),
+                volatility=points(0.5, device),
+                fill_factor=nn.Parameter(torch.full((2, 1, 1), 0.8, device=device)),
+                population_weight=0.5,
+                terminal_cost=nn.Parameter(
+                    torch.linspace(0.0, 1.0, 9, device=device).expand(2, 1, -1).clone()
+                ),
+                coupling_cost=MeanTargetCouplingCost(
+                    points(1.0, device), points(0.5, device)
+                ),
+                density_guess=density_guess(2, 1, 5, device=device),
+            ),
+            desc="sequence-parameters",
+        ),
     ]
+
+
+def points(value: float, device: torch.device) -> nn.Parameter:
+    """Return a coefficient of two scenarios of one node, shape `(2, 1)`.
+
+    The two scenarios are the points of a `ContinuationSolver`.
+    """
+    return nn.Parameter(torch.full((2, 1), value, device=device))
 
 
 def parameter(value: float, device: torch.device) -> nn.Parameter:
@@ -570,7 +612,34 @@ def module_inputs_gauss_seidel_solver(device: torch.device) -> list[ModuleInput]
     ]
 
 
+def module_inputs_continuation_solver(device: torch.device) -> list[ModuleInput]:
+    problems = module_inputs_finite_horizon_problem(device)
+    ergodic_problems = module_inputs_ergodic_problem(device)
+    return [
+        ModuleInput(
+            lambda: ContinuationSolver(FixedPointSolver(relaxation=0.5, max_iter=2)),
+            forward_input=(problems[9].constructor(),),
+            desc="every-coefficient-a-parameter",
+        ),
+        ModuleInput(
+            lambda: ContinuationSolver(
+                NewtonSolver(max_iter=2, gmres_iterations=2), dim=-1, reverse=True
+            ),
+            forward_input=(problems[1].constructor(),),
+            desc="reverse",
+        ),
+        ModuleInput(
+            lambda: ContinuationSolver(ErgodicSolver(max_iter=2)),
+            forward_input=(ergodic_problems[6].constructor(),),
+            desc="ergodic-every-coefficient-a-parameter",
+        ),
+    ]
+
+
 module_db: list[ModuleInfo] = [
+    ModuleInfo(
+        ContinuationSolver, module_inputs_func=module_inputs_continuation_solver
+    ),
     ModuleInfo(ErgodicProblem, module_inputs_func=module_inputs_ergodic_problem),
     ModuleInfo(ErgodicSolver, module_inputs_func=module_inputs_ergodic_solver),
     ModuleInfo(

@@ -14,7 +14,7 @@ part of the public interface when it is listed in the `__all__` of
 | [`meanflux.coupling`](coupling.md) | Coupling costs through which the density enters the running cost of a firm |
 | [`meanflux.hamiltonians`](hamiltonians.md) | Hamiltonians with a quadratic cost of ordering |
 | [`meanflux.numerics`](numerics.md) | Upwind operators, implicit HJB and Fokker-Planck time steps, quadrature, batched tridiagonal solver |
-| [`meanflux.solvers`](solvers.md) | Equilibrium solvers of the finite-horizon and the ergodic game, run with `solver.solve(problem)` |
+| [`meanflux.solvers`](solvers.md) | Equilibrium solvers of the finite-horizon and the ergodic game, and continuation along a sequence of games, run with `solver.solve(problem)` |
 
 ::: meanflux
     options:
