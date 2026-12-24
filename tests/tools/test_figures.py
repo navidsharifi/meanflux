@@ -20,6 +20,7 @@ from tests.instances import (
     CONGESTION,
     NEWSVENDOR_NODES,
     SATURATING_TARGET_GAME,
+    UPPER_END,
     newsvendor_problem,
     saturating_target_problem,
 )
@@ -34,6 +35,7 @@ from tests.oracles import (
 from tools.figures import (
     FIGURES,
     benchmarks,
+    boundary_density,
     continuation,
     coupling,
     ergodic,
@@ -541,6 +543,69 @@ def test_newsvendor_gap_falls_faster_than_first_order(
         assert order == pytest.approx(
             math.log2(coarse["errors"][name] / fine["errors"][name]), abs=0.01
         )
+
+
+@pytest.fixture(scope="module")
+def boundary_density_figure() -> dict[str, Any]:
+    """Return the boundary density figure, whose games take a second."""
+    return boundary_density.figure()
+
+
+def test_boundary_density_figure_sets_a_truncated_grid_next_to_a_longer_one(
+    boundary_density_figure: dict[str, Any],
+) -> None:
+    bound = boundary_density_figure["bound"]
+    lower_end, upper_end = boundary_density_figure["games"]
+
+    for game, end, other in (
+        (lower_end, "lower", "upper"),
+        (upper_end, "upper", "lower"),
+    ):
+        short, long = game["grids"]
+        for grid in game["grids"]:
+            # The truncation shows in neither the convergence nor the mass.
+            assert grid["converged"]
+            spacing = (grid["upper"] - grid["lower"]) / (grid["size"] - 1)
+            assert spacing == pytest.approx(0.35, abs=1e-5)
+            for row in grid["density"]:
+                assert len(row) == grid["size"]
+                assert spacing * sum(row) == pytest.approx(1.0, abs=1e-3)
+            assert len(grid["density"]) == len(game["times"])
+            assert len(grid["ratio"][end]) == len(game["times"])
+            assert max(grid["ratio"][other]) < 1e-12
+        assert (short["lower"], short["upper"]) == (-6.0, 8.0)
+        assert abs(long[end]) > abs(short[end])
+        assert long[other] == short[other]
+        assert max(short["ratio"][end]) > bound > max(long["ratio"][end])
+        assert (short["warned"], long["warned"]) == (True, False)
+    # The first game becomes truncated during the horizon, and at its end
+    # the density peaks at the end of the grid. The second is truncated at
+    # every time point.
+    ratio = lower_end["grids"][0]["ratio"]["lower"]
+    assert ratio[0] < bound
+    assert ratio == sorted(ratio)
+    assert ratio[-1] == 1.0
+    assert min(upper_end["grids"][0]["ratio"]["upper"]) > bound
+
+
+def test_boundary_density_figure_holds_the_ratios_of_the_named_game(
+    boundary_density_figure: dict[str, Any],
+) -> None:
+    game = boundary_density_figure["games"][1]
+    problem = UPPER_END.problem()
+    result = meanflux.NewtonSolver(tol=1e-9).solve(problem)
+    ratios = result.relative_boundary_density()[0]
+
+    short, long = game["grids"]
+    assert game["times"][-1] == UPPER_END.horizon
+    for index, end in enumerate(("lower", "upper")):
+        assert short["ratio"][end] == pytest.approx(ratios[:, index].tolist(), rel=1e-2)
+    # The distance compares the densities on the points of the longer grid.
+    added = long["size"] - short["size"]
+    for step, distance in enumerate(game["distance"]):
+        padded = short["density"][step] + [0.0] * added
+        gaps = [abs(a - b) for a, b in zip(padded, long["density"][step], strict=True)]
+        assert distance == pytest.approx(problem.grid.spacing * sum(gaps), abs=1e-3)
 
 
 @pytest.fixture(scope="module")
@@ -1355,6 +1420,28 @@ def test_browser_helper_gives_round_linear_ticks_from_zero() -> None:
         [0, 0.1, 0.2, 0.3],
         [0, 2, 4, 6, 8],
     ]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
+def test_browser_helpers_find_the_truncated_end_and_when_it_is_reached() -> None:
+    check = f"""
+    const figures = require({json.dumps(str(SCRIPT))});
+    const times = [0, 0.5, 1];
+    console.log(JSON.stringify([
+      figures.firstAbove(times, [1e-9, 2e-3, 1], 1e-3),
+      figures.firstAbove(times, [1e-2, 1e-9, 1e-9], 1e-3),
+      figures.firstAbove(times, [0, 1e-9, 1e-3], 1e-3),
+      figures.truncatedEnd({{ lower: [0, 1], upper: [1e-3, 1e-15] }}),
+      figures.truncatedEnd({{ lower: [0, 1e-34], upper: [7e-3, 4e-3] }}),
+    ]));
+    """
+
+    result = subprocess.run(
+        ["node", "-e", check], capture_output=True, encoding="utf-8", check=True
+    )
+
+    # The bound itself is not above the bound.
+    assert json.loads(result.stdout) == [0.5, 0, None, "lower", "upper"]
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is not installed")
