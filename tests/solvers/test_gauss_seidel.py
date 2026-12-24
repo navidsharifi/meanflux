@@ -5,11 +5,13 @@ against the public couplings `order_flow` and `fill_factor`. The ergodic
 network is checked in the same two ways, against the closed form of its
 couplings in `tests/oracles.py`, and as a stationary solution of the
 finite-horizon network. The finite-horizon network with rationing is also
-compared with a Monte Carlo simulation of finitely many firms per node.
+compared with a Monte Carlo simulation of finitely many firms per node, and
+the rate at which the firms approach it is fitted over their number.
 """
 
 import functools
 import math
+from collections.abc import Sequence
 from typing import Any
 
 import pytest
@@ -1810,21 +1812,28 @@ def risk(level: int, *, rationing: bool) -> dict[str, torch.Tensor]:
     }
 
 
-@functools.cache
-def simulated_firms(level: int) -> FirmSimulation:
+def simulate_equilibrium(
+    level: int,
+    *,
+    rationing: bool,
+    num_firms: int,
+    num_replications: int,
+    seed: int,
+    device: str = "cpu",
+) -> FirmSimulation:
     """Simulate firms that play the order rate of `refined_solution`.
 
-    64 independent systems of 4096 firms per node, rationed by random
-    matching, with two Euler-Maruyama steps per time step on both levels,
-    so that level 1 also halves the step of the simulation. The simulation
-    runs in float32, in which the normal variates are drawn four times
-    faster, and its sample means are returned in float64.
+    With `rationing` the firms are served by random matching. Two
+    Euler-Maruyama steps are taken per time step on both levels, so that
+    level 1 also halves the step of the simulation. The simulation runs in
+    float32, in which the normal variates are drawn four times faster, and
+    its sample means are returned in float64.
     """
-    problem = refined_problem(level, rationing=True)
+    problem = refined_problem(level, rationing=rationing)
     single = {
-        name: tensor.to(torch.float32)
+        name: tensor.to(device, torch.float32)
         for name, tensor in (
-            ("order_rate", refined_solution(level, rationing=True).order_rate),
+            ("order_rate", refined_solution(level, rationing=rationing).order_rate),
             ("initial_density", problem.initial_density),
             ("demand", problem.demand),
             ("volatility", problem.volatility),
@@ -1838,14 +1847,22 @@ def simulated_firms(level: int) -> FirmSimulation:
         lower=problem.grid.lower,
         spacing=problem.grid.spacing,
         step_size=problem.time_grid.step_size,
-        rationing=True,
-        num_firms=4096,
-        num_replications=64,
+        rationing=rationing,
+        num_firms=num_firms,
+        num_replications=num_replications,
         substeps=2,
-        generator=torch.Generator().manual_seed(level),
+        generator=torch.Generator(device).manual_seed(seed),
     )
     return FirmSimulation(
         **{name: getattr(simulation, name).double() for name in RISK_FIELDS}
+    )
+
+
+@functools.cache
+def simulated_firms(level: int) -> FirmSimulation:
+    """Return 64 independent systems of 4096 rationed firms per node."""
+    return simulate_equilibrium(
+        level, rationing=True, num_firms=4096, num_replications=64, seed=level
     )
 
 
@@ -1915,3 +1932,121 @@ def test_simulated_firms_reject_the_equilibrium_without_rationing() -> None:
         )
         gap = (mean - limit).abs()
         assert bool((gap > 2.0 * width).any()), name
+
+
+# Populations whose gap to the mean field limit is fitted, and independent
+# batches of replications, each of which gives one estimate of the exponent.
+POPULATIONS = (4, 16, 64, 256, 1024)
+BATCHES_OF_FIRMS = 32
+
+
+def exponents(populations: Sequence[int], gaps: torch.Tensor) -> torch.Tensor:
+    """Return the least-squares slope of log gap against log population.
+
+    Args:
+        populations: Numbers of firms per node.
+        gaps: Positive gaps with the populations along the first dimension.
+
+    Returns:
+        The slopes, with the remaining shape of `gaps`.
+    """
+    logarithms = torch.tensor(populations, dtype=gaps.dtype).log()
+    centred = logarithms - logarithms.mean()
+    weights = centred / centred.square().sum()
+    return torch.einsum("n,n...->...", weights, gaps.log())
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("rationing", [False, True])
+def test_the_gap_of_the_firms_decays_like_the_square_root_of_their_number(
+    rationing: bool,
+) -> None:
+    # Without rationing the firms interact through the mean order of their
+    # customers, a Lipschitz function of the inventories, and the
+    # root-mean-square gap to the mean field limit is of the order N^(-1/2)
+    # (Sznitman, 1991). The matching reads the indicator of a stock above
+    # zero, which that theorem does not cover. Bossy and Talay (1996) prove
+    # the same rate for a system whose interaction kernel is the Heaviside
+    # function. A part of the gap that decays more slowly would flatten the
+    # slope over these populations, which span a factor of 256.
+    #
+    # The limit is a system of 2^18 firms with the same feedback, grid and
+    # step, so the discretisation error cancels and only the number of firms
+    # is measured. The test above compares that system with the equilibrium.
+    batch = 32
+    limit, *systems = (
+        simulate_equilibrium(
+            0,
+            rationing=rationing,
+            num_firms=num_firms,
+            num_replications=num_replications,
+            seed=num_firms,
+        )
+        for num_firms, num_replications in (
+            (2**18, 1),
+            *((number, BATCHES_OF_FIRMS * batch) for number in POPULATIONS),
+        )
+    )
+
+    for name in RISK_FIELDS:
+        # The mean square over the replications of a batch and over time,
+        # per population, batch and node. Every population has as many
+        # replications as the others, so the bias of the logarithm of a
+        # sample mean is the same for all of them and leaves the slope alone.
+        gaps = torch.stack(
+            [
+                (getattr(system, name) - getattr(limit, name))
+                .square()
+                .unflatten(0, (BATCHES_OF_FIRMS, batch))
+                .mean(dim=(1, 3))
+                .sqrt()
+                for system in systems
+            ]
+        )
+        slope, width = confidence_band(exponents(POPULATIONS, gaps))
+        assert bool((width < 0.05).all()), name
+        assert bool(((slope + 0.5).abs() <= width).all()), name
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+def test_the_bias_of_the_firms_decays_like_the_inverse_of_their_number() -> None:
+    # The expectation of a sample mean differs from its limit only through
+    # the interaction. For smooth interactions this bias is of the order 1/N
+    # (Bencheikh and Jourdain, 2019). It is small here, about 0.01 / N in
+    # the expected backlog averaged over the nodes, so the test needs
+    # 10^7 firms per node and population, which take a GPU a few seconds.
+    batches = 32
+    firms = {2: 2**18, 8: 2**19, 2**18: 2**18}
+    means = {
+        number: torch.stack(
+            [
+                simulate_equilibrium(
+                    0,
+                    rationing=True,
+                    num_firms=number,
+                    num_replications=total // number,
+                    seed=batches * number + index,
+                    device="cuda",
+                )
+                .expected_backlog[..., -1]
+                .mean()
+                for index in range(batches)
+            ]
+        ).cpu()
+        for number, total in firms.items()
+    }
+    few, more, limit = means.values()
+
+    # Every combination is linear in the sample means, so its batches are
+    # independent samples of its expectation.
+    bias, width = confidence_band(few - limit)
+    assert float(bias) > float(width)
+    # N times the bias is the same for 2 and 8 firms.
+    difference, width = confidence_band(2.0 * (few - limit) - 8.0 * (more - limit))
+    assert abs(float(difference)) <= float(width)
+    # The square root of N times the bias is not.
+    difference, width = confidence_band(
+        math.sqrt(2.0) * (few - limit) - math.sqrt(8.0) * (more - limit)
+    )
+    assert float(difference) > float(width)

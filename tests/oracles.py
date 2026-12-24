@@ -1271,9 +1271,11 @@ def simulate_firms(
     mean field game, the system is the game of $N$ firms that play the
     equilibrium strategy (Huang, Malhamé and Caines, 2006). For Lipschitz
     interactions the empirical measures of such a system converge to the
-    mean field limit as $N$ grows (Sznitman, 1991). The matching reads an
-    indicator, which that theory does not cover, so the limit is what a
-    test against the equilibrium checks.
+    mean field limit as $N$ grows (Sznitman, 1991), at the rate $N^{-1/2}$.
+    The matching reads an indicator, which that theory does not cover.
+    Bossy and Talay (1996) prove the same rate for a system whose
+    interaction kernel is the Heaviside function. For the system here the
+    limit and the rate are what the tests of `GaussSeidelSolver` check.
 
     The scheme is Euler-Maruyama (Kloeden and Platen, 1992) with `substeps`
     steps per time step of the time grid. The feedback is the bilinear
@@ -1318,6 +1320,10 @@ def simulate_firms(
         A.-S. Sznitman (1991). Topics in propagation of chaos. In *École
         d'Été de Probabilités de Saint-Flour XIX*, Lecture Notes in
         Mathematics 1464, Springer, 165-251.
+
+        M. Bossy and D. Talay (1996). Convergence rate for the approximation
+        of the limit law of weakly interacting particles: application to the
+        Burgers equation. *Annals of Applied Probability*, 6(3), 818-861.
 
         P. E. Kloeden and E. Platen (1992). *Numerical Solution of
         Stochastic Differential Equations*. Springer.
