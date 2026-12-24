@@ -2530,6 +2530,194 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* Boundary density: a grid that truncates next to a longer one.       */
+  /* ------------------------------------------------------------------ */
+
+  /** First of the times at which a value lies above the level, or null. */
+  function firstAbove(times, values, level) {
+    const index = values.findIndex((value) => value > level);
+    return index < 0 ? null : times[index];
+  }
+
+  /** The end of the grid, "lower" or "upper", with the larger ratio over time. */
+  function truncatedEnd(ratio) {
+    return Math.max(...ratio.lower) > Math.max(...ratio.upper) ? "lower" : "upper";
+  }
+
+  function renderBoundaryDensity(container, data) {
+    const floor = 1e-12;
+    // The short grid, which truncates, is orange, and the long one blue.
+    const colours = ["var(--mf-series-1)", "var(--mf-series-0)"];
+    const bar = html("div", { class: "mf-toolbar" }, container);
+    html("span", { class: "mf-toolbar__label" }, bar, "Game");
+    const group = html("div", { class: "mf-segmented", role: "group", "aria-label": "Game" }, bar);
+    const choices = data.games.map((game, index) => button(group, game.label, () => select(index), index === 0));
+    const legend = html("div", { class: "mf-legend mf-legend--wide" }, container);
+    const keys = colours.map((colour) => {
+      const key = html("span", { class: "mf-key mf-key--series" }, legend);
+      key.style.setProperty("--mf-series", colour);
+      return key;
+    });
+    html("span", { class: "mf-key mf-key--exact" }, legend, `bound ${data.bound} of validate=True`);
+    const densityRow = html("div", {}, container);
+    const ratioRow = html("div", { class: "mf-split" }, container);
+    const facts = html("div", { class: "mf-facts" }, container);
+    const tip = tooltip(container);
+    const [left, right, top, bottom] = [56, 12, 26, 40];
+    const exponent = (value) => (value === 0 || value >= 0.01 ? format(value) : value.toExponential(1));
+    const name = (grid) => `[${format(grid.lower)}, ${format(grid.upper)}]`;
+    let game = data.games[0];
+    let frame = 0;
+    let clock = 0;
+    let paint = () => {};
+
+    function panel(parent, width, height, title, axis) {
+      const chart = svg("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": title, class: "mf-svg" }, html("div", {}, parent));
+      svg("text", { x: left, y: top - 12, class: "mf-axis-label" }, chart).textContent = title;
+      svg("text", { x: (left + width - right) / 2, y: height - 4, class: "mf-axis-label", "text-anchor": "middle" }, chart).textContent = axis;
+      return chart;
+    }
+
+    function scrub(chart, width, move) {
+      chart.addEventListener("pointermove", (event) => {
+        const box = chart.getBoundingClientRect();
+        const share = (((event.clientX - box.left) / box.width) * width - left) / (width - left - right);
+        tip.show(move(Math.min(Math.max(share, 0), 1)), event.clientX, event.clientY);
+      });
+      chart.addEventListener("pointerleave", () => tip.hide());
+    }
+
+    /** Draw the density of both grids and return the update for a time point. */
+    function drawDensity() {
+      const [short, long] = game.grids;
+      const width = container.clientWidth > 560 ? 720 : 340;
+      const height = 230;
+      const chart = panel(densityRow, width, height, "density m(t, x) on both grids", "inventory x");
+      const peak = Math.max(...game.grids.flatMap((grid) => grid.density.flat()));
+      const ticks = linearTicks(peak);
+      const high = ticks[ticks.length - 1];
+      const x = (value) => left + ((width - left - right) * (value - long.lower)) / (long.upper - long.lower);
+      const y = (value) => height - bottom - ((height - top - bottom) * value) / high;
+      ticks.forEach((tick) => {
+        svg("line", { x1: left, x2: width - right, y1: y(tick), y2: y(tick), class: "mf-grid" }, chart);
+        svg("text", { x: left - 6, y: y(tick), class: "mf-axis-label", "text-anchor": "end", dy: "0.35em" }, chart).textContent = format(tick);
+      });
+      const step = width > 340 ? 2 : 4;
+      for (let tick = Math.ceil(long.lower / step) * step; tick <= long.upper; tick += step) {
+        svg("text", { x: x(tick), y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, chart).textContent = String(tick);
+      }
+      const end = truncatedEnd(short.ratio);
+      const [from, to] = end === "lower" ? [long.lower, short.lower] : [short.upper, long.upper];
+      svg("rect", { x: x(from), y: top, width: x(to) - x(from), height: height - top - bottom, class: "mf-column" }, chart);
+      svg("line", { x1: x(short[end]), x2: x(short[end]), y1: top, y2: height - bottom, class: "mf-guide" }, chart);
+      svg("text", { x: (x(from) + x(to)) / 2, y: top + 14, class: "mf-axis-label", "text-anchor": "middle" }, chart).textContent = width > 340 ? `only on ${name(long)}` : "long grid";
+      const points = game.grids.map((grid) => gridPoints(grid.lower, grid.upper, grid.size));
+      const lines = [1, 0].map((index) => [index, svg("path", { class: "mf-line mf-line--series", style: `stroke: ${colours[index]}` }, chart)]);
+      scrub(chart, width, (share) => {
+        const value = long.lower + share * (long.upper - long.lower);
+        const values = game.grids.map((grid, index) => {
+          if (value < grid.lower || value > grid.upper) return `${name(grid)}: outside the grid`;
+          const point = nearestIndex(grid.lower, grid.upper, grid.size, value);
+          return `${name(grid)}: m = ${format(grid.density[frame][point], 3)} at x = ${format(points[index][point])}`;
+        });
+        return [`t = ${format(game.times[frame])}`, ...values];
+      });
+      return () => lines.forEach(([index, line]) => {
+        const row = game.grids[index].density[frame];
+        line.setAttribute("d", `M${points[index].map((value, point) => `${x(value).toFixed(1)},${y(row[point]).toFixed(1)}`).join("L")}`);
+      });
+    }
+
+    /** Draw the ratio at one end over time and return the update for a time point. */
+    function drawRatio(end) {
+      const [width, height] = [340, 220];
+      const horizon = game.times[game.times.length - 1];
+      const chart = panel(ratioRow, width, height, `${end} end, density over its peak`, "time t");
+      const scale = logScale(floor, 1, height - bottom, top);
+      const y = (value) => scale(Math.max(value, floor));
+      const x = (t) => left + ((width - left - right) * t) / horizon;
+      [1e-12, 1e-9, 1e-6, 1e-3, 1].forEach((tick) => {
+        svg("line", { x1: left, x2: width - right, y1: y(tick), y2: y(tick), class: "mf-grid" }, chart);
+        svg("text", { x: left - 6, y: y(tick), class: "mf-axis-label", "text-anchor": "end", dy: "0.35em" }, chart).textContent = tick === 1 ? "1" : `${tick === floor ? "≤" : ""}${logLabel(tick)}`;
+      });
+      for (let quarter = 0; quarter <= 4; quarter += 1) {
+        svg("text", { x: x((quarter * horizon) / 4), y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, chart).textContent = format((quarter * horizon) / 4);
+      }
+      svg("line", { x1: left, x2: width - right, y1: y(data.bound), y2: y(data.bound), class: "mf-line mf-line--exact" }, chart);
+      if (game.grids.every((grid) => Math.max(...grid.ratio[end]) < floor)) {
+        svg("text", { x: (left + width - right) / 2, y: y(floor) - 10, class: "mf-axis-label", "text-anchor": "middle" }, chart).textContent = `below ${logLabel(floor)} on both grids`;
+      }
+      const cursor = svg("line", { y1: top, y2: height - bottom, class: "mf-guide" }, chart);
+      const markers = [1, 0].map((index) => {
+        const colour = colours[index];
+        const path = game.times.map((t, point) => `${x(t).toFixed(1)},${y(game.grids[index].ratio[end][point]).toFixed(1)}`);
+        svg("path", { d: `M${path.join("L")}`, class: "mf-line mf-line--series", style: `stroke: ${colour}` }, chart);
+        return [index, svg("circle", { r: 4, class: "mf-marker", style: `fill: ${colour}` }, chart)];
+      });
+      scrub(chart, width, (share) => {
+        frame = nearestIndex(0, horizon, game.times.length, share * horizon);
+        clock = 0;
+        paint();
+        return [`t = ${format(game.times[frame])}, ${end} end`, ...game.grids.map((grid) => `${name(grid)}: ${exponent(grid.ratio[end][frame])}`)];
+      });
+      return () => {
+        const t = x(game.times[frame]);
+        cursor.setAttribute("x1", t);
+        cursor.setAttribute("x2", t);
+        markers.forEach(([index, marker]) => {
+          marker.setAttribute("cx", t);
+          marker.setAttribute("cy", y(game.grids[index].ratio[end][frame]));
+        });
+      };
+    }
+
+    function writeFacts() {
+      const [short, long] = game.grids;
+      const end = truncatedEnd(short.ratio);
+      const since = firstAbove(game.times, short.ratio[end], data.bound);
+      const warned = game.grids.filter((grid) => grid.warned).map(name);
+      facts.replaceChildren(
+        ...[
+          `t = ${format(game.times[frame])}`,
+          `${end} end: ${exponent(short.ratio[end][frame])} on ${name(short)}, ${exponent(long.ratio[end][frame])} on ${name(long)}`,
+          since === null ? "never above the bound" : `above the bound from t = ${format(since)}`,
+          `L¹ distance of the densities ${exponent(game.distance[frame])}`,
+          warned.length ? `validate=True warns on ${warned.join(" and ")}` : "validate=True does not warn",
+        ].map((text) => html("span", {}, null, text))
+      );
+    }
+
+    function select(index) {
+      game = data.games[index];
+      frame = 0;
+      clock = 0;
+      press(choices, index);
+      game.grids.forEach((grid, position) => {
+        keys[position].textContent = `grid ${name(grid)}`;
+      });
+      densityRow.replaceChildren();
+      ratioRow.replaceChildren();
+      const updates = [drawDensity(), drawRatio("lower"), drawRatio("upper"), writeFacts];
+      paint = () => updates.forEach((update) => update());
+      if (!state.playing) frame = game.times.length - 1;
+      paint();
+    }
+
+    function tick(seconds) {
+      clock += seconds;
+      const last = game.times.length - 1;
+      if (clock <= (frame === last ? 2 : frame === 0 ? 0.8 : 6 / last)) return;
+      clock = 0;
+      frame = (frame + 1) % (last + 1);
+      paint();
+    }
+
+    const state = animate(container, tick);
+    playButton(bar, state);
+    select(0);
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Continuation: two passes over a game with three equilibria.         */
   /* ------------------------------------------------------------------ */
 
@@ -2762,6 +2950,7 @@
     "benchmarks-summary": renderBenchmarkSummary,
     "benchmarks-systems": (container, data) => scalingChart(container, data, "systems"),
     "benchmarks-tiles": renderBenchmarkTiles,
+    "boundary-density": renderBoundaryDensity,
     continuation: renderContinuation,
     coupling: renderCoupling,
     "coupling-congestion": renderCouplingCongestion,
@@ -2822,7 +3011,9 @@
       shares,
       chunkTradeOff,
       finestOrders,
+      firstAbove,
       firstBelow,
+      truncatedEnd,
       solverLabel,
       stockoutChange,
       settledSpan,
