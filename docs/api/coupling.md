@@ -9,7 +9,8 @@ firms enters their own problems. A coupling cost adds $f(x, m)$ to the
 running cost of the Hamiltonian, so the HJB equation of a node reads the
 density of the same time. Each class is a `torch.nn.Module` built on the
 base class [`CouplingCost`](core.md#coupling-cost), and is also available
-from the package root.
+from the package root. Two functions couple the nodes of a supply network,
+and they are described [below](#between-the-nodes-of-a-network).
 
 | Class | $f(x, m)$ | Monotone when |
 | --- | --- | --- |
@@ -60,5 +61,43 @@ the animation, and hover over the right panel to move in time.</p>
     options:
       members:
         - LocalCouplingCost
+
+## Between the nodes of a network
+
+Two functions carry a quantity from one tier of a
+[supply network](core.md#supply-network) to the next. `order_flow` gives
+every node the orders of its customers, and `fill_factor` gives every node
+the share of its orders that its supplier holds in stock. They are
+functions of tensors and stay in `meanflux.coupling`, as the functions of
+`torch.linalg` stay in their subpackage.
+
+| Function | Direction | Reads | Returns, shape `(*batch, V)` |
+| --- | --- | --- | --- |
+| `order_flow` | upstream | order rate and density of every node | the demand that the orders of its customers place on every node, zero at a leaf |
+| `fill_factor` | downstream | density of every node | the fraction of the orders of every node that its supplier fills, one at the root |
+
+```python
+from meanflux.coupling import fill_factor, order_flow
+
+demand = order_flow(result.order_rate, result.density, network=network, grid=grid)
+filled = fill_factor(result.density, network=network, grid=grid)
+```
+
+Both take the node dimension right before the grid, so a stationary
+solution of shape `(*batch, V, Nx)` is passed as it is and a trajectory
+with time moved before the nodes. Neither reads a value on the host, and
+both are differentiable to any order, with results and gradients that are
+deterministic on every device.
+[`GaussSeidelSolver`](solvers.md#gauss-seidel-sweeps) applies them between
+the levels of a network, and its figure shows the demand and the fill
+factor of every node sweep by sweep.
+
+::: meanflux.coupling.demand.order_flow
+    options:
+      heading_level: 3
+
+::: meanflux.coupling.rationing.fill_factor
+    options:
+      heading_level: 3
 
 [^1]: J.-M. Lasry and P.-L. Lions (2007). Mean field games. *Japanese Journal of Mathematics*, 2(1), 229-260.

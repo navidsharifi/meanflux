@@ -16,6 +16,7 @@ also available from the package root.
 | `FixedPointSolver` | `FiniteHorizonProblem` | damped fixed-point iteration on the density trajectory |
 | `NewtonSolver` | `FiniteHorizonProblem` | Newton's method on the HJB equations of all time steps, with the density eliminated and each step computed by GMRES |
 | `ErgodicSolver` | `ErgodicProblem` | Newton's method on the value, the stationary density and the ergodic constant, then policy iteration for the scenarios on which it stalls |
+| `GaussSeidelSolver` | either problem on a supply network | block Gauss-Seidel sweeps over the levels of the network, from the leaves to the root, around one of the solvers above |
 | `ContinuationSolver` | either problem | natural-parameter continuation along one batch dimension, around one of the solvers above |
 
 <div class="mf-figure" data-figure="solvers" data-src="../../assets/figures/solvers.json"></div>
@@ -153,6 +154,7 @@ a nearby game is a warm start.
 | `FixedPointSolver` | its first iterate, from $t_1$ on |
 | `NewtonSolver` | the density of the HJB sweep that gives its first value function |
 | `ErgodicSolver` | the density of the HJB equation of its start, in place of the uniform density |
+| `GaussSeidelSolver` | the stockouts of its first sweep, and what its node solver reads on every level |
 
 ```python
 result = solver.solve(problem)
@@ -339,6 +341,66 @@ move in time.</p>
       members:
         - ErgodicSolver
 
+## Gauss-Seidel sweeps
+
+`GaussSeidelSolver` wraps a solver of independent nodes and solves a
+problem that holds a [supply network](core.md#supply-network). The nodes of
+one level of the tree are not coupled to each other, so a level is a batch
+of independent games, which the node solver solves in one call. A sweep
+runs from the deepest level to the root. Each level is solved with the
+orders of its customers, solved earlier in the same sweep, and with the
+stockouts of its suppliers from the sweep before. The sweeps are the
+nonlinear block Gauss-Seidel iteration[^1] with the levels as blocks.
+
+```python
+network = SupplyNetwork([None, 0, 0, 1, 1, 2])
+problem = ErgodicProblem(..., network=network, population_weight=1.0)
+solver = GaussSeidelSolver(ErgodicSolver(tol=1e-11), tol=1e-11)
+result = solver.solve(problem)
+```
+
+<div class="mf-figure" data-figure="gauss-seidel" data-src="../../assets/figures/gauss_seidel.json"></div>
+<p class="mf-caption">A stationary network of six nodes solved by
+<code>GaussSeidelSolver</code> around <code>ErgodicSolver</code>, computed
+with MeanFlux at build time. Only the three retailers face a demand of
+their own. A node is sized by the demand D it faces, and an edge carries
+the fill factor &phi; of the orders placed along it. The first sweep solves
+every node as if no supplier ran out of stock, which is the solve without
+rationing. From the second sweep on a customer orders more, to make up for
+the share that its supplier does not fill, and the demand grows towards
+the root. The nodes have no coupling cost, so the stockout probability of
+each is the
+<a href="../formulations.md#shortage-risk">newsvendor ratio</a> at every
+demand. After the first sweep the fill factors therefore change by the
+error of the grid only, and the residual falls by several orders per
+sweep. Without rationing the first
+sweep is exact and its residual is zero. Choose a run and a sweep, play
+the animation, and hover for values.</p>
+
+| A sweep | Behaviour |
+| --- | --- |
+| Order | the levels from the deepest to the root, one call of the node solver per level |
+| Demand of a node | its own demand plus the [`order_flow`](coupling.md#between-the-nodes-of-a-network) of its customers, solved earlier in the same sweep |
+| Fill factor of a node | with `rationing=True`, the fill factor given to the problem times the [`fill_factor`](coupling.md#between-the-nodes-of-a-network) of the sweep before. The first sweep reads the stockouts of the `density_guess`, and without a guess no supplier is out of stock |
+| Residual | the largest change of a fill factor over the sweep, over the nodes and the time points, and infinite when the node solver has not converged on a level |
+| Without rationing | the system is triangular, so the first sweep solves it and the residual is zero |
+| Cost | one solve of every node, in as many calls of the node solver as the network has levels |
+| Peak memory | the outputs of the current and of the previous sweep on top of the peak of one level solve. Over a finite horizon these are six trajectories of shape `(B, V, Nt + 1, Nx)`, and eight for a moment |
+| Host reads | one per sweep, on top of those of the node solver |
+
+The node solver is `FixedPointSolver` or `NewtonSolver` for a
+`FiniteHorizonProblem` and `ErgodicSolver` for an `ErgodicProblem`, and its
+tolerance applies to the equations of every node. A batch of networks
+returns what each scenario returns alone, and renaming the nodes of a
+network permutes its solution. The test suite checks both on trees drawn
+at random, for every node solver. The cost of a sweep follows the number
+of levels and not the number of nodes, as
+[Benchmarks](../benchmarks.md#scaling-with-the-network) measures.
+
+::: meanflux.solvers.gauss_seidel.GaussSeidelSolver
+    options:
+      heading_level: 3
+
 ## Continuation
 
 `ContinuationSolver` wraps one of the solvers above and follows an
@@ -396,3 +458,5 @@ five failed line searches.
     options:
       members:
         - ContinuationSolver
+
+[^1]: J. M. Ortega and W. C. Rheinboldt (1970). *Iterative Solution of Nonlinear Equations in Several Variables*. Academic Press.
