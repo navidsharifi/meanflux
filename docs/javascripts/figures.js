@@ -2940,12 +2940,376 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* Gauss-Seidel sweeps over the levels of a supply network.            */
+  /* ------------------------------------------------------------------ */
+
+  /**
+   * State of every node while sweep `sweep` of a run has solved `solved`
+   * levels, from the deepest one towards the root. A solved node shows the
+   * demand, the stockout probability and the mean of this sweep, and a node
+   * whose supplier is solved the fill factor of this sweep. The other
+   * values are those of the sweep before, or the data of the problem
+   * before the first sweep.
+   */
+  function sweepProgress(run, nodes, level, sweep, solved) {
+    const depth = Math.max(...level);
+    const [now, before] = [run.sweeps[sweep], sweep > 0 ? run.sweeps[sweep - 1] : null];
+    return level.map((own, node) => {
+      const done = depth - own < solved;
+      const supplied = own > 0 && depth - own + 1 < solved;
+      const state = done ? now : before;
+      const filled = supplied ? now : before;
+      return {
+        solved: done,
+        demand: state ? state.demand[node] : nodes[node].demand,
+        fill_factor: filled ? filled.fill_factor[node] : nodes[node].fill_factor,
+        stockout: state ? state.stockout[node] : null,
+        mean: state ? state.mean[node] : null,
+      };
+    });
+  }
+
+  function renderGaussSeidel(container, data) {
+    const { network, nodes, runs } = data;
+    const layout = treeLayout(network);
+    const levels = layout.depth + 1;
+    // Root, inner nodes and leaves, in colours that the two runs do not use.
+    const colours = ["var(--mf-series-6)", "var(--mf-series-2)", "var(--mf-series-7)"];
+    const colourOf = (node) =>
+      network.supplier[node] === null ? colours[0] : layout.children[node].length ? colours[1] : colours[2];
+    const bar = html("div", { class: "mf-toolbar" }, container);
+    const runGroup = html("div", { class: "mf-segmented", role: "group", "aria-label": "Rationing" }, bar);
+    const runChoices = runs.map((run, index) => button(runGroup, run.name, () => choose(index, 0), index === 0));
+    html("span", { class: "mf-toolbar__label" }, bar, "Sweep");
+    const sweepGroup = html("div", { class: "mf-segmented", role: "group", "aria-label": "Sweep" }, bar);
+    const legend = html("div", { class: "mf-legend mf-legend--wide" }, container);
+    for (let level = 0; level < levels; level++) {
+      const node = network.level.indexOf(level);
+      const key = html("span", { class: "mf-key mf-key--series" }, legend, `${nodes[node].role}, level ${level}`);
+      key.style.setProperty("--mf-series", colourOf(node));
+    }
+    html("span", { class: "mf-key mf-key--exact" }, legend, `tolerance ${data.tol.toExponential(0)}`);
+    const split = html("div", { class: "mf-split" }, container);
+    const facts = html("div", { class: "mf-facts" }, container);
+    const tip = tooltip(container);
+    const [width, height] = [340, 250];
+
+    // The network, drawn from the root on the left to the leaves on the right.
+    const gap = (height - 96) / Math.max(layout.leaves - 1, 1);
+    const x = (node) => 44 + ((width - 96) * network.level[node]) / Math.max(layout.depth, 1);
+    const y = (node) => 54 + gap * layout.slot[node];
+    const largest = Math.max(...runs.flatMap((run) => run.sweeps.flatMap((sweep) => sweep.demand)));
+    const radius = (demand) => 8 + 12 * Math.sqrt(Math.max(demand, 0) / largest);
+    const tree = svg("svg", {
+      viewBox: `0 0 ${width} ${height}`,
+      role: "img",
+      "aria-label": `Supply network of ${nodes.length} nodes with the demand of every node and the fill factor of its orders after each sweep`,
+      class: "mf-svg",
+    }, html("div", {}, split));
+    const bands = [];
+    for (let level = 0; level < levels; level++) {
+      const centre = x(network.level.indexOf(level));
+      bands.push(svg("rect", { x: centre - 36, y: 20, width: 72, height: height - 24, rx: 10, class: "mf-row" }, tree));
+      const label = svg("text", { x: centre, y: 12, class: "mf-axis-label", "text-anchor": "middle" }, tree);
+      label.textContent = `level ${level}`;
+    }
+    const [suppliers, customers] = network.edge_index;
+    const fillLabels = new Map();
+    suppliers.forEach((supplier, edge) => {
+      const customer = customers[edge];
+      const [x0, y0, x1, y1] = [x(supplier), y(supplier), x(customer), y(customer)];
+      const middle = (x0 + x1) / 2;
+      svg("path", { d: `M${x0},${y0} C${middle},${y0} ${middle},${y1} ${x1},${y1}`, class: "mf-edge", "stroke-width": "2" }, tree);
+      fillLabels.set(customer, svg("text", { x: middle, y: (y0 + y1) / 2 - 7, class: "mf-axis-label", "text-anchor": "middle" }, tree));
+    });
+    let shown = [];
+    const marks = nodes.map((node, index) => {
+      const group = svg("g", { class: "mf-node mf-node--sized", tabindex: "0", transform: `translate(${x(index)} ${y(index)})` }, tree);
+      const circle = svg("circle", { r: radius(node.demand), style: `fill: ${colourOf(index)}` }, group);
+      const name = svg("text", { class: "mf-node__label", "text-anchor": "middle", dy: "0.35em" }, group);
+      name.textContent = String(index);
+      const demand = svg("text", { class: "mf-axis-label", "text-anchor": "middle" }, group);
+      const details = () => {
+        const state = shown[index];
+        return [
+          `node ${index}, ${node.role}, level ${network.level[index]}`,
+          `h ${node.holding_cost}, b ${node.backlog_cost}, σ ${node.volatility}, own demand ${node.demand}`,
+          `demand ${format(state.demand, 3)}`,
+          `fill factor ${format(state.fill_factor, 4)}`,
+          state.stockout === null
+            ? "not solved yet"
+            : `P(X < 0) = ${format(state.stockout, 4)}, h / (h + b) = ${format(node.ratio, 4)}`,
+          ...(state.mean === null ? [] : [`mean inventory ${format(state.mean, 2)}`]),
+        ];
+      };
+      const enter = (event) => {
+        const box = group.getBoundingClientRect();
+        tip.show(details(), event.clientX ?? box.right, event.clientY ?? box.bottom);
+      };
+      group.addEventListener("pointerenter", enter);
+      group.addEventListener("pointermove", enter);
+      group.addEventListener("pointerleave", () => tip.hide());
+      group.addEventListener("focus", enter);
+      group.addEventListener("blur", () => tip.hide());
+      return { group, circle, demand };
+    });
+
+    // The residual of every sweep, with zero drawn on the lowest line.
+    const [left, right, top, bottom] = [46, 12, 26, 40];
+    const most = Math.max(...runs.map((run) => run.sweeps.length));
+    const floor = 1e-16;
+    const xSweep = (sweep) => left + ((width - left - right) * (sweep + 0.5)) / most;
+    const yLog = logScale(1, floor, top, height - bottom);
+    const yResidual = (value) => yLog(Math.max(value, floor));
+    const chart = svg("svg", {
+      viewBox: `0 0 ${width} ${height}`,
+      role: "img",
+      "aria-label": "Largest change of the fill factor in every sweep, with and without rationing, logarithmic axis",
+      class: "mf-svg",
+    }, html("div", {}, split));
+    const heading = svg("text", { x: left, y: top - 12, class: "mf-axis-label" }, chart);
+    heading.textContent = "largest change of a fill factor in the sweep";
+    const axis = svg("text", { x: (left + width - right) / 2, y: height - 4, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+    axis.textContent = "sweep";
+    for (const tick of [1, 1e-4, 1e-8, 1e-12, floor]) {
+      svg("line", { x1: left, x2: width - right, y1: yLog(tick), y2: yLog(tick), class: "mf-grid" }, chart);
+      const label = svg("text", { x: left - 6, y: yLog(tick), class: "mf-axis-label", "text-anchor": "end", dy: "0.35em" }, chart);
+      label.textContent = tick === floor ? "0" : tick === 1 ? "1" : `1e${Math.round(Math.log10(tick))}`;
+    }
+    for (let sweep = 0; sweep < most; sweep++) {
+      const label = svg("text", { x: xSweep(sweep), y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, chart);
+      label.textContent = String(sweep + 1);
+    }
+    svg("line", { x1: left, x2: width - right, y1: yLog(data.tol), y2: yLog(data.tol), class: "mf-line mf-line--exact" }, chart);
+    const series = runs.map((run, index) => {
+      const group = svg("g", { style: `transition: opacity 0.3s` }, chart);
+      const colour = `var(--mf-series-${index})`;
+      svg("path", {
+        d: run.sweeps.map((sweep, order) => `${order ? "L" : "M"}${xSweep(order).toFixed(1)},${yResidual(sweep.residual).toFixed(1)}`).join(""),
+        class: "mf-line mf-line--series",
+        style: `stroke: ${colour}`,
+      }, group);
+      run.sweeps.forEach((sweep, order) => svg("circle", { cx: xSweep(order), cy: yResidual(sweep.residual), r: 3.2, style: `fill: ${colour}` }, group));
+      const name = svg("text", { x: xSweep(0) + 10, y: yResidual(run.sweeps[0].residual) - 7, class: "mf-axis-label" }, group);
+      name.textContent = run.name;
+      return group;
+    });
+    const ring = svg("circle", { r: 7, class: "mf-ring" }, chart);
+
+    const change = (residual) => (residual === 0 ? "0" : formatResidual(residual));
+    // `stage` counts the solved levels of the sweep, 0 before the first one.
+    let [chosen, sweep, stage, clock] = [0, 0, 0, 0];
+    let sweepChoices = [];
+
+    function paint() {
+      const run = runs[chosen];
+      const complete = stage === levels;
+      shown = sweepProgress(run, nodes, network.level, sweep, stage);
+      press(runChoices, chosen);
+      press(sweepChoices, sweep);
+      bands.forEach((band, level) => band.classList.toggle("mf-row--active", state.playing && stage > 0 && level === levels - stage));
+      marks.forEach((mark, index) => {
+        const size = radius(shown[index].demand);
+        mark.circle.setAttribute("r", size.toFixed(1));
+        mark.demand.setAttribute("y", (size + 13).toFixed(1));
+        mark.demand.textContent = `D ${format(shown[index].demand, 2)}`;
+        mark.group.style.opacity = shown[index].stockout === null ? "0.5" : "1";
+        const label = fillLabels.get(index);
+        if (label) label.textContent = `φ ${format(shown[index].fill_factor, 2)}`;
+      });
+      series.forEach((group, index) => {
+        group.style.opacity = index === chosen ? "1" : "0.3";
+      });
+      const residual = run.sweeps[sweep].residual;
+      ring.setAttribute("cx", xSweep(sweep));
+      ring.setAttribute("cy", yResidual(residual));
+      ring.style.stroke = `var(--mf-series-${chosen})`;
+      ring.style.opacity = complete ? "1" : "0";
+      const progress =
+        stage === 0 ? "data of the problem" : complete ? `fill factors changed by at most ${change(residual)}` : `level ${levels - stage} solved`;
+      const last = complete && sweep === run.sweeps.length - 1;
+      facts.replaceChildren(
+        ...[
+          `sweep ${sweep + 1} of ${run.sweeps.length}, ${run.name}`,
+          progress,
+          `demand of the ${nodes[layout.root].role} ${format(shown[layout.root].demand, 3)}`,
+          ...(last ? [run.converged ? "converged" : "not converged"] : []),
+        ].map((text) => html("span", {}, null, text))
+      );
+    }
+
+    function show(run, at, solved) {
+      if (run !== chosen || !sweepChoices.length) {
+        sweepGroup.replaceChildren();
+        sweepChoices = runs[run].sweeps.map((_, index) => button(sweepGroup, String(index + 1), () => choose(run, index), false));
+      }
+      [chosen, sweep, stage, clock] = [run, at, solved, 0];
+      paint();
+    }
+
+    const [step, hold] = [0.9, 2.6];
+    function tick(seconds) {
+      clock += seconds;
+      const run = runs[chosen];
+      const last = sweep === run.sweeps.length - 1;
+      if (clock < (stage === levels && last ? hold : step)) return;
+      if (stage < levels) show(chosen, sweep, stage + 1);
+      else if (last) show(chosen, 0, 0);
+      else show(chosen, sweep + 1, 1);
+    }
+
+    const state = animate(container, tick);
+    const relabel = playButton(bar, state);
+    function choose(run, at) {
+      state.playing = false;
+      relabel();
+      show(run, at, levels);
+    }
+
+    chart.addEventListener("pointermove", (event) => {
+      const box = chart.getBoundingClientRect();
+      const drawn = ((event.clientX - box.left) / box.width) * width;
+      const at = Math.max(0, Math.min(most - 1, Math.round(((drawn - left) / (width - left - right)) * most - 0.5)));
+      tip.show(
+        [
+          `sweep ${at + 1}`,
+          ...runs.map((run) => (at < run.sweeps.length ? `${run.name}: ${change(run.sweeps[at].residual)}` : `${run.name}: done after sweep ${run.sweeps.length}`)),
+        ],
+        event.clientX,
+        event.clientY
+      );
+    });
+    chart.addEventListener("pointerleave", () => tip.hide());
+    chart.addEventListener("click", (event) => {
+      const box = chart.getBoundingClientRect();
+      const drawn = ((event.clientX - box.left) / box.width) * width;
+      const at = Math.round(((drawn - left) / (width - left - right)) * most - 0.5);
+      choose(chosen, Math.max(0, Math.min(runs[chosen].sweeps.length - 1, at)));
+    });
+
+    show(0, state.playing ? 0 : runs[0].sweeps.length - 1, state.playing ? 0 : levels);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Benchmarks page: one sweep over networks of growing size.           */
+  /* ------------------------------------------------------------------ */
+
+  /** Tensor operations of a sweep per level of the network, at every number of nodes. */
+  function operationsPerLevel(series) {
+    return series.operations.map((count, index) => count / series.levels[index]);
+  }
+
+  function renderBenchmarkNetwork(container, data) {
+    const study = data.network;
+    const bar = html("div", { class: "mf-toolbar" }, container);
+    const selector = html("div", { class: "mf-segmented", role: "group", "aria-label": "Quantity shown" }, bar);
+    const modes = [
+      button(selector, "tensor operations", () => setMode(0), true),
+      button(selector, "median time", () => setMode(1), false),
+    ];
+    const legend = html("div", { class: "mf-legend" }, bar);
+    study.series.forEach((series, index) => {
+      const key = html("span", { class: "mf-key mf-key--series" }, legend, series.label);
+      key.style.setProperty("--mf-series", `var(--mf-series-${index})`);
+    });
+    const stage = html("div", { class: "mf-stage" }, container);
+    const facts = html("div", { class: "mf-facts" }, container);
+    const tip = tooltip(container);
+    const width = Math.round(Math.max(380, Math.min(720, container.clientWidth)));
+    const height = 280;
+    const [left, right, top, bottom] = [58, 16, 14, 42];
+    const xs = study.nodes;
+    const x = logScale(Math.min(...xs), Math.max(...xs), left, width - right);
+    const thousands = (value) => (value >= 1e3 ? `${format(value / 1e3, 1)}k` : format(value, 0));
+    let mode = 0;
+
+    function draw() {
+      const values = (series) => (mode ? series.median : series.operations);
+      const label = mode ? formatSeconds : thousands;
+      const all = study.series.flatMap(values);
+      const [low, high] = [Math.min(...all) / 1.4, Math.max(...all) * 1.4];
+      const y = logScale(high, low, top, height - bottom);
+      const figure = svg("svg", {
+        viewBox: `0 0 ${width} ${height}`,
+        role: "img",
+        "aria-label": `${mode ? "Median time" : "Tensor operations"} of one sweep against the number of nodes, logarithmic axes`,
+        class: "mf-svg",
+      });
+      for (const tick of logTicks(low, high)) {
+        svg("line", { x1: left, x2: width - right, y1: y(tick), y2: y(tick), class: "mf-grid" }, figure);
+        const text = svg("text", { x: left - 6, y: y(tick), class: "mf-axis-label", "text-anchor": "end", dy: "0.35em" }, figure);
+        text.textContent = label(tick);
+      }
+      xs.forEach((value) => {
+        const text = svg("text", { x: x(value), y: height - bottom + 16, class: "mf-axis-label", "text-anchor": "middle" }, figure);
+        text.textContent = String(value);
+      });
+      const axis = svg("text", { x: (left + width - right) / 2, y: height - 4, class: "mf-axis-label", "text-anchor": "middle" }, figure);
+      axis.textContent = "nodes of the network";
+      const guide = svg("line", { y1: top, y2: height - bottom, class: "mf-guide", visibility: "hidden" }, figure);
+      study.series.forEach((series, index) => {
+        const ys = values(series);
+        const colour = `var(--mf-series-${index})`;
+        svg("path", {
+          d: xs.map((value, point) => `${point ? "L" : "M"}${x(value).toFixed(1)},${y(ys[point]).toFixed(1)}`).join(""),
+          class: "mf-line mf-line--series",
+          style: `stroke: ${colour}`,
+        }, figure);
+        xs.forEach((value, point) => svg("circle", { cx: x(value), cy: y(ys[point]), r: 3, style: `fill: ${colour}` }, figure));
+      });
+      figure.addEventListener("pointermove", (event) => {
+        const box = figure.getBoundingClientRect();
+        const drawn = ((event.clientX - box.left) / box.width) * width;
+        let index = 0;
+        xs.forEach((value, point) => {
+          if (Math.abs(x(value) - drawn) < Math.abs(x(xs[index]) - drawn)) index = point;
+        });
+        guide.setAttribute("x1", x(xs[index]));
+        guide.setAttribute("x2", x(xs[index]));
+        guide.setAttribute("visibility", "visible");
+        tip.show(
+          [
+            `${xs[index]} nodes`,
+            ...study.series.map((series) => `${series.label}, ${series.levels[index]} levels: ${label(values(series)[index])}`),
+          ],
+          event.clientX,
+          event.clientY
+        );
+      });
+      figure.addEventListener("pointerleave", () => {
+        guide.setAttribute("visibility", "hidden");
+        tip.hide();
+      });
+      stage.replaceChildren(figure);
+    }
+
+    function setMode(value) {
+      mode = value;
+      press(modes, value);
+      draw();
+    }
+
+    const game = study.game;
+    facts.replaceChildren(
+      ...[
+        `${game.scenarios} scenarios, ${game.size} grid points, ${game.steps} time steps`,
+        ...study.series.map((series) => {
+          const each = operationsPerLevel(series);
+          return `${series.label}: ${format(each[each.length - 1], 0)} operations per level at ${xs[xs.length - 1]} nodes`;
+        }),
+      ].map((text) => html("span", {}, null, text))
+    );
+    draw();
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Mounting                                                            */
   /* ------------------------------------------------------------------ */
 
   const renderers = {
     "benchmarks-allocator": renderBenchmarkAllocator,
     "benchmarks-environment": renderBenchmarkEnvironment,
+    "benchmarks-network": renderBenchmarkNetwork,
     "benchmarks-size": (container, data) => scalingChart(container, data, "size"),
     "benchmarks-summary": renderBenchmarkSummary,
     "benchmarks-systems": (container, data) => scalingChart(container, data, "systems"),
@@ -2957,6 +3321,7 @@
     ergodic: renderErgodic,
     "ergodic-convergence": renderErgodicConvergence,
     "ergodic-newsvendor": renderErgodicNewsvendor,
+    "gauss-seidel": renderGaussSeidel,
     hamiltonians: renderHamiltonians,
     network: renderNetwork,
     operators: renderOperators,
@@ -3023,6 +3388,8 @@
       passOrder,
       curveBranches,
       iterationRange,
+      sweepProgress,
+      operationsPerLevel,
     };
   } else if (typeof document$ !== "undefined") {
     document$.subscribe(mountAll);

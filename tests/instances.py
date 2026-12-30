@@ -1,4 +1,4 @@
-"""Named instances of the finite-horizon game, shared by the tests and figures.
+"""Named games of one node and of a supply network, shared by tests and figures.
 
 Each instance is a regime that has broken a solver of mean field games
 before, or that sits on a structural boundary of the scheme: the coupled
@@ -13,10 +13,18 @@ kink of the numerical Hamiltonian.
 `tests/solvers/test_properties.py` replays them as explicit Hypothesis
 examples, so a regression in one of these regimes fails on every run rather
 than only when a random draw finds it. A new regime that breaks a solver is added here.
+
+A `NetworkInstance` puts one such game at every node of a supply network.
+`NETWORK_INSTANCES` holds the networks on a structural boundary of the
+sweeps: a single node, a serial chain, a distribution network, a tree whose
+labels are not in level order, a network without rationing, a supplier that
+starts in backlog and fills almost no order, nodes with a coupling cost of
+their own, and order rates of either sign.
+`tests/solvers/test_properties.py` replays them in the same way.
 """
 
 import itertools
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal, TypeVar
 
@@ -32,6 +40,7 @@ from meanflux import (
     LocalCouplingCost,
     MeanTargetCouplingCost,
     OrderRateHamiltonian,
+    SupplyNetwork,
     TimeGrid,
 )
 from meanflux.numerics import midpoint
@@ -338,14 +347,15 @@ class Instance:
         )
 
 
-_ProblemT = TypeVar("_ProblemT", FiniteHorizonProblem, ErgodicProblem)
+_ProblemT = TypeVar("_ProblemT", bound=FiniteHorizonProblem | ErgodicProblem)
 
 
-def with_density_guess(problem: _ProblemT, density_guess: torch.Tensor) -> _ProblemT:
-    """Return `problem` with `density_guess` as the density its solve starts from.
+def rebuilt(problem: _ProblemT, **changes: Any) -> _ProblemT:
+    """Return `problem` with the arguments of `changes` in place of its own.
 
-    The new problem shares every module and tensor of `problem`, so a test
-    compares a solve from a guess with the solve of the same data.
+    The new problem shares every other module and tensor of `problem`, so a
+    test compares the solves of two problems that differ in the changed
+    arguments only.
     """
     arguments: dict[str, Any] = {
         "hamiltonian": problem.hamiltonian,
@@ -357,16 +367,20 @@ def with_density_guess(problem: _ProblemT, density_guess: torch.Tensor) -> _Prob
         "network": problem.network,
         "population_weight": problem.population_weight,
         "rationing": problem.rationing,
-        "density_guess": density_guess,
+        "density_guess": problem.density_guess,
     }
     if isinstance(problem, FiniteHorizonProblem):
-        return FiniteHorizonProblem(
+        arguments.update(
             time_grid=problem.time_grid,
             initial_density=problem.initial_density,
             terminal_cost=problem.terminal_cost,
-            **arguments,
         )
-    return ErgodicProblem(**arguments)
+    return type(problem)(**{**arguments, **changes})
+
+
+def with_density_guess(problem: _ProblemT, density_guess: torch.Tensor) -> _ProblemT:
+    """Return `problem` with `density_guess` as the density its solve starts from."""
+    return rebuilt(problem, density_guess=density_guess)
 
 
 def batch_key(instance: Instance) -> tuple[object, ...]:
@@ -574,3 +588,319 @@ BATCHES = tuple(
     if len(group) > 1
 )
 """Groups of named instances that share a batch key, with two or more each."""
+
+
+def relabelled_supplier(
+    supplier: Sequence[int | None], labels: Sequence[int]
+) -> tuple[int | None, ...]:
+    """Return the suppliers of a network whose node `v` is renamed `labels[v]`."""
+    renamed: list[int | None] = [None] * len(supplier)
+    for node, parent in enumerate(supplier):
+        renamed[labels[node]] = None if parent is None else labels[parent]
+    return tuple(renamed)
+
+
+@dataclass(frozen=True)
+class NetworkInstance:
+    """A game on a supply network, given by the game of every node.
+
+    Attributes:
+        name: Identifier, used as the pytest parameter id.
+        supplier: Supplier of every node, `None` for the root.
+        nodes: Game of every node, in the order of the labels. The nodes
+            share one `batch_key`, so they live on one grid.
+        population_weight: Mass of the firms at every node per unit mass of
+            firms at its supplier.
+        rationing: Whether the stockouts of a supplier ration its customers.
+        fill_factor: Fill factor given to the problem, the same at every
+            node.
+    """
+
+    name: str
+    supplier: tuple[int | None, ...]
+    nodes: tuple[Instance, ...]
+    population_weight: tuple[float, ...]
+    rationing: bool = True
+    fill_factor: float = 1.0
+
+    @property
+    def num_nodes(self) -> int:
+        """Return the number of nodes."""
+        return len(self.supplier)
+
+    @property
+    def grid(self) -> Grid:
+        """Return the inventory grid of every node."""
+        return self.nodes[0].grid
+
+    def relabelled(self, labels: Sequence[int]) -> "NetworkInstance":
+        """Return the same network with node `v` renamed `labels[v]`."""
+        order = sorted(range(self.num_nodes), key=lambda node: labels[node])
+        return replace(
+            self,
+            supplier=relabelled_supplier(self.supplier, labels),
+            nodes=tuple(self.nodes[node] for node in order),
+            population_weight=tuple(self.population_weight[node] for node in order),
+        )
+
+    def problem(
+        self, *, dtype: torch.dtype = torch.float64, device: str = "cpu"
+    ) -> FiniteHorizonProblem:
+        """Return the finite-horizon problem, with coefficients of shape `(V,)`."""
+        return batched_network_problem([self], (), dtype=dtype, device=device)
+
+    def ergodic_problem(
+        self, *, dtype: torch.dtype = torch.float64, device: str = "cpu"
+    ) -> ErgodicProblem:
+        """Return the stationary game of the network, without horizon and start."""
+        return batched_ergodic_network_problem([self], (), dtype=dtype, device=device)
+
+
+def network_key(instance: NetworkInstance) -> tuple[object, ...]:
+    """Return what network instances must share to be solved as one batch."""
+    return (instance.supplier, instance.rationing, batch_key(instance.nodes[0]))
+
+
+def _network_arguments(
+    instances: Sequence[NetworkInstance],
+    batch_shape: Sequence[int] | None,
+    **options: Any,
+) -> dict[str, Any]:
+    """Return the arguments that both problems of a batch of networks share.
+
+    Every coefficient has the shape `(*batch_shape, V)`, with the scenarios
+    in the order of `instances`.
+    """
+    first = instances[0]
+    if any(network_key(item) != network_key(first) for item in instances):
+        raise ValueError("Networks of one batch must share their network key.")
+    if any(
+        batch_key(node) != batch_key(first.nodes[0])
+        for item in instances
+        for node in item.nodes
+    ):
+        raise ValueError("The nodes of a network must share their batch key.")
+    shape = (len(instances),) if batch_shape is None else tuple(batch_shape)
+
+    def scenarios(rows: Sequence[Sequence[float]]) -> torch.Tensor:
+        return torch.tensor(rows, **options).reshape(*shape, first.num_nodes)
+
+    def coefficient(read: Callable[[Instance], float]) -> torch.Tensor:
+        return scenarios([[read(node) for node in item.nodes] for item in instances])
+
+    def cost(index: int) -> torch.Tensor:
+        return coefficient(lambda item: item.costs[index])
+
+    def coupling_coefficient(index: int) -> torch.Tensor:
+        return coefficient(lambda item: _coupling_numbers(item)[index])
+
+    node = first.nodes[0]
+    coupling: CouplingCost | None = None
+    if node.coupling_kind == "local":
+        coupling = LocalCouplingCost(coupling_coefficient(0))
+    elif node.coupling_kind == "mean_target":
+        coupling = MeanTargetCouplingCost(
+            coupling_coefficient(0), coupling_coefficient(1)
+        )
+    return {
+        "hamiltonian": _HAMILTONIANS[node.hamiltonian](cost(0), cost(1), cost(2)),
+        "grid": node.grid,
+        "demand": coefficient(lambda item: item.demand),
+        "volatility": coefficient(lambda item: item.volatility),
+        "coupling_cost": coupling,
+        "fill_factor": scenarios(
+            [[item.fill_factor] * item.num_nodes for item in instances]
+        ),
+        "network": SupplyNetwork(first.supplier, device=options["device"]),
+        "population_weight": scenarios([item.population_weight for item in instances]),
+        "rationing": first.rationing,
+    }
+
+
+def _coupling_numbers(instance: Instance) -> tuple[float, ...]:
+    """Return the coefficients of the coupling cost of an instance as a tuple."""
+    coupling = instance.coupling
+    if coupling is None:
+        return ()
+    return (coupling,) if isinstance(coupling, float) else coupling
+
+
+def batched_network_problem(
+    instances: Sequence[NetworkInstance],
+    batch_shape: Sequence[int] | None = None,
+    *,
+    dtype: torch.dtype = torch.float64,
+    device: str = "cpu",
+) -> FiniteHorizonProblem:
+    """Return one finite-horizon problem with a scenario per network instance.
+
+    Args:
+        instances: Instances with one `network_key`.
+        batch_shape: Batch shape of the problem, whose scenarios are the
+            instances in row-major order. `(len(instances),)` by default,
+            and `()` gives one instance without a batch dimension.
+        dtype: Floating-point dtype of the tensors.
+        device: Device of the tensors.
+
+    Raises:
+        ValueError: If the instances do not share a `network_key`, or the
+            nodes of one do not share a `batch_key`.
+    """
+    arguments = _network_arguments(instances, batch_shape, dtype=dtype, device=device)
+    first = instances[0]
+    densities = torch.stack(
+        [
+            torch.stack(
+                [
+                    node.initial_density(dtype=dtype, device=device)
+                    for node in item.nodes
+                ]
+            )
+            for item in instances
+        ]
+    )
+    for name in ("demand", "fill_factor"):
+        arguments[name] = arguments[name].unsqueeze(-1)
+    return FiniteHorizonProblem(
+        time_grid=first.nodes[0].time_grid,
+        initial_density=densities.reshape(
+            *arguments["volatility"].shape, first.grid.size
+        ),
+        **arguments,
+    )
+
+
+def batched_ergodic_network_problem(
+    instances: Sequence[NetworkInstance],
+    batch_shape: Sequence[int] | None = None,
+    *,
+    dtype: torch.dtype = torch.float64,
+    device: str = "cpu",
+) -> ErgodicProblem:
+    """Return one ergodic problem with a scenario per network instance.
+
+    The arguments and the errors are those of `batched_network_problem`.
+    """
+    return ErgodicProblem(
+        **_network_arguments(instances, batch_shape, dtype=dtype, device=device)
+    )
+
+
+# The properties solve every named network several times with every solver,
+# so its nodes live on a coarse grid with few time steps.
+_RETAILER = Instance(
+    name="retailer",
+    hamiltonian="order_rate",
+    costs=(1.0, 0.2, 2.0),
+    demand=0.6,
+    volatility=0.5,
+    initial_mean=2.0,
+    initial_variance=0.5,
+    steps=3,
+    size=21,
+)
+_TRADER = replace(MEAN_TARGET, name="trader", steps=3, size=21)
+_WHOLESALER = replace(
+    _RETAILER, name="wholesaler", costs=(0.8, 0.15, 3.0), demand=0.0, volatility=0.6
+)
+_FACTORY = replace(
+    _RETAILER, name="factory", costs=(1.2, 0.1, 4.0), demand=0.0, volatility=0.7
+)
+
+SERIAL_CHAIN = NetworkInstance(
+    name="serial_chain",
+    supplier=(None, 0, 1),
+    nodes=(_FACTORY, _WHOLESALER, _RETAILER),
+    population_weight=(1.0, 0.8, 1.5),
+)
+"""A factory that supplies a wholesaler, which supplies a retailer."""
+
+LABELLED_TREE = NetworkInstance(
+    name="labelled_tree",
+    supplier=(1, None, 1, 0, 3),
+    nodes=(
+        _WHOLESALER,
+        _FACTORY,
+        replace(_RETAILER, demand=0.9),
+        replace(_WHOLESALER, costs=(1.0, 0.3, 2.5)),
+        _RETAILER,
+    ),
+    population_weight=(1.0, 1.0, 0.5, 1.25, 2.0),
+)
+"""A tree of depth 3 whose root is node 1, so the labels are not in level order."""
+
+SUPPLIER_IN_BACKLOG = replace(
+    SERIAL_CHAIN,
+    name="supplier_in_backlog",
+    nodes=(replace(_FACTORY, initial_mean=-2.5), _WHOLESALER, _RETAILER),
+)
+"""The serial chain whose factory starts in backlog.
+
+The factory fills almost no order at first, so the kink of the order rate
+at the fill factor zero is active at its customer.
+"""
+
+CONGESTED_CHAIN = replace(
+    SERIAL_CHAIN,
+    name="congested_chain",
+    nodes=(
+        replace(_FACTORY, coupling=0.5),
+        replace(_WHOLESALER, coupling=2.0),
+        replace(_RETAILER, coupling=1.0),
+    ),
+)
+"""The serial chain with a local coupling cost at every node, each its own."""
+
+NETWORK_INSTANCES = (
+    # The network of one node is the game of that node.
+    NetworkInstance(
+        name="single_node",
+        supplier=(None,),
+        nodes=(_RETAILER,),
+        population_weight=(1.0,),
+    ),
+    SERIAL_CHAIN,
+    # One level of three customers, solved in one call of the node solver.
+    NetworkInstance(
+        name="distribution",
+        supplier=(None, 0, 0, 0),
+        nodes=(
+            _FACTORY,
+            _RETAILER,
+            replace(_RETAILER, demand=0.3),
+            replace(_RETAILER, demand=1.0, volatility=0.8),
+        ),
+        population_weight=(1.0, 0.5, 1.0, 2.0),
+    ),
+    LABELLED_TREE,
+    # The system is triangular, and the given fill factor stays as it is.
+    replace(LABELLED_TREE, name="without_rationing", rationing=False, fill_factor=0.9),
+    SUPPLIER_IN_BACKLOG,
+    CONGESTED_CHAIN,
+    # Firms of the linear-quadratic game may return goods, so the orders
+    # that reach a supplier have either sign.
+    NetworkInstance(
+        name="returns",
+        supplier=(None, 0, 0),
+        nodes=(
+            _TRADER,
+            replace(_TRADER, costs=(1.0, 1.0, -1.0), initial_mean=3.0),
+            replace(_TRADER, demand=0.0, coupling=(1.0, -1.0)),
+        ),
+        population_weight=(1.0, 1.0, 0.75),
+    ),
+)
+"""Hand-picked networks, replayed by every property of the network solvers."""
+
+NETWORK_BATCHES = (
+    (
+        SERIAL_CHAIN,
+        SUPPLIER_IN_BACKLOG,
+        replace(SERIAL_CHAIN, population_weight=(1.0, 2.0, 0.5), fill_factor=0.7),
+    ),
+    (
+        LABELLED_TREE,
+        replace(LABELLED_TREE, population_weight=(0.5, 1.0, 1.5, 1.0, 0.75)),
+    ),
+)
+"""Groups of named networks that share a network key, solved as one batch."""
