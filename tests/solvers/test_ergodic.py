@@ -1874,6 +1874,11 @@ def test_vmap_of_a_graph_solve_runs_eagerly(monkeypatch: pytest.MonkeyPatch) -> 
 
 @pytest.mark.gpu
 def test_a_graph_solve_allocates_no_more_than_the_eager_solve() -> None:
+    # The first jvp loads PyTorch's decompositions. Its import frames can
+    # keep the first solve's tensors alive until cyclic garbage collection.
+    # Initialise forward AD on the CPU before measuring either CUDA path.
+    x = torch.zeros(1)
+    torch.func.jvp(torch.neg, (x,), (x,))
     problem = scenarios_problem("cuda")
     options: dict[str, Any] = {"tol": 1e-300, "max_iter": 3, "check_interval": 1}
     peaks = []

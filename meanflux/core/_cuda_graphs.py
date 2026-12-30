@@ -10,6 +10,7 @@ written once.
 """
 
 from collections.abc import Callable
+from inspect import signature
 
 import torch
 
@@ -39,6 +40,15 @@ def capturable(*state: torch.Tensor) -> bool:
         all(tensor.is_cuda and not tensor.requires_grad for tensor in state)
         and not transform_active()
     )
+
+
+def _solver_graph() -> torch.cuda.CUDAGraph:
+    """Create a graph for a deterministic solver block."""
+    # PyTorch can reserve seed and offset tensors before capture. They
+    # overlap the peak of the step even when no random numbers are drawn.
+    if "num_rng_states" in signature(torch.cuda.CUDAGraph).parameters:
+        return torch.cuda.CUDAGraph(num_rng_states=0)
+    return torch.cuda.CUDAGraph()
 
 
 def capture_block(
@@ -75,7 +85,7 @@ def capture_block(
         The graph of the block.
     """
     fields = ("converged", "num_iterations", "residual")
-    graph = torch.cuda.CUDAGraph()
+    graph = _solver_graph()
     with torch.cuda.graph(graph):
         for _ in range(count):
             next_state = step(*state, status)
