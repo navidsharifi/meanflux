@@ -479,6 +479,35 @@ CONGESTION = Instance(
 COARSE_TIME_CONGESTION = replace(CONGESTION, name="coarse_time_congestion", steps=2)
 """At a time step of 0.5, four Newton iterations leave an HJB residual near 2e-6."""
 
+LOW_VOLATILITY_CONGESTION = tuple(
+    replace(
+        CONGESTION,
+        name=f"low_volatility_congestion_{size}",
+        costs=(1.59, 0.71, 1.92),
+        demand=0.587,
+        volatility=0.157,
+        coupling=cost,
+        size=size,
+    )
+    for size, cost in ((40, 25.2), (80, 8.0))
+)
+"""Stationary games of issue #59 that need a warm start.
+
+The shared `INSTANCES` tests require convergence from the default start.
+These games instead exercise continuation from higher volatility.
+"""
+
+TRANSPORT_DOMINATED = Instance(
+    name="transport_dominated",
+    hamiltonian="order_rate",
+    costs=(0.5, 1.0, 3.0),
+    demand=1.5,
+    volatility=0.1,
+    initial_mean=2.0,
+    initial_variance=0.3,
+)
+"""The uncoupled game of issue #59, whose HJB start fails at 401 and 1601 points."""
+
 HERDING_WITHOUT_DEMAND = Instance(
     name="herding_without_demand",
     hamiltonian="order_rate",
@@ -552,15 +581,7 @@ INSTANCES = (
     replace(MEAN_TARGET, name="crowded_point_mass", coupling=2.0, initial_variance=0.0),
     # Grid Peclet number |b| h / (2 nu) = 35 |b| for a drift b, so the
     # upwind part of the scheme carries the transport.
-    Instance(
-        name="transport_dominated",
-        hamiltonian="order_rate",
-        costs=(0.5, 1.0, 3.0),
-        demand=1.5,
-        volatility=0.1,
-        initial_mean=2.0,
-        initial_variance=0.3,
-    ),
+    TRANSPORT_DOMINATED,
     # Eleven points and a volatility of 0.1, so the grid Peclet number is
     # about 140 |b|. Newton's method on the value and the density together
     # left the nonnegative densities here and stalled, and the stationary

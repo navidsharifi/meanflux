@@ -341,6 +341,48 @@ move in time.</p>
       members:
         - ErgodicSolver
 
+### Low volatility
+
+If a coupled game fails from the uniform density, try
+[continuation](#continuation) from a higher volatility. For example, the
+two order-rate games in [issue #59](https://github.com/navidsharifi/meanflux/issues/59)
+have ordering, holding and backlog costs of 1.59, 0.71 and 1.92, and demand
+0.587. On the interval $[-6, 8]$, the following sequence works in float64
+for a local coupling cost of 25.2 on 40 points and 8 on 80 points.
+
+```python
+import torch
+
+from meanflux import (
+    ContinuationSolver,
+    ErgodicProblem,
+    ErgodicSolver,
+    Grid,
+    LocalCouplingCost,
+    OrderRateHamiltonian,
+)
+
+volatility = torch.tensor(
+    [1.0, 0.7, 0.5, 0.35, 0.25, 0.2, 0.18, 0.157], dtype=torch.float64
+)
+problem = ErgodicProblem(
+    hamiltonian=OrderRateHamiltonian(1.59, 0.71, 1.92, dtype=torch.float64),
+    grid=Grid(lower=-6.0, upper=8.0, size=40),
+    demand=0.587,
+    volatility=volatility[:, None],
+    coupling_cost=LocalCouplingCost(25.2, dtype=torch.float64),
+)
+path = ContinuationSolver(ErgodicSolver()).solve(problem)
+assert bool(path.status.converged.all())
+density = path.density[-1]
+```
+
+Check every point before using the final density. A density from the
+middle of a converged finite-horizon solve on the same grid can also
+serve as `density_guess`. Its accuracy depends on the horizon and the game.
+Without a coupling cost the HJB equation is independent of the density.
+Neither density guess can repair a failed HJB start in that case.
+
 ## Gauss-Seidel sweeps
 
 `GaussSeidelSolver` wraps a solver of independent nodes and solves a
