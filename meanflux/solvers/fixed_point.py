@@ -159,8 +159,16 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
         tol: Positive tolerance on the residual of the discrete system.
         check_interval: Number of iterations between two host reads of the
             convergence flags, at least 1. The result does not depend on it.
-        newton_iterations: Newton iterations of each implicit HJB step, at
-            least 1 (see `meanflux.numerics.hjb_step`).
+        newton_iterations: Newton iterations per implicit HJB step, at least
+            1 (see `meanflux.numerics.hjb_step`). On a coarse time grid the
+            default of four can leave the HJB residual above `tol` even
+            when the density has settled. Increasing `max_iter` repeats
+            the outer iteration with the same Newton count. Try
+            `newton_iterations=6` and check `result.status.residual` again.
+            If the density oscillates, reduce `relaxation` as well. For
+            example, six Newton iterations with `relaxation=0.5` reach
+            `tol=1e-8` on the 41-point congestion test with two time
+            steps of size 0.5 in float64.
         chunk_size: Number of scenarios solved at a time, at least 1, or
             `None` to solve the whole batch at once. The result does not
             depend on it beyond rounding, and the convergence flags are read
