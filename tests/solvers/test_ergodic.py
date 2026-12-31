@@ -26,6 +26,7 @@ from torch import nn
 from torch.autograd import gradcheck, gradgradcheck
 
 from meanflux import (
+    ContinuationSolver,
     ErgodicProblem,
     ErgodicResult,
     ErgodicSolver,
@@ -52,11 +53,14 @@ from tests.instances import (
     ERGODIC_MEAN_TARGET_GAME,
     HERDING_WITHOUT_DEMAND,
     INSTANCES,
+    LOW_VOLATILITY_CONGESTION,
     MEAN_TARGET,
     SATURATING_TARGET_GAME,
+    TRANSPORT_DOMINATED,
     UPPER_END,
     Instance,
     newsvendor_problem,
+    rebuilt,
     saturating_target_problem,
     with_density_guess,
 )
@@ -240,6 +244,39 @@ def test_solution_solves_the_discrete_system(instance: Instance) -> None:
     assert float(hjb.abs().max()) <= SOLVED
     assert float(fokker_planck.abs().max()) <= SOLVED
     assert_stationary_density(problem, result, torch.float64)
+
+
+@pytest.mark.parametrize(
+    "instance", LOW_VOLATILITY_CONGESTION, ids=lambda item: item.name
+)
+def test_volatility_continuation_solves_strong_congestion(
+    instance: Instance, device: torch.device
+) -> None:
+    # At the target volatility the uniform start can leave Newton's method
+    # and policy iteration outside the basin of the equilibrium (issue #59).
+    volatility = torch.tensor(
+        [1.0, 0.7, 0.5, 0.35, 0.25, 0.2, 0.18, instance.volatility],
+        dtype=torch.float64,
+        device=device,
+    )
+    problem = rebuilt(
+        instance.ergodic_problem(device=str(device)), volatility=volatility[:, None]
+    )
+    solver = ErgodicSolver()
+    forward = ContinuationSolver(solver).solve(problem)
+    assert bool(forward.status.converged.all())
+    backward = ContinuationSolver(solver, reverse=True).solve(
+        with_density_guess(problem, forward.density[-1])
+    )
+    assert bool(backward.status.converged.all())
+    for result in (forward, backward):
+        hjb, fokker_planck = equations(problem, result)
+        assert float(hjb.abs().max()) <= solver.tol
+        assert float(fokker_planck.abs().max()) <= solver.tol
+        assert_stationary_density(problem, result, torch.float64)
+    torch.testing.assert_close(
+        forward.density, backward.density, rtol=0.0, atol=solver.tol
+    )
 
 
 def closed_form_errors(size: int) -> list[dict[str, float]]:
@@ -558,11 +595,13 @@ def test_a_game_without_coupling_is_solved_by_the_start(instance: Instance) -> N
 # of the stationary density. The mode is in the interior of the grid in the
 # first game and near its upper end in the second one, about 390 points from
 # the first point, where the reduced matrix of that point is ill-conditioned.
+# The third game is the 81-point control for the finer grids of issue #59.
 @pytest.mark.parametrize(
     "instance",
     [
         replace(CONGESTION, coupling=None, size=401),
         replace(UPPER_END, coupling=None, volatility=0.1, size=401),
+        replace(TRANSPORT_DOMINATED, size=81),
     ],
     ids=lambda item: item.name,
 )
