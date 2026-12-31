@@ -107,7 +107,10 @@ def hjb_step(
         fill_factor: Fill factor $\varphi$ per node, shape `(*batch, V)`.
             Defaults to 1, no rationing.
         newton_iterations: Number of Newton iterations, at least 1. One
-            iteration is the step linearised at $u^{n+1}$.
+            iteration is the step linearised at $u^{n+1}$. The count is
+            fixed to avoid a convergence check on the host. For a large
+            `step_size`, the default of four may leave a large residual
+            in the implicit equation. Try six iterations or a finer time grid.
 
     Returns:
         $u^n$, with the broadcast shape of the inputs, the device of

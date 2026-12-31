@@ -476,6 +476,9 @@ CONGESTION = Instance(
 )
 """The order-rate game with a `LocalCouplingCost`, which has no closed form."""
 
+COARSE_TIME_CONGESTION = replace(CONGESTION, name="coarse_time_congestion", steps=2)
+"""At a time step of 0.5, four Newton iterations leave an HJB residual near 2e-6."""
+
 HERDING_WITHOUT_DEMAND = Instance(
     name="herding_without_demand",
     hamiltonian="order_rate",
@@ -541,6 +544,7 @@ INSTANCES = (
     # The model of the proposal with a local coupling of the density,
     # strictly monotone, which spreads the firms over inventory levels.
     CONGESTION,
+    COARSE_TIME_CONGESTION,
     # A congestion cost four times larger: the plain fixed-point iteration
     # no longer converges, and a relaxation of one half does (D173).
     replace(CONGESTION, name="crowd_averse", coupling=8.0),

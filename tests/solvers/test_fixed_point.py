@@ -26,6 +26,7 @@ from meanflux import (
     SupplyNetwork,
     TimeGrid,
 )
+from meanflux.core import ConvergenceStatus
 from meanflux.numerics import (
     fokker_planck_step,
     hjb_step,
@@ -34,6 +35,7 @@ from meanflux.numerics import (
 )
 from tests.fixture_types import HostSyncCounter, OperationCounter
 from tests.instances import (
+    COARSE_TIME_CONGESTION,
     CONGESTION,
     INSTANCES,
     MEAN_TARGET_GAME,
@@ -317,6 +319,27 @@ def test_relaxation_solves_a_strong_congestion() -> None:
     assert not bool(plain.converged)
     assert float(plain.residual) > 1.0
     assert bool(damped.converged)
+
+
+def test_more_newton_iterations_resolve_the_hjb_residual_on_large_time_steps(
+    device: torch.device,
+) -> None:
+    problem = COARSE_TIME_CONGESTION.problem(device=str(device))
+
+    def solve(count: int) -> ConvergenceStatus:
+        solver = FixedPointSolver(
+            relaxation=0.5, max_iter=40, tol=1e-8, newton_iterations=count
+        )
+        return solver.solve(problem).status
+
+    four = solve(4)
+    six = solve(6)
+
+    assert not bool(four.converged)
+    assert int(four.num_iterations) == 40
+    assert 1e-6 < float(four.residual) < 1e-5
+    assert bool(six.converged)
+    assert float(six.residual) <= 1e-8
 
 
 def test_residual_detects_an_unconverged_newton_iteration() -> None:
