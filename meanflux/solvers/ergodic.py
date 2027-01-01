@@ -169,6 +169,7 @@ References:
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
+from typing import Literal
 
 import torch
 import torch.nn.functional as F
@@ -235,6 +236,12 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
     Args:
         max_iter: Maximum number of iterations of each stage, at least 1.
         tol: Positive tolerance on the residual of the discrete system.
+        hjb_start: Initial relative value for the HJB stage. The default
+            `"zero"` starts from zero. With `"running_cost"` the solver
+            starts from the Hamiltonian's running cost minus its spatial
+            mean. This can help on fine grids at low volatility. Both
+            choices start the ergodic constant at zero and use the same
+            `density_guess` for the coupling cost.
         check_interval: Number of iterations between two host reads of the
             convergence flags, at least 1. The result does not depend on it.
         cuda_graph: Whether each stage captures the `check_interval`
@@ -255,8 +262,7 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
             `torch.func` transforms, where no value can be read.
 
     Raises:
-        TypeError: If an option is not a Python number or bool of the right
-            kind.
+        TypeError: If an option has the wrong type.
         ValueError: If an option is out of range.
 
     Example:
@@ -286,6 +292,7 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
         *,
         max_iter: int = 100,
         tol: float = 1e-8,
+        hjb_start: Literal["zero", "running_cost"] = "zero",
         check_interval: int = 1,
         cuda_graph: bool = False,
         validate: bool = False,
@@ -293,6 +300,14 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
         """Check and store the options."""
         super().__init__()
         validate_count(max_iter, "max_iter", minimum=1)
+        if not isinstance(hjb_start, str):
+            raise TypeError(
+                f"Expected hjb_start to be a str, got {type(hjb_start).__name__}."
+            )
+        if hjb_start not in ("zero", "running_cost"):
+            raise ValueError(
+                f"Expected hjb_start to be 'zero' or 'running_cost', got {hjb_start!r}."
+            )
         validate_count(check_interval, "check_interval", minimum=1)
         for name, flag in (("cuda_graph", cuda_graph), ("validate", validate)):
             if not isinstance(flag, bool):
@@ -300,6 +315,7 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
                     f"Expected {name} to be a bool, got {type(flag).__name__}."
                 )
         self.max_iter = max_iter
+        self.hjb_start = hjb_start
         self.tol = positive_float(tol, "tol")
         self.check_interval = check_interval
         self.cuda_graph = cuda_graph
@@ -307,8 +323,9 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
 
     def extra_repr(self) -> str:
         """Show the options."""
+        start = "" if self.hjb_start == "zero" else f"hjb_start={self.hjb_start!r}, "
         return (
-            f"max_iter={self.max_iter}, tol={self.tol}, "
+            f"max_iter={self.max_iter}, tol={self.tol}, {start}"
             f"check_interval={self.check_interval}, cuda_graph={self.cuda_graph}, "
             f"validate={self.validate}"
         )
@@ -378,7 +395,7 @@ class ErgodicSolver(Solver[ErgodicProblem, ErgodicResult]):
         residual = partial(system.hjb, density=system.start_density())
         (unknowns, _), *_ = self._iterate(
             partial(_hjb_step, system, residual),
-            partial(self._first_state, residual, system.zero_value()),
+            partial(self._first_state, residual, system.initial_value(self.hjb_start)),
         )
         return unknowns
 
@@ -507,9 +524,17 @@ class _System:
             running_cost=problem.hamiltonian.running_cost(problem.grid).to(work),
         )
 
-    def zero_value(self) -> torch.Tensor:
-        r"""Return $(u, \lambda) = (0, 0)$."""
+    def initial_value(self, start: Literal["zero", "running_cost"]) -> torch.Tensor:
+        r"""Return the initial $(u, \lambda)$ with zero spatial mean and $\lambda=0$."""
         problem = self.problem
+        if start == "running_cost":
+            relative = self.running_cost - self.running_cost.mean(dim=-1, keepdim=True)
+            return F.pad(
+                relative.expand(
+                    *problem.batch_shape, problem.num_nodes, problem.grid.size
+                ),
+                (0, 1),
+            )
         return self.demand.new_zeros(
             (*problem.batch_shape, problem.num_nodes, problem.grid.size + 1)
         )
