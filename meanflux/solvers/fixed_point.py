@@ -119,14 +119,10 @@ from meanflux.core.finite_horizon import FiniteHorizonProblem, FiniteHorizonResu
 from meanflux.core.solver_base import Solver
 from meanflux.solvers._blocks import iterate_in_blocks
 from meanflux.solvers._chunks import solve_in_chunks
+from meanflux.solvers._relaxation import aitken_relaxation, validate_relaxation
 from meanflux.solvers._scheme import _Scheme
 
 __all__ = ["FixedPointSolver"]
-
-# Dimensions of a trajectory that belong to one scenario: node, time and grid.
-_SCENARIO_DIMS = (-3, -2, -1)
-# Smallest relaxation that Aitken's rule may choose.
-_MIN_RELAXATION = 1e-2
 
 # An iteration maps its state and the status to the next state. The state
 # starts with the value function and the density.
@@ -241,18 +237,7 @@ class FixedPointSolver(Solver[FiniteHorizonProblem, FiniteHorizonResult]):
     ) -> None:
         """Check and store the options."""
         super().__init__()
-        relaxation = positive_float(relaxation, "relaxation")
-        if relaxation > 1.0:
-            raise ValueError(f"Expected relaxation in (0, 1], got {relaxation}.")
-        if acceleration is not None and not isinstance(acceleration, str):
-            raise TypeError(
-                "Expected acceleration to be a str or None, "
-                f"got {type(acceleration).__name__}."
-            )
-        if acceleration not in (None, "aitken"):
-            raise ValueError(
-                f"Expected acceleration to be None or 'aitken', got {acceleration!r}."
-            )
+        relaxation = validate_relaxation(relaxation, acceleration)
         for name, count in (
             ("max_iter", max_iter),
             ("check_interval", check_interval),
@@ -424,37 +409,5 @@ def _iterate_with_aitken(
         status.freeze(value, next_value),
         status.freeze(density, update),
         next_gap,
-        _aitken_relaxation(gap, next_gap, relaxation),
-    )
-
-
-def _aitken_relaxation(
-    previous: torch.Tensor, gap: torch.Tensor, relaxation: torch.Tensor
-) -> torch.Tensor:
-    r"""Return the relaxation of Aitken's rule per scenario.
-
-    $-\omega \langle r, r' - r \rangle / \lVert r' - r \rVert^2$ for the gaps $r$
-    before and $r'$ after a step of relaxation $\omega$, kept in
-    $[10^{-2}, 1]$. Where the gap did not change the relaxation is kept. The
-    bounds are applied through masks, so the derivative is that of the
-    branch taken.
-
-    Args:
-        previous: Gap before the step, shape `(*batch, V, Nt + 1, Nx)`.
-        gap: Gap after the step, of the same shape.
-        relaxation: Relaxation of the step, shape `(*batch,)`.
-
-    Returns:
-        The relaxation of the next step, shape `(*batch,)`.
-    """
-    change = gap - previous
-    projection = (previous * change).sum(dim=_SCENARIO_DIMS)
-    squared_norm = change.square().sum(dim=_SCENARIO_DIMS)
-    moved = squared_norm > 0.0
-    estimate = -relaxation * projection / torch.where(moved, squared_norm, 1.0)
-    estimate = torch.where(moved, estimate, relaxation)
-    return torch.where(
-        estimate > 1.0,
-        1.0,
-        torch.where(estimate >= _MIN_RELAXATION, estimate, _MIN_RELAXATION),
+        aitken_relaxation(gap, next_gap, relaxation),
     )

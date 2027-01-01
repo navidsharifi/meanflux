@@ -78,7 +78,7 @@ References:
 
 import dataclasses
 import math
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 import torch
 
@@ -92,6 +92,7 @@ from meanflux.core.precision import working_dtype
 from meanflux.core.solver_base import Solver
 from meanflux.numerics.quadrature import lower_partial_moment
 from meanflux.solvers._problem_adapter import _ProblemAdapter
+from meanflux.solvers._relaxation import aitken_relaxation, validate_relaxation
 
 __all__ = ["GaussSeidelSolver"]
 
@@ -113,6 +114,12 @@ class GaussSeidelSolver(Solver[_ProblemT, _ResultT]):
             for a `meanflux.core.FiniteHorizonProblem` and
             `meanflux.ErgodicSolver` for a `meanflux.core.ErgodicProblem`.
             Its tolerance applies to the equations of every node.
+        relaxation: Weight in $(0, 1]$ of the newly implied fill factor
+            in the next sweep. The default takes the full update.
+        acceleration: With `"aitken"`, start at `relaxation` and adapt the
+            weight per scenario from successive fill factor gaps, in
+            $[0.01, 1]$. With `None` the weight stays fixed. Neither option
+            affects the residual test or a solve without rationing.
         max_iter: Maximum number of sweeps, at least 1.
         tol: Positive tolerance on the change of the fill factor over a
             sweep.
@@ -178,6 +185,8 @@ class GaussSeidelSolver(Solver[_ProblemT, _ResultT]):
         self,
         solver: Solver[_ProblemT, _ResultT],
         *,
+        relaxation: float = 1.0,
+        acceleration: Literal["aitken"] | None = None,
         max_iter: int = 50,
         tol: float = 1e-8,
         check_interval: int = 1,
@@ -190,6 +199,8 @@ class GaussSeidelSolver(Solver[_ProblemT, _ResultT]):
             )
         for name, count in (("max_iter", max_iter), ("check_interval", check_interval)):
             validate_count(count, name, minimum=1)
+        self.relaxation = validate_relaxation(relaxation, acceleration)
+        self.acceleration = acceleration
         self.solver = solver
         self.max_iter = max_iter
         self.tol = positive_float(tol, "tol")
@@ -198,6 +209,7 @@ class GaussSeidelSolver(Solver[_ProblemT, _ResultT]):
     def extra_repr(self) -> str:
         """Show the options."""
         return (
+            f"relaxation={self.relaxation}, acceleration={self.acceleration!r}, "
             f"max_iter={self.max_iter}, tol={self.tol}, "
             f"check_interval={self.check_interval}"
         )
@@ -251,6 +263,12 @@ class GaussSeidelSolver(Solver[_ProblemT, _ResultT]):
         levels = _levels(network)
         # Position of every node among the nodes of the levels, deepest first.
         placement = torch.argsort(torch.cat(levels[::-1]))
+        previous_change = None
+        weight = (
+            stockouts.new_full(batch_shape, self.relaxation)
+            if problem.rationing and self.acceleration == "aitken"
+            else None
+        )
         solution: _ResultT | None = None
         for iteration in range(self.max_iter):
             swept, swept_stockouts, solved = self._sweep(
@@ -262,6 +280,19 @@ class GaussSeidelSolver(Solver[_ProblemT, _ResultT]):
                     problem.fill_factor, problem
                 ) * network.gather_supplier(swept_stockouts - stockouts)
                 gap = change.abs().amax(dim=(-2, -1))
+                # Mix only the input of the next sweep. A small step must
+                # never hide a large mismatch in the current fill factors.
+                if weight is not None:
+                    if previous_change is not None:
+                        weight = aitken_relaxation(previous_change, change, weight)
+                    previous_change = change
+                    swept_stockouts = torch.lerp(
+                        stockouts, swept_stockouts, weight[..., None, None]
+                    )
+                elif self.relaxation != 1.0:
+                    swept_stockouts = torch.lerp(
+                        stockouts, swept_stockouts, self.relaxation
+                    )
             else:
                 gap = torch.zeros_like(status.residual)
             residual = torch.where(solved, gap, math.inf)
