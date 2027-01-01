@@ -201,6 +201,15 @@ def test_gauss_seidel_solver(guarded_benchmark: GuardedBenchmark) -> None:
     assert result.density.shape == (NETWORK_SCENARIOS, 7, STEPS + 1, GRID)
 
 
+def test_gauss_seidel_aitken(guarded_benchmark: GuardedBenchmark) -> None:
+    problem = network_problem(DEVICE)
+    solver = GaussSeidelSolver(
+        SOLVER, acceleration="aitken", max_iter=2, tol=1e-300, check_interval=5
+    )
+    result = guarded_benchmark(lambda: solver.solve(problem), host_syncs=0)
+    assert result.density.shape == (NETWORK_SCENARIOS, 7, STEPS + 1, GRID)
+
+
 ERGODIC_SCENARIOS = 16
 
 

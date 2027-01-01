@@ -441,12 +441,21 @@ the animation, and hover for values.</p>
 | --- | --- |
 | Order | the levels from the deepest to the root, one call of the node solver per level |
 | Demand of a node | its own demand plus the [`order_flow`](coupling.md#between-the-nodes-of-a-network) of its customers, solved earlier in the same sweep |
-| Fill factor of a node | with `rationing=True`, the fill factor given to the problem times the [`fill_factor`](coupling.md#between-the-nodes-of-a-network) of the sweep before. The first sweep reads the stockouts of the `density_guess`, and without a guess no supplier is out of stock |
+| Fill factor of a node | with `rationing=True`, the fill factor given to the problem times the [`fill_factor`](coupling.md#between-the-nodes-of-a-network) of the sweep before by default. The first sweep reads the stockouts of the `density_guess`, and without a guess no supplier is out of stock |
 | Residual | the largest change of a fill factor over the sweep, over the nodes and the time points, and infinite when the node solver has not converged on a level |
 | Without rationing | the system is triangular, so the first sweep solves it and the residual is zero |
 | Cost | one solve of every node, in as many calls of the node solver as the network has levels |
 | Peak memory | the outputs of the current and of the previous sweep on top of the peak of one level solve. Over a finite horizon these are six trajectories of shape `(B, V, Nt + 1, Nx)`, and eight for a moment |
 | Host reads | one per sweep, on top of those of the node solver |
+
+If rationing makes the fill factors oscillate, try
+`GaussSeidelSolver(nodes, relaxation=0.6)`. Each sweep then takes 60% of
+the change from the fill factors used in that sweep to those implied by
+its supplier densities. With `acceleration="aitken"` the first update uses
+`relaxation` and later updates use a weight between 0.01 and 1, chosen
+separately for each scenario from successive gaps across all nodes and
+times. The stopping test always uses the full gap before damping.
+Without rationing neither option affects the solve.
 
 The node solver is `FixedPointSolver` or `NewtonSolver` for a
 `FiniteHorizonProblem` and `ErgodicSolver` for an `ErgodicProblem`, and its

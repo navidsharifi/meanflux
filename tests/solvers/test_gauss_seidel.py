@@ -39,7 +39,7 @@ from meanflux import (
 from meanflux.coupling import fill_factor, order_flow
 from meanflux.numerics import lower_partial_moment, midpoint
 from tests.fixture_types import HostSyncCounter, OperationCounter
-from tests.instances import with_density_guess
+from tests.instances import strong_rationing_problem, with_density_guess
 from tests.oracles import (
     FirmSimulation,
     gaussian_density,
@@ -273,6 +273,53 @@ def test_every_density_keeps_its_mass_and_sign(network: str) -> None:
     assert bool((result.order_rate >= 0).all())
 
 
+def test_damping_reduces_sweeps_under_strong_rationing() -> None:
+    problem = strong_rationing_problem()
+    nodes = FixedPointSolver(max_iter=1, tol=1e-8, newton_iterations=6)
+    tol = 1e-6
+    plain = GaussSeidelSolver(nodes, tol=tol).solve(problem)
+    assert bool(plain.status.converged)
+
+    # Plain, fixed and adaptive sweeps took 46, 22 and 20 iterations.
+    # Allow for rounding in the stopping sweep on different platforms.
+    for solver in (
+        GaussSeidelSolver(nodes, tol=tol, relaxation=0.6),
+        GaussSeidelSolver(nodes, tol=tol, acceleration="aitken"),
+    ):
+        result = solver.solve(problem)
+        assert bool(result.status.converged)
+        assert float(result.status.residual) <= tol
+        assert int(result.status.num_iterations) < int(plain.status.num_iterations)
+        torch.testing.assert_close(result.density, plain.density, rtol=0.0, atol=2e-5)
+        # Check the equations at the returned solution's own orders and fills.
+        demand, fill = couplings(problem, result.density, result.order_rate)
+        assert float(fill.min()) < 0.2
+        reference = nodes.solve(independent_problem(problem, demand, fill))
+        assert bool(reference.status.converged)
+        for name in ("value", "density", "order_rate"):
+            torch.testing.assert_close(
+                getattr(result, name), getattr(reference, name), rtol=0.0, atol=2e-5
+            )
+
+
+def test_damping_does_not_reduce_the_reported_fill_gap() -> None:
+    problem = network_problem(NETWORKS["serial"])
+    plain = GaussSeidelSolver(NODE_SOLVER, max_iter=1).solve(problem)
+    damped = GaussSeidelSolver(NODE_SOLVER, max_iter=1, relaxation=1e-10).solve(problem)
+    assert not bool(damped.status.converged)
+    assert torch.equal(damped.status.residual, plain.status.residual)
+
+
+def test_without_rationing_relaxation_keeps_the_one_sweep_solution() -> None:
+    problem = network_problem(NETWORKS["serial"], rationing=False)
+    result = GaussSeidelSolver(
+        NODE_SOLVER, relaxation=0.3, acceleration="aitken"
+    ).solve(problem)
+    assert int(result.status.num_iterations) == 1
+    assert float(result.status.residual) == 0.0
+    assert torch.equal(result.density, SOLVER.solve(problem).density)
+
+
 def test_rationing_raises_the_value_of_the_leaves() -> None:
     # Without a coupling cost the value of a leaf depends on its own fill
     # factor only, and a smaller fill factor gives a smaller Hamiltonian.
@@ -407,11 +454,18 @@ def test_vmap_equals_the_batched_solve() -> None:
     )
 
 
-def test_devices_and_dtypes(device: torch.device, dtype: torch.dtype) -> None:
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_devices_and_dtypes(
+    device: torch.device, dtype: torch.dtype, adaptive: bool
+) -> None:
     supplier = NETWORKS["tree"]
     # Ten times above the residual that float32 reaches on this game.
     tol = 1e-3 if dtype == torch.float32 else 1e-9
-    solver = GaussSeidelSolver(FixedPointSolver(tol=tol, max_iter=50), tol=tol)
+    solver = GaussSeidelSolver(
+        FixedPointSolver(tol=tol, max_iter=50),
+        tol=tol,
+        acceleration="aitken" if adaptive else None,
+    )
 
     result = solver.solve(network_problem(supplier, dtype=dtype, device=device))
     reference = solution("tree")
@@ -1198,7 +1252,13 @@ def test_ergodic_check_interval_does_not_change_the_result() -> None:
         assert torch.equal(getattr(rarely, name), getattr(every, name)), name
 
 
-def test_batched_ergodic_scenarios_equal_looped_solves() -> None:
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_batched_ergodic_scenarios_equal_looped_solves(adaptive: bool) -> None:
+    solver = (
+        GaussSeidelSolver(ERGODIC_NODE_SOLVER, tol=1e-10, acceleration="aitken")
+        if adaptive
+        else ERGODIC_SOLVER
+    )
     # No order of the first scenario is filled, whatever the stockouts, so
     # it converges after one sweep and is frozen while the others run.
     supplier = NETWORKS["tree"]
@@ -1207,7 +1267,7 @@ def test_batched_ergodic_scenarios_equal_looped_solves() -> None:
     def problem(fill: torch.Tensor) -> ErgodicProblem:
         return ergodic_problem(supplier, fill_factor=fill)
 
-    batched = ERGODIC_SOLVER.solve(problem(fills[:, None].expand(-1, len(supplier))))
+    batched = solver.solve(problem(fills[:, None].expand(-1, len(supplier))))
 
     assert batched.value.shape == (3, len(supplier), ERGODIC_GRID.size)
     assert batched.ergodic_constant.shape == (3, len(supplier))
@@ -1215,7 +1275,7 @@ def test_batched_ergodic_scenarios_equal_looped_solves() -> None:
     counts = batched.status.num_iterations.tolist()
     assert counts[0] == 1 < counts[1]
     for index, fill in enumerate(fills):
-        alone = ERGODIC_SOLVER.solve(problem(fill.expand(len(supplier))))
+        alone = solver.solve(problem(fill.expand(len(supplier))))
         assert int(alone.status.num_iterations) == counts[index]
         for name in ERGODIC_FIELDS:
             torch.testing.assert_close(
@@ -1629,6 +1689,10 @@ def test_an_ergodic_guess_adds_no_host_sync(
 @pytest.mark.parametrize(
     ("options", "error", "match"),
     [
+        ({"relaxation": 0.0}, ValueError, "relaxation"),
+        ({"relaxation": 1.1}, ValueError, "relaxation"),
+        ({"acceleration": "invalid"}, ValueError, "acceleration"),
+        ({"acceleration": True}, TypeError, "acceleration"),
         ({"max_iter": 0}, ValueError, "max_iter"),
         ({"max_iter": 2.0}, TypeError, "max_iter"),
         ({"tol": 0.0}, ValueError, "tol"),
@@ -1673,9 +1737,16 @@ def test_repr_shows_the_node_solver_and_the_options() -> None:
     text = repr(GaussSeidelSolver(FixedPointSolver(), max_iter=7))
 
     assert text.startswith(
-        "GaussSeidelSolver(\n  max_iter=7, tol=1e-08, check_interval=1"
+        "GaussSeidelSolver(\n  relaxation=1.0, acceleration=None, "
+        "max_iter=7, tol=1e-08, check_interval=1\n"
     )
     assert "(solver): FixedPointSolver(" in text
+    adaptive = GaussSeidelSolver(
+        FixedPointSolver(), relaxation=0.6, acceleration="aitken"
+    )
+    assert repr(adaptive).startswith(
+        "GaussSeidelSolver(\n  relaxation=0.6, acceleration='aitken', "
+    )
 
 
 def test_sweeps_report_a_supplier_whose_customers_truncate_the_grid() -> None:

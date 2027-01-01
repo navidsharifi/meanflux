@@ -811,6 +811,25 @@ def batched_ergodic_network_problem(
     )
 
 
+_STRONG_GRID = Grid(lower=-18.0, upper=8.0, size=105)
+
+
+def strong_rationing_problem(grid: Grid = _STRONG_GRID) -> FiniteHorizonProblem:
+    """Return a chain where the supplier stockouts oscillate between sweeps."""
+    points = grid.points(dtype=torch.float64)
+    density = torch.exp(-0.5 * (points - 1.0).square())
+    return FiniteHorizonProblem(
+        hamiltonian=OrderRateHamiltonian(1.0, 0.1, 4.0, dtype=torch.float64),
+        grid=grid,
+        time_grid=TimeGrid(horizon=2.0, steps=8),
+        initial_density=density / (grid.spacing * density.sum()),
+        demand=torch.tensor([[0.0], [0.0], [1.5]], dtype=torch.float64),
+        volatility=0.5,
+        network=SupplyNetwork.serial(3),
+        population_weight=torch.full((3,), 2.0, dtype=torch.float64),
+    )
+
+
 # The properties solve every named network several times with every solver,
 # so its nodes live on a coarse grid with few time steps.
 _RETAILER = Instance(
