@@ -381,7 +381,25 @@ Check every point before using the final density. A density from the
 middle of a converged finite-horizon solve on the same grid can also
 serve as `density_guess`. Its accuracy depends on the horizon and the game.
 Without a coupling cost the HJB equation is independent of the density.
-Neither density guess can repair a failed HJB start in that case.
+If the initial HJB solve fails, try changing its initial value function.
+For example, the uncoupled game in [issue #59](https://github.com/navidsharifi/meanflux/issues/59)
+converges from the running cost on grids of 401 and 1601 points in float64.
+
+```python
+problem = ErgodicProblem(
+    hamiltonian=OrderRateHamiltonian(0.5, 1.0, 3.0, dtype=torch.float64),
+    grid=Grid(lower=-6.0, upper=8.0, size=401),
+    demand=1.5,
+    volatility=0.1,
+)
+result = ErgodicSolver(hjb_start="running_cost").solve(problem)
+assert bool(result.status.converged)
+```
+
+This starts each node from its running cost minus its spatial mean,
+with the ergodic constant set to zero. Only the initial iterate changes.
+The default `hjb_start="zero"` can converge on games where the running
+cost fails, so check convergence after changing the start.
 
 ## Gauss-Seidel sweeps
 

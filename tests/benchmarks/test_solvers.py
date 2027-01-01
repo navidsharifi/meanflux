@@ -227,6 +227,16 @@ def test_ergodic_solver(guarded_benchmark: GuardedBenchmark) -> None:
     assert result.density.shape == (ERGODIC_SCENARIOS, 1, GRID)
 
 
+def test_ergodic_solver_from_running_cost(guarded_benchmark: GuardedBenchmark) -> None:
+    problem = congestion_problem(DEVICE)
+    solver = ErgodicSolver(
+        hjb_start="running_cost", max_iter=2, tol=1e-300, check_interval=5
+    )
+    result = guarded_benchmark(lambda: solver.solve(problem), host_syncs=0)
+
+    assert result.density.shape == (ERGODIC_SCENARIOS, 1, GRID)
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("cuda_graph", [False, True], ids=["eager", "graph"])
 def test_ergodic_solver_with_host_reads(

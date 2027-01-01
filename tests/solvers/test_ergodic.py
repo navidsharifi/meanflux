@@ -17,7 +17,7 @@ import itertools
 import math
 from dataclasses import replace
 from operator import attrgetter
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 import torch
@@ -1192,13 +1192,14 @@ def test_an_unconverged_solve_is_reported_and_returned() -> None:
     assert bool(result.density.isfinite().all())
 
 
+@pytest.mark.parametrize("hjb_start", ["zero", "running_cost"])
 def test_solve_preserves_device_and_dtype(
-    device: torch.device, dtype: torch.dtype
+    device: torch.device, dtype: torch.dtype, hjb_start: Literal["zero", "running_cost"]
 ) -> None:
     problem = congestion_problem(dtype=dtype, device=device.type)
     tol = 1e-10 if dtype == torch.float64 else 1e-3
 
-    result = ErgodicSolver(tol=tol).solve(problem)
+    result = ErgodicSolver(tol=tol, hjb_start=hjb_start).solve(problem)
 
     assert bool(result.status.converged)
     for tensor in (result.value, result.density, result.order_rate):
@@ -1466,6 +1467,35 @@ def test_a_solve_from_its_own_density_starts_at_the_equilibrium() -> None:
         torch.testing.assert_close(
             getattr(warm, name), getattr(cold, name), rtol=0.0, atol=1e-9
         )
+
+
+@pytest.mark.parametrize("size", [401, 1601])
+def test_running_cost_start_solves_fine_grid_transport(
+    size: int, device: torch.device
+) -> None:
+    problem = replace(TRANSPORT_DOMINATED, size=size).ergodic_problem(
+        device=str(device)
+    )
+    solver = ErgodicSolver(hjb_start="running_cost")
+    result = solver.solve(problem)
+
+    assert bool(result.status.converged)
+    assert int(result.status.num_iterations) == 0
+    hjb, fp = equations(problem, result)
+    assert float(hjb.abs().max()) <= solver.tol
+    assert float(fp.abs().max()) <= solver.tol
+    assert_stationary_density(problem, result, torch.float64)
+
+
+def test_running_cost_start_centres_each_node_and_broadcasts_over_scenarios() -> None:
+    demand = torch.tensor([[0.5], [0.8]], dtype=torch.float64).expand(2, 3)
+    problem = nodes_problem(demand=demand)
+    system = ergodic._System.of(problem)
+    start = system.initial_value("running_cost")
+    cost = problem.hamiltonian.running_cost(problem.grid)
+    expected = cost - cost.mean(dim=-1, keepdim=True)
+    torch.testing.assert_close(start[..., :-1], expected.expand(2, 3, -1))
+    assert bool((start[..., -1] == 0).all())
 
 
 def test_a_game_without_coupling_does_not_read_the_guess(
@@ -1798,13 +1828,20 @@ def test_a_resumed_graph_solve_equals_the_eager_solve_bit_for_bit() -> None:
 
 
 @pytest.mark.gpu
-def test_a_graph_solve_from_a_guess_equals_the_eager_solve_bit_for_bit() -> None:
+@pytest.mark.parametrize("hjb_start", ["zero", "running_cost"])
+def test_a_graph_solve_from_a_guess_equals_the_eager_solve_bit_for_bit(
+    hjb_start: Literal["zero", "running_cost"],
+) -> None:
     problem = scenarios_problem("cuda")
     # The guess of each scenario is the equilibrium of another one, so the
     # solves need several blocks, and the second one is captured.
     guess = ErgodicSolver(tol=1e-10).solve(problem).density.flip(0)
     guessed = with_density_guess(problem, guess)
-    options: dict[str, Any] = {"tol": 1e-10, "check_interval": 1}
+    options: dict[str, Any] = {
+        "tol": 1e-10,
+        "check_interval": 1,
+        "hjb_start": hjb_start,
+    }
 
     with as_if_captured():
         expected = ErgodicSolver(**options).solve(guessed)
@@ -1942,6 +1979,8 @@ def test_a_graph_solve_allocates_no_more_than_the_eager_solve() -> None:
     ("options", "error", "match"),
     [
         ({"cuda_graph": 1}, TypeError, "cuda_graph"),
+        ({"hjb_start": None}, TypeError, "hjb_start"),
+        ({"hjb_start": "uniform"}, ValueError, "hjb_start"),
         ({"max_iter": 0}, ValueError, "max_iter"),
         ({"max_iter": 2.0}, TypeError, "max_iter"),
         ({"tol": 0.0}, ValueError, "tol"),
@@ -1970,6 +2009,7 @@ def test_repr_shows_the_options() -> None:
     )
     assert repr(ErgodicSolver(validate=True)).endswith("validate=True)")
     assert "cuda_graph=True" in repr(ErgodicSolver(cuda_graph=True))
+    assert "hjb_start='running_cost'" in repr(ErgodicSolver(hjb_start="running_cost"))
 
 
 # Truncation by the grid (D228, D230).
