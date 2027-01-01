@@ -1737,9 +1737,16 @@ def test_repr_shows_the_node_solver_and_the_options() -> None:
     text = repr(GaussSeidelSolver(FixedPointSolver(), max_iter=7))
 
     assert text.startswith(
-        "GaussSeidelSolver(\n  max_iter=7, tol=1e-08, check_interval=1"
+        "GaussSeidelSolver(\n  relaxation=1.0, acceleration=None, "
+        "max_iter=7, tol=1e-08, check_interval=1\n"
     )
     assert "(solver): FixedPointSolver(" in text
+    adaptive = GaussSeidelSolver(
+        FixedPointSolver(), relaxation=0.6, acceleration="aitken"
+    )
+    assert repr(adaptive).startswith(
+        "GaussSeidelSolver(\n  relaxation=0.6, acceleration='aitken', "
+    )
 
 
 def test_sweeps_report_a_supplier_whose_customers_truncate_the_grid() -> None:
